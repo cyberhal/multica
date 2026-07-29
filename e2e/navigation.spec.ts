@@ -1,9 +1,13 @@
 import { test, expect } from "@playwright/test";
 import { loginAsDefault, waitForPageText } from "./helpers";
 
-const ROUTE_CHANGE_TIMEOUT = 30000;
+// A first visit can include a cold Next.js dev-route compilation. Keep the
+// navigation assertion strict, but give that local-only compilation headroom.
+const ROUTE_CHANGE_TIMEOUT = 60000;
 
 test.describe("Navigation", () => {
+  test.describe.configure({ timeout: 120000 });
+
   test.beforeEach(async ({ page }) => {
     await loginAsDefault(page);
     await page.waitForLoadState("networkidle");

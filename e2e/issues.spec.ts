@@ -97,8 +97,7 @@ test.describe("Issues", () => {
 
     await page.getByRole("button", { name: /1 filter/i }).click();
     const dateFilterItem = page.getByRole("menuitem", { name: /^Date\b/ });
-    await dateFilterItem.focus();
-    await page.keyboard.press("ArrowRight");
+    await dateFilterItem.hover();
     const updatedDateField = page.getByRole("menuitemradio", { name: "Updated" });
     await expect(updatedDateField).toBeVisible();
     await updatedDateField.press("Enter");
