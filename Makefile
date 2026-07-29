@@ -1,4 +1,4 @@
-.PHONY: help makehelp dev server daemon cli multica build test migrate-up migrate-down sqlc seed clean setup start stop check worktree-env setup-main start-main stop-main check-main setup-worktree start-worktree stop-worktree check-worktree db-up db-down db-reset selfhost selfhost-build selfhost-stop
+.PHONY: help makehelp dev server web-production daemon cli multica build test migrate-up migrate-down sqlc seed clean setup start stop check worktree-env setup-main start-main stop-main check-main setup-worktree start-worktree web-production-worktree stop-worktree check-worktree db-up db-down db-reset selfhost selfhost-build selfhost-stop
 
 MAIN_ENV_FILE ?= .env
 WORKTREE_ENV_FILE ?= .env.worktree
@@ -284,6 +284,9 @@ setup-worktree: ## Ensure .env.worktree exists, then prepare this worktree
 start-worktree: ## Start this worktree using .env.worktree
 	@$(MAKE) start ENV_FILE=$(WORKTREE_ENV_FILE)
 
+web-production-worktree: ## Build and run this worktree's web frontend in production mode
+	@$(MAKE) web-production ENV_FILE=$(WORKTREE_ENV_FILE)
+
 stop-worktree: ## Stop this worktree's backend and frontend processes
 	@$(MAKE) stop ENV_FILE=$(WORKTREE_ENV_FILE)
 
@@ -300,6 +303,13 @@ server: ## Run only the Go server for the current checkout
 	$(REQUIRE_ENV)
 	@bash scripts/postgres.sh ensure "$(ENV_FILE)"
 	cd server && go run ./cmd/server
+
+web-production: ## Build and run the web frontend in production mode for the current checkout
+	$(REQUIRE_ENV)
+	@echo "==> Building production frontend..."
+	pnpm --filter @multica/web build
+	@echo "==> Starting production frontend at http://127.0.0.1:$(FRONTEND_PORT)..."
+	pnpm --filter @multica/web exec next start --hostname 127.0.0.1 --port "$(FRONTEND_PORT)"
 
 daemon: ## Restart the local agent daemon using the CLI's stored auth/session
 	@$(MAKE) multica MULTICA_ARGS="daemon restart --profile local"
