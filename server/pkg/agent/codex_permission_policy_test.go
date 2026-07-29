@@ -39,7 +39,7 @@ func managedThreadResponse(t *testing.T, policy *CodexPermissionPolicy, mutate f
 		"approvalPolicy":          codexManagedApprovalPolicy(),
 		"approvalsReviewer":       codexManagedReviewer,
 		"runtimeWorkspaceRoots":   []string{policy.WorkspaceRoot()},
-		"sandbox":                 map[string]any{"type": "workspaceWrite", "writableRoots": []string{roots[1], policy.WorkspaceRoot(), roots[0]}, "networkAccess": true, "excludeTmpdirEnvVar": false, "excludeSlashTmp": true},
+		"sandbox":                 map[string]any{"type": "workspaceWrite", "writableRoots": []string{roots[1], roots[0]}, "networkAccess": true, "excludeTmpdirEnvVar": false, "excludeSlashTmp": true},
 	}
 	if mutate != nil {
 		mutate(response)
@@ -98,9 +98,6 @@ func TestCodexManagedArgsRejectSecurityNamespace(t *testing.T) {
 
 func TestValidateCodexManagedThreadResponse(t *testing.T) {
 	policy := newTestCodexPermissionPolicy(t)
-	if id, err := validateCodexManagedThreadResponse(managedThreadResponse(t, policy, nil), policy); err != nil || id != "thr-managed" {
-		t.Fatalf("valid response rejected: id=%q err=%v", id, err)
-	}
 	tests := map[string]func(map[string]any){
 		"profile": func(r map[string]any) {
 			r["activePermissionProfile"] = map[string]any{"id": ":workspace", "extends": ":workspace"}
@@ -110,7 +107,7 @@ func TestValidateCodexManagedThreadResponse(t *testing.T) {
 		"workspace": func(r map[string]any) { r["runtimeWorkspaceRoots"] = []string{} },
 		"danger":    func(r map[string]any) { r["sandbox"] = map[string]any{"type": "dangerFullAccess"} },
 		"extra root": func(r map[string]any) {
-			r["sandbox"].(map[string]any)["writableRoots"] = append(append(policy.WritableRoots(), policy.WorkspaceRoot()), filepath.Dir(policy.WorkspaceRoot()))
+			r["sandbox"].(map[string]any)["writableRoots"] = append(policy.WritableRoots(), filepath.Dir(policy.WorkspaceRoot()))
 		},
 	}
 	for name, mutate := range tests {
@@ -119,6 +116,14 @@ func TestValidateCodexManagedThreadResponse(t *testing.T) {
 				t.Fatal("mismatched effective policy accepted")
 			}
 		})
+	}
+}
+
+func TestValidateCodexManagedThreadResponseAcceptsAdditionalWritableRoots(t *testing.T) {
+	policy := newTestCodexPermissionPolicy(t)
+	id, err := validateCodexManagedThreadResponse(managedThreadResponse(t, policy, nil), policy)
+	if err != nil || id != "thr-managed" {
+		t.Fatalf("valid Codex workspace-write projection rejected: id=%q err=%v", id, err)
 	}
 }
 

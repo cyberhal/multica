@@ -210,7 +210,10 @@ func validateCodexManagedThreadResponse(result json.RawMessage, policy *CodexPer
 		return "", fmt.Errorf("managed Codex thread response workspaceWrite projection mismatch")
 	}
 	actualWritable, err := canonicalCodexResponsePaths(sandbox.WritableRoots)
-	expectedWritable := append([]string{policy.workspaceRoot}, policy.writableRoots...)
+	// workspaceWrite grants the runtime workspace root implicitly; the
+	// writableRoots projection contains only additional grants. The workspace
+	// root is proved independently through runtimeWorkspaceRoots above.
+	expectedWritable := policy.writableRoots
 	if err != nil || !sameCodexPathSet(actualWritable, expectedWritable) {
 		return "", fmt.Errorf("managed Codex thread response writable roots mismatch (got=%d want=%d canonicalization_error=%t)", len(actualWritable), len(expectedWritable), err != nil)
 	}

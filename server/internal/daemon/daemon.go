@@ -5234,7 +5234,8 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 			"codex_version", capability.Version,
 			"executable_sha256_prefix", capabilityDigest,
 			"policy", "named-workspace",
-			"writable_roots", len(codexPermissionPolicy.WritableRoots())+1,
+			"runtime_workspace_roots", 1,
+			"additional_writable_roots", len(codexPermissionPolicy.WritableRoots()),
 			"reviewer", "auto_review",
 		)
 	} else if err := configureCodexTaskShellEnvironment(provider, env.CodexHome, os.Environ(), agentEnv, agentCustomEnv, d.logger); err != nil {
