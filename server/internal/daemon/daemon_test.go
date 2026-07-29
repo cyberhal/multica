@@ -1924,6 +1924,38 @@ func TestExecuteAndDrain_FlushesTranscriptBeforeReturningResult(t *testing.T) {
 	}
 }
 
+func TestExecuteAndDrain_PersistsCompactReviewEvent(t *testing.T) {
+	t.Parallel()
+
+	d, rec := newTranscriptRecorder(t)
+	msgCh := make(chan agent.Message, 1)
+	msgCh <- agent.Message{
+		Type:    agent.MessageReview,
+		Status:  "denied",
+		CallID:  "review-internal-id",
+		Content: "Codex Auto-review denied: unsafe request",
+	}
+	close(msgCh)
+	resultCh := make(chan agent.Result, 1)
+	resultCh <- agent.Result{Status: "completed"}
+	close(resultCh)
+
+	result, _, err := d.executeAndDrain(context.Background(), sessionBackend{session: &agent.Session{
+		Messages: msgCh,
+		Result:   resultCh,
+	}}, "p", agent.ExecOptions{}, slog.Default(), "task-review", "", new(atomic.Int32))
+	if err != nil || result.Status != "completed" {
+		t.Fatalf("executeAndDrain: result=%+v err=%v", result, err)
+	}
+	got := rec.snapshot()
+	if len(got) != 1 || got[0].Type != "review" || got[0].Content != "Codex Auto-review denied: unsafe request" || got[0].Input["status"] != "denied" {
+		t.Fatalf("review transcript = %+v", got)
+	}
+	if strings.Contains(fmt.Sprint(got[0].Input), "review-internal-id") {
+		t.Fatalf("unstable review id leaked into task stream: %+v", got[0])
+	}
+}
+
 // TestExecuteAndDrain_SeqContinuesAcrossRetry pins the transcript's ordering
 // key: the server sorts a task's messages by seq alone, so a same-task resume
 // retry must keep numbering upwards instead of restarting at 1 and

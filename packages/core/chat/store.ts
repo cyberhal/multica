@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import type { StorageAdapter } from "../types";
+import type { TaskMessagePayload } from "../types/events";
 import type { Attachment } from "../types/attachment";
 import { getCurrentSlug, registerForWorkspaceRehydration } from "../platform/workspace-storage";
 import { registerDraftCleanup } from "../drafts/cleanup-registry";
@@ -277,15 +278,10 @@ export const CHAT_DEFAULT_H = 600;
  * views/chat types) import it. Items themselves no longer live in the
  * store — they flow through the React Query cache keyed by task id.
  */
-export interface ChatTimelineItem {
-  seq: number;
-  type: "tool_use" | "tool_result" | "thinking" | "text" | "error";
-  tool?: string;
-  content?: string;
-  input?: Record<string, unknown>;
-  output?: string;
-  created_at?: string;
-}
+export type ChatTimelineItem = Pick<
+  TaskMessagePayload,
+  "seq" | "type" | "tool" | "content" | "input" | "output" | "created_at"
+>;
 
 /**
  * A restore with no server copy, waiting for a composer that can take it. Its

@@ -111,6 +111,18 @@ describe("ChatMessageList live timeline (MUL-3960 regression)", () => {
     expect(document.contains(foldTrigger)).toBe(true);
   });
 
+  it("shows compact Auto-review evidence in the live task stream", async () => {
+    const qc = new QueryClient();
+    renderList(qc);
+
+    pushTaskMessage(
+      qc,
+      taskMsg(3, "review", { content: "Codex Auto-review denied: unsafe request" }),
+    );
+
+    expect(await screen.findByText("Codex Auto-review denied: unsafe request")).toBeInTheDocument();
+  });
+
   it("keeps the process fold closed by the user across streamed messages", async () => {
     const qc = new QueryClient();
     renderList(qc);

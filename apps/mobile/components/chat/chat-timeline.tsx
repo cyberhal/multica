@@ -5,7 +5,7 @@
  *   - Live (under the StatusPill while a task is in flight), AND
  *   - Persisted (under the assistant bubble once the message has landed)
  *
- * Process steps (thinking / tool_use / tool_result / error) collapse
+ * Process steps (thinking / tool_use / tool_result / review / error) collapse
  * behind a single "N steps" toggle. Final text is NOT rendered here —
  * the parent renders the assistant message's `content` (or the latest
  * streaming text) as its own markdown block.
@@ -29,6 +29,7 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
+import { getReviewSummary } from "./review-summary";
 
 interface Props {
   items: TaskMessagePayload[];
@@ -86,8 +87,12 @@ function StepRow({ item }: { item: TaskMessagePayload }) {
       return <ToolResultRow item={item} />;
     case "error":
       return <ErrorRow item={item} />;
-    default:
+    case "review":
+      return <ReviewRow item={item} />;
+    case "text":
       return null;
+    default:
+      return <UnknownStepRow item={item} />;
   }
 }
 
@@ -222,6 +227,34 @@ function ErrorRow({ item }: { item: TaskMessagePayload }) {
       />
       <Text className="flex-1 text-xs text-destructive" numberOfLines={3}>
         {item.content}
+      </Text>
+    </View>
+  );
+}
+
+function ReviewRow({ item }: { item: TaskMessagePayload }) {
+  const summary = getReviewSummary(item);
+  return (
+    <View className="py-0.5 flex-row items-start gap-1.5">
+      <Ionicons
+        name="shield-checkmark-outline"
+        size={12}
+        color="#71717a"
+        style={{ marginTop: 2 }}
+      />
+      <Text className="flex-1 text-xs text-muted-foreground" numberOfLines={3}>
+        {summary}
+      </Text>
+    </View>
+  );
+}
+
+function UnknownStepRow({ item }: { item: TaskMessagePayload }) {
+  return (
+    <View className="py-0.5 flex-row items-start gap-1.5">
+      <Ionicons name="information-circle-outline" size={12} color="#71717a" />
+      <Text className="flex-1 text-xs text-muted-foreground" numberOfLines={2}>
+        {item.content?.trim() || item.type}
       </Text>
     </View>
   );

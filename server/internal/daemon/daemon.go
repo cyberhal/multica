@@ -4589,6 +4589,9 @@ func (d *Daemon) prepareExecutionEnvironment(ctx context.Context, params execenv
 
 func (d *Daemon) reuseExecutionEnvironment(ctx context.Context, params execenv.ReuseParams) (*execenv.Environment, error) {
 	if d.executionEnvironmentCommand == nil {
+		if params.CodexPermissionProfileEnabled {
+			return execenv.ReuseWithError(params, d.logger)
+		}
 		return execenv.Reuse(params, d.logger), nil
 	}
 	command, err := d.executionEnvironmentCommand()
@@ -4596,6 +4599,19 @@ func (d *Daemon) reuseExecutionEnvironment(ctx context.Context, params execenv.R
 		return nil, err
 	}
 	return execenv.ReuseIsolated(ctx, command, params, d.logger)
+}
+
+func (d *Daemon) materializeCodexPermissionProfileConfig(ctx context.Context, input execenv.CodexPermissionProfileConfigInput) (execenv.CodexPermissionProfileConfigResult, error) {
+	if d.executionEnvironmentCommand == nil {
+		// Focused runTask tests use an in-process zero-valued daemon. Production
+		// always uses the killable preparation helper for untrusted config reads.
+		return execenv.MaterializeCodexPermissionProfileConfig(input)
+	}
+	command, err := d.executionEnvironmentCommand()
+	if err != nil {
+		return execenv.CodexPermissionProfileConfigResult{}, err
+	}
+	return execenv.MaterializeCodexPermissionProfileConfigIsolated(ctx, command, input)
 }
 
 func (d *Daemon) effectiveTaskPrepareTimeout() time.Duration {
@@ -4702,6 +4718,10 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	if !ok {
 		return TaskResult{}, fmt.Errorf("no agent configured for provider %q", provider)
 	}
+	codexPermissionProfileEnabled := provider == "codex" && d.cfg.CodexPermissionProfileEnabled
+	if codexPermissionProfileEnabled && runtime.GOOS != "darwin" {
+		return TaskResult{}, fmt.Errorf("Codex named permission profile path is only supported on macOS (host=%s)", runtime.GOOS)
+	}
 
 	stopPrepareLease := d.startTaskPrepareLeaseExtender(prepareCtx, task, taskLog)
 	defer stopPrepareLease()
@@ -4775,6 +4795,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	predictedRoot := execenv.PredictRootDir(d.cfg.WorkspacesRoot, task.WorkspaceID, task.ID)
 	d.markActiveEnvRoot(predictedRoot)
 	defer d.unmarkActiveEnvRoot(predictedRoot)
+	var taskTempDir string
 	if task.PriorWorkDir != "" {
 		priorRoot := filepath.Dir(task.PriorWorkDir)
 		if priorRoot != predictedRoot {
@@ -4898,21 +4919,23 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	if shouldReusePriorWorkdir(task, localAssignment, d.cfg.WorkspacesRoot) {
 		var err error
 		env, err = d.reuseExecutionEnvironment(prepareCtx, execenv.ReuseParams{
-			WorkspacesRoot:        d.cfg.WorkspacesRoot,
-			Profile:               d.cfg.Profile,
-			WorkDir:               task.PriorWorkDir,
-			Provider:              provider,
-			CodexVersion:          codexVersion,
-			ResumeSessionID:       task.PriorSessionID,
-			OpenclawBin:           openclawBin,
-			McpConfig:             effectiveMcpConfig,
-			CursorMcpAuthSource:   cursorMcpAuthSource,
-			OpenclawGateway:       openclawGateway,
-			HermesSourceHome:      hermesSourceHome,
-			HermesSourceMustExist: hermesSourceMustExist,
-			HermesEnv:             hermesEnv,
-			CodexCustomArgs:       codexSandboxArgs,
-			Task:                  taskCtx,
+			WorkspacesRoot:                d.cfg.WorkspacesRoot,
+			Profile:                       d.cfg.Profile,
+			WorkDir:                       task.PriorWorkDir,
+			Provider:                      provider,
+			CodexVersion:                  codexVersion,
+			ResumeSessionID:               task.PriorSessionID,
+			OpenclawBin:                   openclawBin,
+			McpConfig:                     effectiveMcpConfig,
+			CursorMcpAuthSource:           cursorMcpAuthSource,
+			OpenclawGateway:               openclawGateway,
+			HermesSourceHome:              hermesSourceHome,
+			HermesSourceMustExist:         hermesSourceMustExist,
+			HermesEnv:                     hermesEnv,
+			CodexCustomArgs:               codexSandboxArgs,
+			CodexPermissionProfileEnabled: codexPermissionProfileEnabled,
+			TaskTempDir:                   taskTempDir,
+			Task:                          taskCtx,
 		})
 		if err != nil {
 			return TaskResult{}, fmt.Errorf("reuse execution environment: %w", err)
@@ -4921,22 +4944,24 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	if env == nil {
 		var err error
 		prepParams := execenv.PrepareParams{
-			WorkspacesRoot:        d.cfg.WorkspacesRoot,
-			Profile:               d.cfg.Profile,
-			WorkspaceID:           task.WorkspaceID,
-			TaskID:                task.ID,
-			AgentName:             agentName,
-			Provider:              provider,
-			CodexVersion:          codexVersion,
-			OpenclawBin:           openclawBin,
-			McpConfig:             effectiveMcpConfig,
-			CursorMcpAuthSource:   cursorMcpAuthSource,
-			OpenclawGateway:       openclawGateway,
-			HermesSourceHome:      hermesSourceHome,
-			HermesSourceMustExist: hermesSourceMustExist,
-			HermesEnv:             hermesEnv,
-			CodexCustomArgs:       codexSandboxArgs,
-			Task:                  taskCtx,
+			WorkspacesRoot:                d.cfg.WorkspacesRoot,
+			Profile:                       d.cfg.Profile,
+			WorkspaceID:                   task.WorkspaceID,
+			TaskID:                        task.ID,
+			AgentName:                     agentName,
+			Provider:                      provider,
+			CodexVersion:                  codexVersion,
+			OpenclawBin:                   openclawBin,
+			McpConfig:                     effectiveMcpConfig,
+			CursorMcpAuthSource:           cursorMcpAuthSource,
+			OpenclawGateway:               openclawGateway,
+			HermesSourceHome:              hermesSourceHome,
+			HermesSourceMustExist:         hermesSourceMustExist,
+			HermesEnv:                     hermesEnv,
+			CodexCustomArgs:               codexSandboxArgs,
+			CodexPermissionProfileEnabled: codexPermissionProfileEnabled,
+			TaskTempDir:                   taskTempDir,
+			Task:                          taskCtx,
 		}
 		if localAssignment != nil {
 			prepParams.LocalWorkDir = localAssignment.AbsPath
@@ -4952,35 +4977,50 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		d.markActiveEnvRoot(env.RootDir)
 		defer d.unmarkActiveEnvRoot(env.RootDir)
 	}
-	taskTempDir, err := ensureTaskTempDir(env.RootDir, task.WorkspaceID, task.ID)
-	if err != nil {
-		return TaskResult{}, fmt.Errorf("prepare task temp dir: %w", err)
+	if codexPermissionProfileEnabled {
+		taskTempDir = env.TaskTempDir
+		if taskTempDir == "" {
+			return TaskResult{}, errors.New("Codex named permission profile preparation returned no exact task temp directory")
+		}
+	} else {
+		var tempErr error
+		taskTempDir, tempErr = ensureTaskTempDir(env.RootDir, task.WorkspaceID, task.ID)
+		if tempErr != nil {
+			return TaskResult{}, fmt.Errorf("prepare task temp dir: %w", tempErr)
+		}
 	}
 	defer func() {
 		if cerr := os.RemoveAll(taskTempDir); cerr != nil {
 			taskLog.Warn("task temp dir cleanup failed", "path", taskTempDir, "error", cerr)
 		}
 	}()
-
 	// Issue #3999 race A: now that env.WorkDir is on disk, transition the
 	// server-side state machine dispatched (or waiting_local_directory) →
-	// running. Calling StartTask before Prepare/Reuse let any consumer
-	// that read status==running and resolved
-	// /multica_workspaces/{ws}/{short-id}/workdir hit FileNotFoundError in
-	// the microsecond window before os.MkdirAll ran.
-	//
-	// On error we return early so handleTask's existing FailTask +
-	// taskfailure.Classify path records the failure with the same
-	// "start task failed: <…>" string and the same failure_reason
-	// taxonomy as before — see MUL-2946 for the classifier contract.
-	if err := d.client.StartTask(prepareCtx, task.ID); err != nil {
-		stopPrepareLease()
-		return TaskResult{}, fmt.Errorf("start task failed: %w", err)
+	// running. The legacy path preserves its existing transition point. The
+	// opt-in named-profile path delays this callback until Codex has returned and
+	// the client has verified the effective start/resume policy, but still before
+	// turn/start submits model input.
+	var startPreparedTaskOnce sync.Once
+	var startPreparedTaskErr error
+	startPreparedTask := func() error {
+		startPreparedTaskOnce.Do(func() {
+			if err := d.client.StartTask(prepareCtx, task.ID); err != nil {
+				stopPrepareLease()
+				startPreparedTaskErr = fmt.Errorf("start task failed: %w", err)
+				return
+			}
+			stopPrepareLease()
+			prepareComplete = true
+			cancelPrepare()
+			_ = d.client.ReportProgress(ctx, task.ID, fmt.Sprintf("Launching %s", provider), 1, 2)
+		})
+		return startPreparedTaskErr
 	}
-	stopPrepareLease()
-	prepareComplete = true
-	cancelPrepare()
-	_ = d.client.ReportProgress(ctx, task.ID, fmt.Sprintf("Launching %s", provider), 1, 2)
+	if !codexPermissionProfileEnabled {
+		if err := startPreparedTask(); err != nil {
+			return TaskResult{}, err
+		}
+	}
 
 	reused := gateResumeToReusedWorkdir(&task, &taskCtx, env.WorkDir, taskLog)
 	// A reused workdir is necessary but not sufficient for a Codex resume: the
@@ -5099,7 +5139,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	// non-blocklisted XDG keys; HOME itself stays blocklisted. Empty TaskHome
 	// (macOS/Windows, non-sandboxed providers) leaves the real HOME untouched
 	// (MUL-4856).
-	if env.TaskHome != "" {
+	if env.TaskHome != "" && !codexPermissionProfileEnabled {
 		for k, v := range execenv.TaskHomeEnv(env.TaskHome) {
 			agentEnv[k] = v
 		}
@@ -5140,18 +5180,77 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		agentCustomEnv = task.Agent.CustomEnv
 	}
 	layerCustomEnvAndHermesHome(agentEnv, agentCustomEnv, env.HermesHome, d.logger)
-	if err := configureCodexTaskShellEnvironment(provider, env.CodexHome, os.Environ(), agentEnv, agentCustomEnv, d.logger); err != nil {
+	var codexPermissionPolicy *agent.CodexPermissionPolicy
+	backendExecutablePath := entry.Path
+	var codexExecutableSHA256 string
+	if codexPermissionProfileEnabled {
+		managedTaskEnv, err := execenv.CodexPermissionProfileTaskEnv(env.TaskHome, taskTempDir)
+		if err != nil {
+			return TaskResult{}, fmt.Errorf("configure Codex permission-profile task environment: %w", err)
+		}
+		for key, value := range managedTaskEnv {
+			agentEnv[key] = value
+		}
+		includeOnly := execenv.CodexShellEnvAllowlist(os.Environ(), agentEnv, codexShellAuthorizedCustomEnvNames(agentCustomEnv))
+		materialized, err := d.materializeCodexPermissionProfileConfig(prepareCtx, execenv.CodexPermissionProfileConfigInput{
+			SharedConfigPath:            execenv.SharedCodexConfigPath(),
+			ConfigPath:                  filepath.Join(env.CodexHome, "config.toml"),
+			WorkDir:                     env.WorkDir,
+			TaskHome:                    env.TaskHome,
+			TaskTempDir:                 taskTempDir,
+			CodexHome:                   env.CodexHome,
+			ShellEnvironmentIncludeOnly: includeOnly,
+			McpConfig:                   effectiveMcpConfig,
+			DisabledRuntimeSkills:       taskCtx.DisabledRuntimeSkills,
+			WorkspaceSkills:             taskCtx.AgentSkills,
+		})
+		if err != nil {
+			return TaskResult{}, fmt.Errorf("materialize Codex named permission profile: %w", err)
+		}
+		codexPermissionPolicy, err = agent.NewCodexPermissionPolicy(
+			materialized.ProfileID,
+			materialized.WorkDir,
+			[]string{materialized.TaskHome, materialized.TaskTempDir},
+		)
+		if err != nil {
+			return TaskResult{}, fmt.Errorf("construct Codex named permission policy: %w", err)
+		}
+		capability, err := agent.ProbeCodexPermissionProfileCapability(prepareCtx, agent.Config{
+			ExecutablePath: entry.Path,
+			Env:            agentEnv,
+		}, env.WorkDir, taskTempDir, materialized.ProfileID)
+		if err != nil {
+			return TaskResult{}, fmt.Errorf("prove Codex named permission profile capability: %w", err)
+		}
+		backendExecutablePath = capability.ExecutablePath
+		codexExecutableSHA256 = capability.SHA256
+		capabilityDigest := capability.SHA256
+		if len(capabilityDigest) > 12 {
+			capabilityDigest = capabilityDigest[:12]
+		}
+		taskLog.Info("Codex named permission profile prepared",
+			"opt_in", true,
+			"capability", "supported",
+			"codex_version", capability.Version,
+			"executable_sha256_prefix", capabilityDigest,
+			"policy", "named-workspace",
+			"writable_roots", len(codexPermissionPolicy.WritableRoots())+1,
+			"reviewer", "auto_review",
+		)
+	} else if err := configureCodexTaskShellEnvironment(provider, env.CodexHome, os.Environ(), agentEnv, agentCustomEnv, d.logger); err != nil {
 		return TaskResult{}, err
 	}
 	backend, err := agent.New(provider, agent.Config{
-		ExecutablePath: entry.Path,
-		CLIVersion:     resolvedVersion,
-		Env:            agentEnv,
-		Logger:         d.logger,
-		TaskID:         task.ID,
-		RuntimeID:      task.RuntimeID,
-		DaemonVersion:  d.cfg.CLIVersion,
-		CodexVersion:   codexVersion,
+		ExecutablePath:          backendExecutablePath,
+		CLIVersion:              resolvedVersion,
+		CodexExecutableSHA256:   codexExecutableSHA256,
+		CodexExecutableRealPath: backendExecutablePath,
+		Env:                     agentEnv,
+		Logger:                  d.logger,
+		TaskID:                  task.ID,
+		RuntimeID:               task.RuntimeID,
+		DaemonVersion:           d.cfg.CLIVersion,
+		CodexVersion:            codexVersion,
 	})
 	if err != nil {
 		return TaskResult{}, fmt.Errorf("create agent backend: %w", err)
@@ -5274,14 +5373,18 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		// survived to here, the backend must disclose to the user when the live
 		// resume still fails — even across the fresh-session retry below, which
 		// clears ResumeSessionID but not this (MUL-4424).
-		ResumeExpected:     task.PriorSessionID != "",
-		ExtraArgs:          extraArgs,
-		CustomArgs:         customArgs,
-		McpConfig:          mcpConfig,
-		ThinkingLevel:      thinkingLevel,
-		ServiceTier:        serviceTier,
-		OpenclawMode:       openclawMode,
-		ClaudeSettingsPath: env.ClaudeSettingsPath,
+		ResumeExpected:        task.PriorSessionID != "",
+		ExtraArgs:             extraArgs,
+		CustomArgs:            customArgs,
+		McpConfig:             mcpConfig,
+		ThinkingLevel:         thinkingLevel,
+		ServiceTier:           serviceTier,
+		OpenclawMode:          openclawMode,
+		ClaudeSettingsPath:    env.ClaudeSettingsPath,
+		CodexPermissionPolicy: codexPermissionPolicy,
+	}
+	if codexPermissionProfileEnabled {
+		execOpts.OnCodexPermissionPolicyVerified = startPreparedTask
 	}
 	// Some providers do not reliably load the per-task runtime config files we
 	// write into the task workdir:
@@ -5328,6 +5431,9 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	result, tools, err := d.executeAndDrain(ctx, backend, prompt, execOpts, taskLog, task.ID, env.CodexHome, &msgSeq)
 	if err != nil {
 		return TaskResult{}, err
+	}
+	if startPreparedTaskErr != nil {
+		return TaskResult{}, startPreparedTaskErr
 	}
 
 	// retiredSessionID is the session this run was told to resume and then
@@ -6009,6 +6115,17 @@ func (d *Daemon) executeAndDrain(ctx context.Context, backend agent.Backend, pro
 						Seq:     int(s),
 						Type:    "error",
 						Content: msg.Content,
+					})
+					mu.Unlock()
+				case agent.MessageReview:
+					taskLog.Info("Codex Auto-review event", "status", msg.Status)
+					s := msgSeq.Add(1)
+					mu.Lock()
+					batch = append(batch, TaskMessageData{
+						Seq:     int(s),
+						Type:    "review",
+						Content: msg.Content,
+						Input:   map[string]any{"status": msg.Status},
 					})
 					mu.Unlock()
 				}

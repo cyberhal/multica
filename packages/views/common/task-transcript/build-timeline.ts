@@ -2,15 +2,10 @@ import type { TaskMessagePayload } from "@multica/core/types/events";
 import { redactSecrets } from "./redact";
 
 /** A unified timeline entry: tool calls, thinking, text, and errors in chronological order. */
-export interface TimelineItem {
-  seq: number;
-  type: "tool_use" | "tool_result" | "thinking" | "text" | "error";
-  tool?: string;
-  content?: string;
-  input?: Record<string, unknown>;
-  output?: string;
-  created_at?: string;
-}
+export type TimelineItem = Pick<
+  TaskMessagePayload,
+  "seq" | "type" | "tool" | "content" | "input" | "output" | "created_at"
+>;
 
 function canMergeStreamingText(prev: TimelineItem, next: TimelineItem): boolean {
   return (prev.type === "thinking" || prev.type === "text") && prev.type === next.type;

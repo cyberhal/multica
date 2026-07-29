@@ -86,7 +86,14 @@ type PrepareParams struct {
 	// Windows sandbox decision reads them, to honor a `-c windows.sandbox=...`
 	// override that never lands in config.toml (MUL-4957).
 	CodexCustomArgs []string
-	Task            TaskContextForEnv // context data for writing files
+	// CodexPermissionProfileEnabled selects the fail-closed named-profile
+	// preparation contract. It is set only by the daemon's local opt-in path;
+	// false retains the legacy platform sandbox behavior.
+	CodexPermissionProfileEnabled bool
+	// TaskTempDir is the exact daemon-owned /tmp/multica-task-* carve-out to
+	// recreate on reuse. Empty lets execenv derive it from the task env root.
+	TaskTempDir string
+	Task        TaskContextForEnv // context data for writing files
 }
 
 // TaskContextForEnv is the subset of task context used for writing context files.
@@ -203,14 +210,14 @@ type Environment struct {
 	// ClaudeSettingsPath is a task-local --settings JSON file that applies
 	// disabled runtime-skill policy without mutating the user's Claude config.
 	ClaudeSettingsPath string
-	// TaskHome is the per-task writable HOME directory (set only for the codex
-	// provider on Linux, where the workspace-write Landlock sandbox makes the
-	// real HOME read-only). When non-empty the daemon redirects
-	// HOME/XDG/npm_config_cache here so tools that write to `~` (npm, Prisma, …)
-	// land in a sandbox-writable location. Empty on macOS/Windows and for
-	// non-sandboxed providers, where the real HOME stays in place. See
-	// task_home.go and MUL-4856.
+	// TaskHome is the per-task writable HOME directory. Legacy Codex uses it on
+	// Linux workspace-write; the opt-in named-profile path uses it on macOS as
+	// one of its two explicit non-workspace roots. Empty for providers/policies
+	// that retain the real HOME. See task_home.go and codex_permission_profile.go.
 	TaskHome string
+	// TaskTempDir is the exact writable temp carve-out for the opt-in Codex
+	// named permission profile. Empty on every legacy/provider path.
+	TaskTempDir string
 	// OpenclawConfigPath is the path to the per-task synthesized OpenClaw
 	// config (set only for openclaw provider). The daemon exports this as
 	// OPENCLAW_CONFIG_PATH on the openclaw subprocess so its native skill
@@ -344,18 +351,26 @@ func Prepare(params PrepareParams, logger *slog.Logger) (*Environment, error) {
 	// For Codex, set up a per-task CODEX_HOME seeded from ~/.codex/ with skills.
 	if params.Provider == "codex" {
 		codexHome := filepath.Join(envRoot, codexHomeDirName)
-		// Under the Linux workspace-write sandbox the real HOME is read-only;
-		// give the task a writable HOME and grant write access to it in the
-		// Codex config so npm/Prisma can write their caches (MUL-4856).
-		taskHome, writableRoots, err := prepareCodexSandboxHome(envRoot, "", params.CodexVersion, logger)
+		var taskHome, taskTemp string
+		var writableRoots []string
+		var err error
+		if params.CodexPermissionProfileEnabled {
+			taskHome, taskTemp, err = PrepareCodexPermissionProfilePaths(envRoot, params.TaskTempDir, logger)
+		} else {
+			// Under the Linux workspace-write sandbox the real HOME is read-only;
+			// give the task a writable HOME and grant write access to it in the
+			// Codex config so npm/Prisma can write their caches (MUL-4856).
+			taskHome, writableRoots, err = prepareCodexSandboxHome(envRoot, "", params.CodexVersion, logger)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("execenv: prepare task home: %w", err)
 		}
 		env.TaskHome = taskHome
-		if err := prepareCodexHomeWithOpts(codexHome, CodexHomeOptions{CodexVersion: params.CodexVersion, IsLocalDirectory: params.LocalWorkDir != "", SessionStoreKey: codexSessionStoreKey(params.Profile, params.Task.AgentID, params.Task.IssueID), WritableRoots: writableRoots, CodexCustomArgs: params.CodexCustomArgs}, logger); err != nil {
+		env.TaskTempDir = taskTemp
+		if err := prepareCodexHomeWithOpts(codexHome, CodexHomeOptions{CodexPermissionProfileEnabled: params.CodexPermissionProfileEnabled, WorkDir: workDir, TaskHome: taskHome, TaskTempDir: taskTemp, CodexVersion: params.CodexVersion, IsLocalDirectory: params.LocalWorkDir != "", SessionStoreKey: codexSessionStoreKey(params.Profile, params.Task.AgentID, params.Task.IssueID), WritableRoots: writableRoots, CodexCustomArgs: params.CodexCustomArgs}, logger); err != nil {
 			return nil, fmt.Errorf("execenv: prepare codex-home: %w", err)
 		}
-		if err := hydrateCodexSkills(codexHome, params.Task.AgentSkills, params.Task.DisabledRuntimeSkills, logger); err != nil {
+		if err := hydrateCodexSkillsForPolicy(codexHome, params.Task.AgentSkills, params.Task.DisabledRuntimeSkills, params.CodexPermissionProfileEnabled, logger); err != nil {
 			return nil, fmt.Errorf("execenv: hydrate codex skills: %w", err)
 		}
 		env.CodexHome = codexHome
@@ -472,15 +487,24 @@ type ReuseParams struct {
 	// CodexCustomArgs mirrors PrepareParams.CodexCustomArgs on reuse so the
 	// Windows sandbox decision honors a `-c windows.sandbox=...` override here
 	// too (MUL-4957).
-	CodexCustomArgs []string
-	Task            TaskContextForEnv // refreshed context files / skills
+	CodexCustomArgs               []string
+	CodexPermissionProfileEnabled bool
+	TaskTempDir                   string
+	Task                          TaskContextForEnv // refreshed context files / skills
 }
 
 // Reuse wraps an existing workdir into an Environment and refreshes context files.
 // Returns nil if the workdir does not exist (caller should fall back to Prepare).
 func Reuse(params ReuseParams, logger *slog.Logger) *Environment {
+	env, _ := ReuseWithError(params, logger)
+	return env
+}
+
+// ReuseWithError preserves concrete named-profile preparation failures so the
+// opt-in path cannot silently fall back to a fresh or legacy environment.
+func ReuseWithError(params ReuseParams, logger *slog.Logger) (*Environment, error) {
 	if _, err := os.Stat(params.WorkDir); err != nil {
-		return nil
+		return nil, nil
 	}
 
 	// Self-heal the root-level daemon marker on the reuse path too, so a marker
@@ -568,19 +592,36 @@ func Reuse(params ReuseParams, logger *slog.Logger) *Environment {
 	// config (especially sandbox/network access) is up to date.
 	if params.Provider == "codex" {
 		codexHome := filepath.Join(env.RootDir, codexHomeDirName)
-		// Refresh the per-task writable HOME (re-seed credential symlinks in
-		// case the user's real home changed) and recompute the sandbox
-		// writable_roots on reuse, mirroring the fresh Prepare path (MUL-4856).
-		taskHome, writableRoots, err := prepareCodexSandboxHome(env.RootDir, "", params.CodexVersion, logger)
+		var taskHome, taskTemp string
+		var writableRoots []string
+		var err error
+		if params.CodexPermissionProfileEnabled {
+			taskHome, taskTemp, err = PrepareCodexPermissionProfilePaths(env.RootDir, params.TaskTempDir, logger)
+		} else {
+			// Refresh the per-task writable HOME (re-seed credential symlinks in
+			// case the user's real home changed) and recompute the sandbox
+			// writable_roots on reuse, mirroring the fresh Prepare path (MUL-4856).
+			taskHome, writableRoots, err = prepareCodexSandboxHome(env.RootDir, "", params.CodexVersion, logger)
+		}
 		if err != nil {
+			if params.CodexPermissionProfileEnabled {
+				return nil, fmt.Errorf("execenv: refresh permission-profile task roots: %w", err)
+			}
 			logger.Warn("execenv: refresh task home failed", "error", err)
 		}
 		env.TaskHome = taskHome
-		if err := prepareCodexHomeWithOpts(codexHome, CodexHomeOptions{CodexVersion: params.CodexVersion, ResumeSessionID: params.ResumeSessionID, IsLocalDirectory: params.LocalDirectory, SessionStoreKey: codexSessionStoreKey(params.Profile, params.Task.AgentID, params.Task.IssueID), WritableRoots: writableRoots, CodexCustomArgs: params.CodexCustomArgs}, logger); err != nil {
+		env.TaskTempDir = taskTemp
+		if err := prepareCodexHomeWithOpts(codexHome, CodexHomeOptions{CodexPermissionProfileEnabled: params.CodexPermissionProfileEnabled, WorkDir: params.WorkDir, TaskHome: taskHome, TaskTempDir: taskTemp, CodexVersion: params.CodexVersion, ResumeSessionID: params.ResumeSessionID, IsLocalDirectory: params.LocalDirectory, SessionStoreKey: codexSessionStoreKey(params.Profile, params.Task.AgentID, params.Task.IssueID), WritableRoots: writableRoots, CodexCustomArgs: params.CodexCustomArgs}, logger); err != nil {
+			if params.CodexPermissionProfileEnabled {
+				return nil, fmt.Errorf("execenv: refresh permission-profile codex-home: %w", err)
+			}
 			logger.Warn("execenv: refresh codex-home failed", "error", err)
 		} else {
 			env.CodexHome = codexHome
-			if err := hydrateCodexSkills(codexHome, params.Task.AgentSkills, params.Task.DisabledRuntimeSkills, logger); err != nil {
+			if err := hydrateCodexSkillsForPolicy(codexHome, params.Task.AgentSkills, params.Task.DisabledRuntimeSkills, params.CodexPermissionProfileEnabled, logger); err != nil {
+				if params.CodexPermissionProfileEnabled {
+					return nil, fmt.Errorf("execenv: refresh permission-profile Codex skills: %w", err)
+				}
 				logger.Warn("execenv: refresh codex skills failed", "error", err)
 			}
 		}
@@ -610,7 +651,7 @@ func Reuse(params ReuseParams, logger *slog.Logger) *Environment {
 				// then blocks dispatch rather than silently dropping the bound
 				// skill.
 				logger.Warn("execenv: refresh hermes-home failed; forcing fresh prepare", "error", err)
-				return nil
+				return nil, nil
 			}
 			env.HermesHome = hermesHome
 		} else {
@@ -628,7 +669,7 @@ func Reuse(params ReuseParams, logger *slog.Logger) *Environment {
 		cursorDataDir, err := prepareCursorMcpConfig(env.RootDir, params.WorkDir, params.McpConfig, params.CursorMcpAuthSource, manifest)
 		if err != nil {
 			logger.Warn("execenv: refresh cursor mcp config failed", "error", err)
-			return nil
+			return nil, nil
 		}
 		env.CursorDataDir = cursorDataDir
 	}
@@ -653,14 +694,14 @@ func Reuse(params ReuseParams, logger *slog.Logger) *Environment {
 		})
 		if err != nil {
 			logger.Warn("execenv: refresh openclaw config failed", "error", err)
-			return nil
+			return nil, nil
 		}
 		env.OpenclawConfigPath = result.ConfigPath
 		env.OpenclawIncludeRoot = result.IncludeRoot
 	}
 
 	logger.Info("execenv: reusing env", "workdir", params.WorkDir)
-	return env
+	return env, nil
 }
 
 // hydrateCodexSkills populates the per-task CODEX_HOME/skills directory with
@@ -684,6 +725,10 @@ func Reuse(params ReuseParams, logger *slog.Logger) *Environment {
 // user-level skills natively (see context.go for the workdir-local paths
 // they use for workspace skills).
 func hydrateCodexSkills(codexHome string, workspaceSkills []SkillContextForEnv, disabledRuntimeSkills []RuntimeSkillRefForEnv, logger *slog.Logger) error {
+	return hydrateCodexSkillsForPolicy(codexHome, workspaceSkills, disabledRuntimeSkills, false, logger)
+}
+
+func hydrateCodexSkillsForPolicy(codexHome string, workspaceSkills []SkillContextForEnv, disabledRuntimeSkills []RuntimeSkillRefForEnv, permissionProfile bool, logger *slog.Logger) error {
 	skillsDir := filepath.Join(codexHome, "skills")
 	if err := os.RemoveAll(skillsDir); err != nil {
 		return fmt.Errorf("clear codex skills dir: %w", err)
@@ -695,6 +740,9 @@ func hydrateCodexSkills(codexHome string, workspaceSkills []SkillContextForEnv, 
 		if err := writeSkillFiles(skillsDir, workspaceSkills, nil); err != nil {
 			return err
 		}
+	}
+	if permissionProfile {
+		return nil
 	}
 	return ensureCodexDisabledSkillsConfig(filepath.Join(codexHome, "config.toml"), codexHome, disabledRuntimeSkills, workspaceSkills)
 }

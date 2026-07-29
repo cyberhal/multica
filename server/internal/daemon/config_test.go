@@ -477,6 +477,56 @@ func TestLoadConfig_CodexHandshakeTimeout(t *testing.T) {
 	}
 }
 
+func TestLoadConfig_CodexPermissionProfileOptIn(t *testing.T) {
+	values := []struct {
+		name  string
+		set   bool
+		value string
+		want  bool
+	}{
+		{name: "unset", set: false, want: false},
+		{name: "empty", set: true, value: "", want: false},
+		{name: "zero", set: true, value: "0", want: false},
+		{name: "true", set: true, value: "true", want: false},
+		{name: "uppercase true", set: true, value: "TRUE", want: false},
+		{name: "leading zero", set: true, value: "01", want: false},
+		{name: "one", set: true, value: "1", want: true},
+		{name: "trimmed one", set: true, value: " \t1\n", want: true},
+	}
+
+	for _, tc := range values {
+		t.Run(tc.name, func(t *testing.T) {
+			stageFakeAgent(t)
+			if !tc.set {
+				old, wasSet := os.LookupEnv("MULTICA_CODEX_PERMISSION_PROFILE")
+				if err := os.Unsetenv("MULTICA_CODEX_PERMISSION_PROFILE"); err != nil {
+					t.Fatalf("unset MULTICA_CODEX_PERMISSION_PROFILE: %v", err)
+				}
+				t.Cleanup(func() {
+					if wasSet {
+						_ = os.Setenv("MULTICA_CODEX_PERMISSION_PROFILE", old)
+						return
+					}
+					_ = os.Unsetenv("MULTICA_CODEX_PERMISSION_PROFILE")
+				})
+			} else {
+				t.Setenv("MULTICA_CODEX_PERMISSION_PROFILE", tc.value)
+			}
+
+			cfg, err := LoadConfig(Overrides{
+				ServerURL:      "http://localhost:8080",
+				WorkspacesRoot: t.TempDir(),
+			})
+			if err != nil {
+				t.Fatalf("LoadConfig: %v", err)
+			}
+			if cfg.CodexPermissionProfileEnabled != tc.want {
+				t.Fatalf("CodexPermissionProfileEnabled = %v, want %v for %q", cfg.CodexPermissionProfileEnabled, tc.want, tc.value)
+			}
+		})
+	}
+}
+
 func TestLoadConfig_OpenCodeIdleWatchdog(t *testing.T) {
 	stageFakeAgent(t)
 	t.Setenv("MULTICA_OPENCODE_IDLE_WATCHDOG", "")

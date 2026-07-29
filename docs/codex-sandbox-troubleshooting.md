@@ -1,107 +1,139 @@
-# Codex sandbox troubleshooting (macOS `no such host`)
+# Codex sandbox troubleshooting
 
-This doc explains the failure mode that caused [MUL-963][mul-963] and the
-matrix the daemon now follows when writing Codex's per-task `config.toml`.
+Multica has two Codex permission paths. The default path preserves the existing
+cross-platform compatibility behavior. A separate macOS development-machine
+path uses a daemon-owned Codex named permission profile to keep local command
+writes bounded while leaving the network open.
 
-[mul-963]: https://multica-api.copilothub.ai/issues/28c34ad2-102a-4f46-91ac-336ed78c5859
+The named-profile path is enabled only when the trimmed value of
+`MULTICA_CODEX_PERMISSION_PROFILE` is exactly `1`. Unset and every other value,
+including `true`, keep the default path. There is no equivalent CLI override.
 
 ## Symptom fingerprint
 
-| Error text                                                    | Likely cause                                                                    |
-| ------------------------------------------------------------- | ------------------------------------------------------------------------------- |
-| `dial tcp: lookup HOST: no such host`                         | **Codex Seatbelt sandbox blocking DNS** (macOS, `workspace-write` mode). |
-| `dial tcp IP:PORT: connect: connection refused`               | Server/daemon not running on that port (app-level, not sandbox).                |
-| `dial tcp IP:PORT: i/o timeout`                               | Container-level network policy or firewall (not Codex sandbox).                 |
-| `x509: certificate signed by unknown authority`               | TLS/CA issue, unrelated.                                                        |
+| Symptom | Likely layer |
+| --- | --- |
+| `dial tcp: lookup HOST: no such host` in a macOS legacy workspace-write sandbox | Codex Seatbelt blocked DNS despite the legacy network setting. |
+| `dial tcp IP:PORT: connect: connection refused` | The target service is not listening; this is usually not a sandbox decision. |
+| `dial tcp IP:PORT: i/o timeout` | A firewall, container policy, route, or unreachable target. |
+| `x509: certificate signed by unknown authority` | TLS trust or CA configuration. |
 
-If you see `no such host` *inside a Codex session on macOS* but `curl https://multica-api.copilothub.ai` from a plain shell on the same machine works, you are hitting the Seatbelt bug below.
+On the named-profile path, a bare resolver call can still be rejected by
+Seatbelt even when proxy-aware tools can reach the same hostname. Diagnose that
+path with an actual proxy-aware HTTP client, not `net.LookupHost` alone.
 
-## Root cause
+## Why the paths differ
 
-Upstream issue: [openai/codex#10390][codex-10390]. On macOS, Codex's Seatbelt
-profile for `sandbox_mode = "workspace-write"` silently ignores the
-`[sandbox_workspace_write] network_access = true` setting. The seatbelt
-policy hard-codes `CODEX_SANDBOX_NETWORK_DISABLED=1`, which blocks DNS/UDP
-syscalls. Go's `net.LookupHost` surfaces that as `no such host`.
+The legacy macOS failure is tracked upstream in
+[openai/codex#10390][codex-10390]. Codex's Seatbelt policy can ignore the
+legacy workspace-write network switch and disable DNS at the syscall layer.
+Linux Landlock does not have that macOS-specific failure.
 
-Linux (Landlock) is **not** affected — only macOS Seatbelt.
+The default path remains unchanged for hosts that have not explicitly opted in:
+
+- Linux uses Codex workspace-write isolation with its legacy network setting.
+- macOS uses the existing compatibility decision, including the unsandboxed
+  fallback when the installed Codex cannot prove working workspace-write
+  networking.
+- Windows keeps its separate compatibility behavior. Without a native sandbox
+  selection, the default path uses its existing unsandboxed fallback. An
+  explicit native Codex sandbox selection remains constrained; an invalid or
+  unreadable selection does not justify loosening it.
+
+The opt-in path does not combine a named permission profile with the legacy
+`sandbox_mode` owner. Mixing both makes it unclear which policy is effective,
+so an opted-in task refuses to start instead.
 
 [codex-10390]: https://github.com/openai/codex/issues/10390
 
-## What the daemon does now
+## Named-profile security boundary
 
-The daemon writes a *multica-managed* block into each task's
-`$CODEX_HOME/config.toml`, delimited by `# BEGIN multica-managed` /
-`# END multica-managed` markers. Anything outside the markers is left
-untouched so users can still tune Codex behavior.
+For an opted-in Codex task, the daemon is the sole owner of the permission
+profile, network proxy, granular approval policy, and reviewer selection.
+Codex commands may write only the task workspace, the task-local `HOME`, and
+that task's exact temporary directory. Another task's temp directory, the real
+user home, and other workspace-external locations are not writable.
 
-Decision matrix (see [`server/internal/daemon/execenv/codex_sandbox.go`](../server/internal/daemon/execenv/codex_sandbox.go)):
+Network access is deliberately open. Proxy-aware commands may reach public
+hosts, package registries, loopback services, link-local targets, and
+private/LAN destinations, and may bind locally. This is a compatibility choice,
+not an egress allowlist. Direct DNS sockets that bypass the Codex proxy are not
+part of the guarantee.
 
-| Host OS   | Codex version                                    | Managed block emits                                                       |
-| --------- | ------------------------------------------------ | ------------------------------------------------------------------------- |
-| non-darwin | any                                              | `sandbox_mode = "workspace-write"` + `sandbox_workspace_write.network_access = true` (dotted-key form) |
-| darwin    | ≥ `CodexDarwinNetworkAccessFixedVersion`         | same as above (upstream fix in effect)                                    |
-| darwin    | older / unknown (current default)                | `sandbox_mode = "danger-full-access"` + warn-level log                     |
+Reads retain Codex's broad workspace-profile semantics. Broad reads combined
+with open network mean a malicious command can read host data and exfiltrate
+it. The opt-in boundary reduces unintended host writes; it is not a data-loss
+prevention or read-confinement boundary.
 
-The managed block is always hoisted to the top of `config.toml` and uses
-TOML dotted-key syntax rather than a `[sandbox_workspace_write]` section
-header. Both are load-bearing: if the block sat after a user table like
-`[permissions.multica]`, a bare `sandbox_mode = "..."` line would be parsed
-as `permissions.multica.sandbox_mode` and Codex would silently ignore it.
+The write ceiling covers local commands run inside the Codex sandbox. MCP
+servers, apps, browser/computer-use capabilities, and other host-side tools use
+their own authorization models and are outside this guarantee. Treat enabling
+those integrations as a separate trust decision.
 
-`CodexDarwinNetworkAccessFixedVersion` is an empty string today, meaning *no
-known fixed release yet*. Bump it once a tagged Codex release includes the
-upstream fix.
+## Configuration and review ownership
 
-When the daemon falls back to `danger-full-access`, it logs at `WARN`:
+The daemon preserves compatible non-security user settings, but removes the
+security namespace from the task-local copy before publishing its own policy.
+Shared config, profile-selection files, daemon arguments, runtime arguments,
+and agent custom arguments cannot replace the managed profile, roots, network,
+approval policy, or reviewer.
 
-```
-codex sandbox: falling back to danger-full-access on macOS
-  reason=codex on macOS: seatbelt ignores sandbox_workspace_write.network_access (openai/codex#10390) ...
-  codex_version=0.121.0
-  hint=upgrade Codex CLI (e.g. `brew upgrade codex` or `npm i -g @openai/codex`) ...
-  config_path=/.../codex-home/config.toml
-```
+Project config has higher precedence and cannot be allowed to become a second
+security owner. A project-level security setting or project `.codex/rules`
+therefore blocks an opted-in task before Codex starts. The daemon does not
+modify the source repository or the user's shared config; unrelated project
+settings remain usable. Rules are treated as security input because an
+`allow` or `prompt` rule can request execution outside the sandbox.
 
-## Quick self-check commands
+Every opted-in task uses Codex Auto-review. Requests to escape the sandbox or
+expand permissions are denied, and an unexpected approval request reaching the
+daemon is declined rather than echoed back as a grant. Reviewer unavailability,
+denial, timeout, or an invalid response never widens the filesystem boundary.
+MCP elicitations are declined in this phase; an Auto-review event would not make
+an MCP server part of the local-command sandbox.
 
-From the host shell (outside the sandbox):
+## Fail-closed diagnostics
 
-```bash
-# Is the Multica API reachable at all?
-curl -sSf https://multica-api.copilothub.ai/healthz
-```
+The named-profile path must prove support from the actual Codex executable,
+the final managed config, and the effective app-server response. If capability
+probing, config sanitization, proxy startup, policy provenance, or project
+conflict detection is inconclusive, the task does not start. It never falls
+back to `danger-full-access` or silently resumes through the default path.
 
-From inside a Codex session (after the daemon writes its config):
+Capability errors should identify the selected executable, detected version,
+missing capability, or conflicting config layer while redacting credentials
+and unrelated sensitive paths. Upgrade that user-selected Codex installation
+and retry the probe; Multica does not install a replacement, switch
+executables, or reduce the requested security posture automatically. Keep the
+opt-in disabled on a machine that cannot pass the gate.
 
-```bash
-multica issue list --limit 1 --output json >/dev/null && echo OK
-```
+Do not treat generated TOML or a successful version check as sufficient proof.
+The current executable's behavior is authoritative.
 
-If the host curl works but the Codex-session call fails with `no such host`,
-the sandbox is the culprit; confirm the daemon picked the right policy by
-looking at the managed block in `$CODEX_HOME/config.toml`.
+## Real macOS smoke gate
 
-## Options and trade-offs
+Enabling the opt-in on a machine is a deployment gate backed by real macOS
+Seatbelt behavior. The smoke must use the installed Codex and demonstrate both
+positive usability and negative isolation: writes succeed in the three managed
+roots and fail in pre-created external sentinels; proxy-aware networking reaches
+public, loopback, and available private/LAN targets; the same boundary survives
+resume; Auto-review outcomes remain visible without widening the boundary; and
+project-rule conflicts fail before startup.
 
-- **A. Domain-scoped `permissions` profile** (tight): when the upstream
-  `network_access` fix is available, prefer writing a `permissions.multica`
-  profile that allows only `multica-api.copilothub.ai` and
-  `multica-static.copilothub.ai`. Keeps filesystem sandbox intact.
-- **B. `danger-full-access`** (current macOS fallback): drops the whole
-  Seatbelt profile. Simplest reliable workaround until the upstream fix is
-  released.
-- **C. Upgrade Codex CLI**: `brew upgrade codex` or `npm i -g @openai/codex`.
-  Once a release containing [openai/codex#10390][codex-10390] is installed,
-  bump `CodexDarwinNetworkAccessFixedVersion` in `codex_sandbox.go` and
-  option A/the workspace-write path takes over automatically.
+If any negative check unexpectedly succeeds, or any required positive check
+fails, leave the opt-in disabled and update the capability facts before changing
+policy. Expanding permissions to make the smoke pass violates the purpose of
+the path.
 
-## If you need to hand-verify
+## Where the policy lives
 
-```bash
-# Inspect the managed block the daemon wrote for a given task.
-sed -n '/# BEGIN multica-managed/,/# END multica-managed/p' \
-  ~/multica_workspaces/$WORKSPACE_ID/$TASK_SHORT/codex-home/config.toml
-```
+- Task-local paths and Codex config materialization belong in
+  [`server/internal/daemon/execenv/`](../server/internal/daemon/execenv/).
+- Opt-in, capability gating, and task lifecycle belong in
+  [`server/internal/daemon/`](../server/internal/daemon/).
+- Codex app-server policy, provenance checks, approvals, and review events
+  belong in [`server/pkg/agent/`](../server/pkg/agent/).
 
-The block is idempotent — re-running a task rewrites it in place.
+These directories are the source of truth for current mechanics. This document
+defines why the two paths exist and how to interpret their security boundary;
+it intentionally does not mirror their helpers, flags, or test inventory.

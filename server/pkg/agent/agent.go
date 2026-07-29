@@ -74,6 +74,13 @@ type ExecOptions struct {
 	// "priority", displayed as Fast). Empty means inherit local Codex config.
 	// Other providers ignore this field.
 	ServiceTier string
+	// CodexPermissionPolicy enables the daemon-owned named-permission-profile
+	// protocol path for Codex. Nil preserves the legacy Codex behavior.
+	CodexPermissionPolicy *CodexPermissionPolicy
+	// OnCodexPermissionPolicyVerified runs after an opt-in thread start/resume
+	// response proves the complete effective policy and before turn/start is
+	// sent. A non-nil error aborts the run without submitting model input.
+	OnCodexPermissionPolicyVerified func() error
 	// OpenclawMode chooses between local (embedded) and gateway routing for
 	// the openclaw backend. "" or "local" keeps the historical behaviour —
 	// the daemon spawns `openclaw agent --local …` and the agent loop runs
@@ -124,6 +131,8 @@ const (
 	MessageStatus     MessageType = "status"
 	MessageError      MessageType = "error"
 	MessageLog        MessageType = "log"
+	// MessageReview is a compact, replayable Auto-review lifecycle record.
+	MessageReview MessageType = "review"
 )
 
 // Message is a unified event emitted by an agent during execution.
@@ -206,14 +215,16 @@ type Result struct {
 
 // Config configures a Backend instance.
 type Config struct {
-	ExecutablePath string            // path to CLI binary (claude, codebuddy, codex, copilot, opencode, openclaw, hermes, pi, cursor, kimi, kiro-cli, agy, qodercli, traecli, grok, qwen)
-	CLIVersion     string            // detected version paired with ExecutablePath; observation only, never used to choose behavior
-	Env            map[string]string // extra environment variables
-	Logger         *slog.Logger
-	TaskID         string
-	RuntimeID      string
-	DaemonVersion  string
-	CodexVersion   string
+	ExecutablePath          string            // path to CLI binary (claude, codebuddy, codex, copilot, opencode, openclaw, hermes, pi, cursor, kimi, kiro-cli, agy, qodercli, traecli, grok, qwen)
+	CLIVersion              string            // detected version paired with ExecutablePath; observation only, never used to choose behavior
+	CodexExecutableSHA256   string            // daemon-probed identity required by the managed Codex permission-profile path; empty on legacy paths
+	CodexExecutableRealPath string            // resolved executable paired with CodexExecutableSHA256; empty on legacy paths
+	Env                     map[string]string // extra environment variables
+	Logger                  *slog.Logger
+	TaskID                  string
+	RuntimeID               string
+	DaemonVersion           string
+	CodexVersion            string
 }
 
 // New creates a Backend for the given agent type.

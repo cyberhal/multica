@@ -77,6 +77,64 @@ func TestPreparationHelperRoundTripsReuse(t *testing.T) {
 	}
 }
 
+func TestPreparationHelperRoundTripsCodexPermissionProfileRoots(t *testing.T) {
+	sharedHome := t.TempDir()
+	if err := os.WriteFile(filepath.Join(sharedHome, "config.toml"), []byte(`model = "o3"`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CODEX_HOME", sharedHome)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	params := PrepareParams{
+		WorkspacesRoot:                t.TempDir(),
+		WorkspaceID:                   "ws-helper-codex-profile",
+		TaskID:                        "77777777-6666-5555-4444-333333333333",
+		Provider:                      "codex",
+		CodexPermissionProfileEnabled: true,
+		Task:                          TaskContextForEnv{IssueID: "issue-helper-codex-profile"},
+	}
+	env, err := PrepareIsolated(ctx, preparationHelperTestCommand(), params, logger)
+	if err != nil {
+		t.Fatalf("PrepareIsolated named profile: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(env.TaskTempDir) })
+	if env.TaskHome == "" || env.TaskTempDir == "" || env.CodexHome == "" {
+		t.Fatalf("isolated prepared roots are incomplete: %#v", env)
+	}
+
+	reused, err := ReuseIsolated(ctx, preparationHelperTestCommand(), ReuseParams{
+		WorkspacesRoot:                params.WorkspacesRoot,
+		WorkDir:                       env.WorkDir,
+		Provider:                      params.Provider,
+		CodexPermissionProfileEnabled: true,
+		Task:                          params.Task,
+	}, logger)
+	if err != nil {
+		t.Fatalf("ReuseIsolated named profile: %v", err)
+	}
+	if reused == nil || reused.TaskHome != env.TaskHome || reused.TaskTempDir != env.TaskTempDir || reused.CodexHome != env.CodexHome {
+		t.Fatalf("isolated reused roots = %#v, want HOME %q temp %q CODEX_HOME %q", reused, env.TaskHome, env.TaskTempDir, env.CodexHome)
+	}
+}
+
+func TestPreparationHelperMaterializesCodexPermissionProfileConfig(t *testing.T) {
+	fx := newCodexPermissionProfileFixture(t, `model = "o3"`)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	result, err := MaterializeCodexPermissionProfileConfigIsolated(ctx, preparationHelperTestCommand(), fx.input)
+	if err != nil {
+		t.Fatalf("MaterializeCodexPermissionProfileConfigIsolated: %v", err)
+	}
+	data, err := os.ReadFile(fx.input.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateCodexPermissionProfileConfig(data, result); err != nil {
+		t.Fatalf("isolated materialized config: %v", err)
+	}
+}
+
 func TestPreparationHelperRoundTripsProjectResources(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

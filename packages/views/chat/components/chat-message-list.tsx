@@ -17,7 +17,7 @@ import {
   TooltipTrigger,
   TooltipContent,
 } from "@multica/ui/components/ui/tooltip";
-import { ChevronRight, ChevronDown, Brain, AlertCircle, AlertTriangle, Copy } from "lucide-react";
+import { ChevronRight, ChevronDown, Brain, AlertCircle, AlertTriangle, Copy, Shield } from "lucide-react";
 import { useScrollFade } from "@multica/ui/hooks/use-scroll-fade";
 import { isTaskMessageTaskId, taskMessagesOptions } from "@multica/core/chat/queries";
 import { RichContent } from "../../rich-content";
@@ -830,6 +830,8 @@ function ItemRow({ item }: { item: ChatTimelineItem }) {
       return <ThinkingRow item={item} />;
     case "error":
       return <ErrorRow item={item} />;
+    case "review":
+      return <ReviewRow item={item} />;
     default:
       return null;
   }
@@ -950,6 +952,16 @@ function ErrorRow({ item }: { item: ChatTimelineItem }) {
     <div className="flex items-start gap-1.5 px-1 -mx-1 py-0.5 text-xs">
       <AlertCircle className="h-3 w-3 shrink-0 text-destructive mt-0.5" />
       <span className="text-destructive">{item.content}</span>
+    </div>
+  );
+}
+
+function ReviewRow({ item }: { item: ChatTimelineItem }) {
+  if (!item.content) return null;
+  return (
+    <div className="flex items-start gap-1.5 px-1 -mx-1 py-0.5 text-xs">
+      <Shield className="h-3 w-3 shrink-0 text-muted-foreground mt-0.5" />
+      <span className="text-muted-foreground">{item.content}</span>
     </div>
   );
 }

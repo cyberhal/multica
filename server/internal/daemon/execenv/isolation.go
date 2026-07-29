@@ -20,15 +20,17 @@ import (
 const PreparationHelperArg = "__multica_execenv_prepare"
 
 const (
-	preparationActionPrepare = "prepare"
-	preparationActionReuse   = "reuse"
-	preparationWaitDelay     = 2 * time.Second
+	preparationActionPrepare                 = "prepare"
+	preparationActionReuse                   = "reuse"
+	preparationActionMaterializeCodexProfile = "materialize_codex_permission_profile"
+	preparationWaitDelay                     = 2 * time.Second
 )
 
 type preparationRequest struct {
-	Action  string         `json:"action"`
-	Prepare *PrepareParams `json:"prepare,omitempty"`
-	Reuse   *ReuseParams   `json:"reuse,omitempty"`
+	Action                  string                             `json:"action"`
+	Prepare                 *PrepareParams                     `json:"prepare,omitempty"`
+	Reuse                   *ReuseParams                       `json:"reuse,omitempty"`
+	MaterializeCodexProfile *CodexPermissionProfileConfigInput `json:"materialize_codex_profile,omitempty"`
 }
 
 // preparationOpenclawGatewayPin is the private helper-protocol view of an
@@ -48,14 +50,16 @@ type preparationReuseParams struct {
 }
 
 type preparationRequestPayload struct {
-	Action  string                    `json:"action"`
-	Prepare *preparationPrepareParams `json:"prepare,omitempty"`
-	Reuse   *preparationReuseParams   `json:"reuse,omitempty"`
+	Action                  string                             `json:"action"`
+	Prepare                 *preparationPrepareParams          `json:"prepare,omitempty"`
+	Reuse                   *preparationReuseParams            `json:"reuse,omitempty"`
+	MaterializeCodexProfile *CodexPermissionProfileConfigInput `json:"materialize_codex_profile,omitempty"`
 }
 
 type preparationResponse struct {
-	Environment *Environment `json:"environment,omitempty"`
-	Error       string       `json:"error,omitempty"`
+	Environment            *Environment                        `json:"environment,omitempty"`
+	CodexPermissionProfile *CodexPermissionProfileConfigResult `json:"codex_permission_profile,omitempty"`
+	Error                  string                              `json:"error,omitempty"`
 }
 
 // PrepareIsolated executes Prepare in a killable helper process. command must
@@ -78,28 +82,52 @@ func ReuseIsolated(ctx context.Context, command []string, params ReuseParams, lo
 	}, logger)
 }
 
+// MaterializeCodexPermissionProfileConfigIsolated executes the final security
+// config transaction in the same killable helper boundary as Prepare/Reuse.
+func MaterializeCodexPermissionProfileConfigIsolated(ctx context.Context, command []string, input CodexPermissionProfileConfigInput) (CodexPermissionProfileConfigResult, error) {
+	response, err := runPreparationProcessResponse(ctx, command, preparationRequest{
+		Action:                  preparationActionMaterializeCodexProfile,
+		MaterializeCodexProfile: &input,
+	}, nil)
+	if err != nil {
+		return CodexPermissionProfileConfigResult{}, err
+	}
+	if response.CodexPermissionProfile == nil {
+		return CodexPermissionProfileConfigResult{}, errors.New("execenv: preparation helper returned no Codex permission profile")
+	}
+	return *response.CodexPermissionProfile, nil
+}
+
 func runPreparationProcess(ctx context.Context, command []string, request preparationRequest, logger *slog.Logger) (*Environment, error) {
+	response, err := runPreparationProcessResponse(ctx, command, request, logger)
+	if err != nil {
+		return nil, err
+	}
+	return response.Environment, nil
+}
+
+func runPreparationProcessResponse(ctx context.Context, command []string, request preparationRequest, logger *slog.Logger) (preparationResponse, error) {
 	if len(command) == 0 || strings.TrimSpace(command[0]) == "" {
-		return nil, errors.New("execenv: preparation helper command is empty")
+		return preparationResponse{}, errors.New("execenv: preparation helper command is empty")
 	}
 	if ctx.Err() != nil {
-		return nil, context.Cause(ctx)
+		return preparationResponse{}, context.Cause(ctx)
 	}
 	payload, err := marshalPreparationRequest(request)
 	if err != nil {
-		return nil, fmt.Errorf("execenv: encode preparation request: %w", err)
+		return preparationResponse{}, fmt.Errorf("execenv: encode preparation request: %w", err)
 	}
 
 	cmd := exec.Command(command[0], command[1:]...)
 	controller, err := newPreparationProcessController(cmd)
 	if err != nil {
-		return nil, fmt.Errorf("execenv: create preparation process controller: %w", err)
+		return preparationResponse{}, fmt.Errorf("execenv: create preparation process controller: %w", err)
 	}
 	defer controller.close()
 	cmd.WaitDelay = preparationWaitDelay
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		return nil, fmt.Errorf("execenv: create preparation stdin: %w", err)
+		return preparationResponse{}, fmt.Errorf("execenv: create preparation stdin: %w", err)
 	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -107,7 +135,7 @@ func runPreparationProcess(ctx context.Context, command []string, request prepar
 
 	if err := cmd.Start(); err != nil {
 		stdin.Close()
-		return nil, fmt.Errorf("execenv: start preparation helper: %w", err)
+		return preparationResponse{}, fmt.Errorf("execenv: start preparation helper: %w", err)
 	}
 	// The helper blocks decoding stdin. Attach it to the platform's process-tree
 	// boundary before releasing the finite request payload, so it cannot spawn a
@@ -117,7 +145,7 @@ func runPreparationProcess(ctx context.Context, command []string, request prepar
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		_ = controller.finish()
-		return nil, fmt.Errorf("execenv: attach preparation helper process: %w", err)
+		return preparationResponse{}, fmt.Errorf("execenv: attach preparation helper process: %w", err)
 	}
 
 	writeDone := make(chan error, 1)
@@ -139,36 +167,36 @@ func runPreparationProcess(ctx context.Context, command []string, request prepar
 	writeErr := <-writeDone
 	finishErr := controller.finish()
 	if lifecycleErr := errors.Join(stopErr, finishErr); lifecycleErr != nil {
-		return nil, fmt.Errorf("execenv: stop preparation process tree: %w", lifecycleErr)
+		return preparationResponse{}, fmt.Errorf("execenv: stop preparation process tree: %w", lifecycleErr)
 	}
 	// The context cause is the daemon's stable failure contract. Prefer it over
 	// the platform-specific process exit text ("signal: killed", exit 1, ...).
 	if ctx.Err() != nil {
-		return nil, context.Cause(ctx)
+		return preparationResponse{}, context.Cause(ctx)
 	}
 	if err != nil {
 		if detail := strings.TrimSpace(stderr.String()); detail != "" {
-			return nil, fmt.Errorf("execenv: preparation helper failed: %w: %s", err, detail)
+			return preparationResponse{}, fmt.Errorf("execenv: preparation helper failed: %w: %s", err, detail)
 		}
-		return nil, fmt.Errorf("execenv: preparation helper failed: %w", err)
+		return preparationResponse{}, fmt.Errorf("execenv: preparation helper failed: %w", err)
 	}
 	if writeErr != nil {
-		return nil, fmt.Errorf("execenv: write preparation request: %w", writeErr)
+		return preparationResponse{}, fmt.Errorf("execenv: write preparation request: %w", writeErr)
 	}
 
 	var response preparationResponse
 	if err := json.Unmarshal(stdout.Bytes(), &response); err != nil {
-		return nil, fmt.Errorf("execenv: decode preparation response: %w", err)
+		return preparationResponse{}, fmt.Errorf("execenv: decode preparation response: %w", err)
 	}
 	if response.Error != "" {
-		return nil, errors.New(response.Error)
+		return preparationResponse{}, errors.New(response.Error)
 	}
 	if response.Environment != nil {
 		// logger is intentionally omitted from JSON. Reattach the owning daemon's
 		// logger so later cleanup retains its normal diagnostics.
 		response.Environment.logger = logger
 	}
-	return response.Environment, nil
+	return response, nil
 }
 
 // marshalPreparationRequest builds the private parent-to-helper payload. A
@@ -176,7 +204,7 @@ func runPreparationProcess(ctx context.Context, command []string, request prepar
 // this trusted local process boundary; ordinary json.Marshal calls on the
 // public type remain redacted.
 func marshalPreparationRequest(request preparationRequest) ([]byte, error) {
-	payload := preparationRequestPayload{Action: request.Action}
+	payload := preparationRequestPayload{Action: request.Action, MaterializeCodexProfile: request.MaterializeCodexProfile}
 	if request.Prepare != nil {
 		payload.Prepare = &preparationPrepareParams{
 			PrepareParams:   request.Prepare,
@@ -215,7 +243,7 @@ func RunPreparationHelper(in io.Reader, out io.Writer, logger *slog.Logger) erro
 	var response preparationResponse
 	switch request.Action {
 	case preparationActionPrepare:
-		if request.Prepare == nil || request.Reuse != nil {
+		if request.Prepare == nil || request.Reuse != nil || request.MaterializeCodexProfile != nil {
 			return errors.New("invalid prepare request")
 		}
 		env, err := Prepare(*request.Prepare, logger)
@@ -224,10 +252,24 @@ func RunPreparationHelper(in io.Reader, out io.Writer, logger *slog.Logger) erro
 			response.Error = err.Error()
 		}
 	case preparationActionReuse:
-		if request.Reuse == nil || request.Prepare != nil {
+		if request.Reuse == nil || request.Prepare != nil || request.MaterializeCodexProfile != nil {
 			return errors.New("invalid reuse request")
 		}
-		response.Environment = Reuse(*request.Reuse, logger)
+		env, err := ReuseWithError(*request.Reuse, logger)
+		response.Environment = env
+		if err != nil {
+			response.Error = err.Error()
+		}
+	case preparationActionMaterializeCodexProfile:
+		if request.MaterializeCodexProfile == nil || request.Prepare != nil || request.Reuse != nil {
+			return errors.New("invalid Codex permission-profile materialization request")
+		}
+		result, err := MaterializeCodexPermissionProfileConfig(*request.MaterializeCodexProfile)
+		response.CodexPermissionProfile = &result
+		if err != nil {
+			response.CodexPermissionProfile = nil
+			response.Error = err.Error()
+		}
 	default:
 		return fmt.Errorf("unknown preparation action %q", request.Action)
 	}

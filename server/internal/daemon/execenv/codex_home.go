@@ -46,6 +46,15 @@ var codexModelsCacheConfigFiles = []string{
 // CodexHomeOptions carries optional inputs for prepareCodexHomeWithOpts that
 // affect the generated per-task config.toml.
 type CodexHomeOptions struct {
+	// CodexPermissionProfileEnabled selects the separately materialized named
+	// permission-profile path. The legacy config writer remains unchanged when
+	// false.
+	CodexPermissionProfileEnabled bool
+	// WorkDir, TaskHome, and TaskTempDir are the already-created canonical roots
+	// consumed by the final named-profile transaction.
+	WorkDir     string
+	TaskHome    string
+	TaskTempDir string
 	// CodexVersion is the detected Codex CLI version (e.g. "0.121.0"). Empty
 	// means unknown; on macOS, unknown is treated as "probably broken" so the
 	// daemon falls back to danger-full-access for network access. See
@@ -232,6 +241,12 @@ func prepareCodexHomeWithOpts(codexHome string, opts CodexHomeOptions, logger *s
 	// stale or absent copy as "unconfigured" and loosen (MUL-4957).
 	var configSyncErr error
 	for _, name := range codexCopiedFiles {
+		if opts.CodexPermissionProfileEnabled && name == "config.toml" {
+			// The named-profile path publishes config.toml once, after the daemon
+			// has assembled the final shell environment. Never overwrite the last
+			// valid task config with an intermediate shared copy on reuse.
+			continue
+		}
 		src := filepath.Join(sharedHome, name)
 		dst := filepath.Join(codexHome, name)
 		if err := syncCopiedFile(src, dst); err != nil {
@@ -247,11 +262,17 @@ func prepareCodexHomeWithOpts(codexHome string, opts CodexHomeOptions, logger *s
 	// `missing field path` and bails out of `thread/start`. Multica writes the
 	// agent's active skills directly to `codex-home/skills/`, so the
 	// user-level registry is redundant here. See codex_skill_strip.go.
-	if err := sanitizeCopiedCodexConfig(filepath.Join(codexHome, "config.toml")); err != nil {
-		logger.Warn("execenv: codex-home sanitize config failed", "error", err)
+	if !opts.CodexPermissionProfileEnabled {
+		if err := sanitizeCopiedCodexConfig(filepath.Join(codexHome, "config.toml")); err != nil {
+			logger.Warn("execenv: codex-home sanitize config failed", "error", err)
+		}
 	}
 
-	if err := syncCodexModelCatalog(codexHome, sharedHome); err != nil {
+	modelCatalogConfig := filepath.Join(codexHome, "config.toml")
+	if opts.CodexPermissionProfileEnabled {
+		modelCatalogConfig = filepath.Join(sharedHome, "config.toml")
+	}
+	if err := syncCodexModelCatalogFromConfig(codexHome, sharedHome, modelCatalogConfig); err != nil {
 		return fmt.Errorf("sync codex model_catalog_json: %w", err)
 	}
 
@@ -269,6 +290,10 @@ func prepareCodexHomeWithOpts(codexHome string, opts CodexHomeOptions, logger *s
 
 	if err := exposeSharedCodexPluginCache(codexHome, sharedHome); err != nil {
 		logger.Warn("execenv: codex-home plugin cache exposure failed", "error", err)
+	}
+
+	if opts.CodexPermissionProfileEnabled {
+		return nil
 	}
 
 	// Write a daemon-managed sandbox block into config.toml. On macOS we may
@@ -828,7 +853,10 @@ func linkCodexRollout(src, dst string) error {
 }
 
 func syncCodexModelCatalog(codexHome, sharedHome string) error {
-	configPath := filepath.Join(codexHome, "config.toml")
+	return syncCodexModelCatalogFromConfig(codexHome, sharedHome, filepath.Join(codexHome, "config.toml"))
+}
+
+func syncCodexModelCatalogFromConfig(codexHome, sharedHome, configPath string) error {
 	data, err := os.ReadFile(configPath)
 	if os.IsNotExist(err) {
 		return nil

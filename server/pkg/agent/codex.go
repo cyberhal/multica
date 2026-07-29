@@ -725,6 +725,13 @@ func isCodexBareTomlKey(s string) bool {
 }
 
 func (b *codexBackend) Execute(ctx context.Context, prompt string, opts ExecOptions) (*Session, error) {
+	if opts.CodexPermissionPolicy != nil {
+		policy, err := opts.CodexPermissionPolicy.snapshot(opts.Cwd)
+		if err != nil {
+			return nil, fmt.Errorf("invalid Codex permission policy: %w", err)
+		}
+		opts.CodexPermissionPolicy = policy
+	}
 	firstSession, err := b.executeOnce(ctx, prompt, opts, 1)
 	if err != nil {
 		return nil, err
@@ -829,7 +836,13 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 	if execPath == "" {
 		execPath = "codex"
 	}
-	if _, err := exec.LookPath(execPath); err != nil {
+	if opts.CodexPermissionPolicy != nil {
+		var err error
+		execPath, err = verifyCodexExecutableIdentity(execPath, b.cfg.CodexExecutableRealPath, b.cfg.CodexExecutableSHA256)
+		if err != nil {
+			return nil, fmt.Errorf("prove managed Codex executable identity before launch: %w", err)
+		}
+	} else if _, err := exec.LookPath(execPath); err != nil {
 		return nil, fmt.Errorf("codex executable not found at %q: %w", execPath, err)
 	}
 
@@ -854,25 +867,27 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 	// inline env-bearing TOML would defeat the redaction. Writing through
 	// config.toml at 0o600 keeps the secret values out of argv and logs.
 	codexHome := strings.TrimSpace(b.cfg.Env["CODEX_HOME"])
-	if codexHome != "" {
-		if err := ensureCodexMcpConfig(filepath.Join(codexHome, "config.toml"), opts.McpConfig, b.cfg.Logger); err != nil {
+	if opts.CodexPermissionPolicy == nil {
+		if codexHome != "" {
+			if err := ensureCodexMcpConfig(filepath.Join(codexHome, "config.toml"), opts.McpConfig, b.cfg.Logger); err != nil {
+				// Fail closed when we can't materialise the managed config.
+				// Warning-and-launching would silently fall back to the
+				// user's global `~/.codex/config.toml` MCP servers and
+				// look indistinguishable from "the saved config was
+				// applied", which is exactly the surprise the MCP Tab is
+				// supposed to remove.
+				cancel()
+				return nil, fmt.Errorf("apply codex mcp_config: %w", err)
+			}
+		} else if hasManagedCodexMcpConfig(opts.McpConfig) {
 			// Fail closed when we can't materialise the managed config.
-			// Warning-and-launching would silently fall back to the
-			// user's global `~/.codex/config.toml` MCP servers and
-			// look indistinguishable from "the saved config was
-			// applied", which is exactly the surprise the MCP Tab is
-			// supposed to remove.
+			// A missing CODEX_HOME would silently inherit host MCP config.
 			cancel()
-			return nil, fmt.Errorf("apply codex mcp_config: %w", err)
+			return nil, fmt.Errorf("codex: mcp_config is set but CODEX_HOME env var is not configured; cannot apply managed MCP")
 		}
-	} else if hasManagedCodexMcpConfig(opts.McpConfig) {
-		// Managed mcp_config saved but no CODEX_HOME to anchor it.
-		// Same reasoning as above: silently launching would inherit
-		// whatever MCP setup the host user has, which is the wrong
-		// shape of failure.
-		cancel()
-		return nil, fmt.Errorf("codex: mcp_config is set but CODEX_HOME env var is not configured; cannot apply managed MCP")
 	}
+	// The opt-in path's config (including MCP) is published by the daemon as
+	// one validated transaction. Do not rewrite it piecemeal here.
 
 	if codexHome != "" {
 		// The daemon owns shell_environment_policy in the task-local config.
@@ -881,7 +896,17 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 		opts.ExtraArgs = filterCodexShellEnvConfigOverrides(opts.ExtraArgs, b.cfg.Logger)
 		opts.CustomArgs = filterCodexShellEnvConfigOverrides(opts.CustomArgs, b.cfg.Logger)
 	}
-	codexArgs := buildCodexArgs(opts, b.cfg.Logger)
+	var codexArgs []string
+	if opts.CodexPermissionPolicy != nil {
+		var err error
+		codexArgs, err = buildCodexManagedArgs(opts, b.cfg.Logger)
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+	} else {
+		codexArgs = buildCodexArgs(opts, b.cfg.Logger)
+	}
 	cmd := exec.CommandContext(runCtx, execPath, codexArgs...)
 	hideAgentWindow(cmd)
 	// Run codex in its own process group so a cancel-on-stuck cleanup
@@ -969,6 +994,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 
 	c := &codexClient{
 		cfg:                  b.cfg,
+		permissionPolicy:     opts.CodexPermissionPolicy,
 		stdin:                stdin,
 		pending:              make(map[int]*pendingRPC),
 		processDone:          make(chan struct{}),
@@ -1304,6 +1330,10 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 		// must not drift independently).
 		applyCodexReasoningEffort(turnParams, opts.ThinkingLevel)
 		applyCodexServiceTier(turnParams, opts.ServiceTier)
+		if err := applyCodexManagedTurnPolicy(turnParams, opts.CodexPermissionPolicy); err != nil {
+			resCh <- Result{Status: "failed", Error: err.Error(), DurationMs: time.Since(startTime).Milliseconds(), SessionID: threadID}
+			return
+		}
 		waitingForTurn := true
 		var timeoutDiagnostic codexTimeoutDiagnostic
 		var processExitErr error
@@ -1576,13 +1606,31 @@ func (c *codexClient) startOrResumeThread(ctx context.Context, opts ExecOptions,
 		// resume must honour the live config, not the stored one.
 		applyCodexReasoningEffort(resumeParams, opts.ThinkingLevel)
 		applyCodexServiceTier(resumeParams, opts.ServiceTier)
+		applyCodexManagedThreadPolicy(resumeParams, opts.CodexPermissionPolicy)
 		resumeResult, err := c.request(ctx, "thread/resume", resumeParams)
 		if err == nil {
-			if threadID := extractThreadID(resumeResult); threadID != "" {
+			threadID := extractThreadID(resumeResult)
+			if opts.CodexPermissionPolicy != nil {
+				var validateErr error
+				threadID, validateErr = validateCodexManagedThreadResponse(resumeResult, opts.CodexPermissionPolicy)
+				if validateErr != nil {
+					return "", false, fmt.Errorf("codex thread/resume policy validation failed: %w", validateErr)
+				}
+			}
+			if threadID != "" {
+				if err := runCodexPolicyVerifiedCallback(opts); err != nil {
+					return "", false, err
+				}
 				return threadID, true, nil
+			}
+			if opts.CodexPermissionPolicy != nil {
+				return "", false, fmt.Errorf("codex thread/resume returned no thread ID")
 			}
 			logger.Warn("codex thread/resume returned no thread ID; falling back to thread/start", "prior_thread_id", priorThreadID)
 		} else {
+			if opts.CodexPermissionPolicy != nil && !isCodexManagedMissingThreadOrRollout(err, priorThreadID) {
+				return "", false, fmt.Errorf("codex thread/resume failed: %w", err)
+			}
 			if isCodexTransportError(err) {
 				logger.Warn("codex thread/resume failed due to transport error; not falling back to thread/start", "prior_thread_id", priorThreadID, "error", err)
 				return "", false, fmt.Errorf("codex thread/resume failed: %w", err)
@@ -1612,6 +1660,7 @@ func (c *codexClient) startOrResumeThread(ctx context.Context, opts ExecOptions,
 		"experimentalRawEvents":  false,
 		"persistExtendedHistory": true,
 	}
+	applyCodexManagedThreadPolicy(startParams, opts.CodexPermissionPolicy)
 	applyCodexReasoningEffort(startParams, opts.ThinkingLevel)
 	applyCodexServiceTier(startParams, opts.ServiceTier)
 	c.threadStartSent = true
@@ -1630,8 +1679,17 @@ func (c *codexClient) startOrResumeThread(ctx context.Context, opts ExecOptions,
 		return "", false, fmt.Errorf("codex thread/start failed: %w", err)
 	}
 	threadID := extractThreadID(startResult)
+	if opts.CodexPermissionPolicy != nil {
+		threadID, err = validateCodexManagedThreadResponse(startResult, opts.CodexPermissionPolicy)
+		if err != nil {
+			return "", false, fmt.Errorf("codex thread/start policy validation failed: %w", err)
+		}
+	}
 	if threadID == "" {
 		return "", false, fmt.Errorf("codex thread/start returned no thread ID")
+	}
+	if err := runCodexPolicyVerifiedCallback(opts); err != nil {
+		return "", false, err
 	}
 	logger.Info("codex lifecycle",
 		"phase", "thread_start_response",
@@ -1646,6 +1704,25 @@ func (c *codexClient) startOrResumeThread(ctx context.Context, opts ExecOptions,
 	)
 	c.trySetThreadName(ctx, threadID, opts.ThreadName, logger)
 	return threadID, false, nil
+}
+
+func runCodexPolicyVerifiedCallback(opts ExecOptions) error {
+	if opts.CodexPermissionPolicy == nil || opts.OnCodexPermissionPolicyVerified == nil {
+		return nil
+	}
+	if err := opts.OnCodexPermissionPolicyVerified(); err != nil {
+		return fmt.Errorf("codex permission policy verification callback failed: %w", err)
+	}
+	return nil
+}
+
+func isCodexManagedMissingThreadOrRollout(err error, requestedThreadID string) bool {
+	var rpcErr *codexRPCError
+	if !errors.As(err, &rpcErr) || rpcErr.Method != "thread/resume" || rpcErr.Code != -32600 || requestedThreadID == "" {
+		return false
+	}
+	want := "no rollout found for thread id " + requestedThreadID
+	return strings.TrimSpace(strings.ToLower(rpcErr.Message)) == strings.ToLower(want)
 }
 
 func (c *codexClient) trySetThreadName(ctx context.Context, threadID, name string, logger *slog.Logger) {
@@ -1877,6 +1954,7 @@ func describeCodexSemanticActivity(msg Message) string {
 
 type codexClient struct {
 	cfg                Config
+	permissionPolicy   *CodexPermissionPolicy
 	stdin              interface{ Write([]byte) (int, error) }
 	mu                 sync.Mutex
 	nextID             int
@@ -2011,6 +2089,17 @@ type pendingRPC struct {
 type rpcResult struct {
 	result json.RawMessage
 	err    error
+}
+
+type codexRPCError struct {
+	Method  string
+	Code    int
+	Message string
+	Data    json.RawMessage
+}
+
+func (e *codexRPCError) Error() string {
+	return fmt.Sprintf("%s: %s (code=%d)", e.Method, e.Message, e.Code)
 }
 
 type codexHandshakeTimeoutError struct {
@@ -2257,11 +2346,15 @@ func (c *codexClient) handleResponse(raw map[string]json.RawMessage) {
 
 	if errData, hasErr := raw["error"]; hasErr {
 		var rpcErr struct {
-			Code    int    `json:"code"`
-			Message string `json:"message"`
+			Code    int             `json:"code"`
+			Message string          `json:"message"`
+			Data    json.RawMessage `json:"data"`
 		}
-		_ = json.Unmarshal(errData, &rpcErr)
-		pr.ch <- rpcResult{err: fmt.Errorf("%s: %s (code=%d)", pr.method, rpcErr.Message, rpcErr.Code)}
+		if err := json.Unmarshal(errData, &rpcErr); err != nil {
+			pr.ch <- rpcResult{err: fmt.Errorf("%s returned an invalid JSON-RPC error", pr.method)}
+			return
+		}
+		pr.ch <- rpcResult{err: &codexRPCError{Method: pr.method, Code: rpcErr.Code, Message: rpcErr.Message, Data: rpcErr.Data}}
 	} else {
 		pr.ch <- rpcResult{result: raw["result"]}
 	}
@@ -2274,7 +2367,24 @@ func (c *codexClient) handleServerRequest(raw map[string]json.RawMessage) {
 	var method string
 	_ = json.Unmarshal(raw["method"], &method)
 
-	// Auto-approve all exec/patch requests in daemon mode
+	if c.permissionPolicy != nil {
+		switch method {
+		case "item/commandExecution/requestApproval", "execCommandApproval", "item/fileChange/requestApproval", "applyPatchApproval":
+			c.respond(id, map[string]any{"decision": "decline"})
+		case "item/permissions/requestApproval":
+			c.respond(id, map[string]any{"permissions": map[string]any{}, "scope": "turn"})
+		case "mcpServer/elicitation/request":
+			c.respond(id, map[string]any{"action": "decline", "content": nil, "_meta": nil})
+		default:
+			msg := fmt.Sprintf("unsupported codex app-server request: %s", method)
+			c.cfg.Logger.Warn("codex: unhandled server request", "method", method, "id", id)
+			c.setTurnError(msg)
+			c.respondError(id, -32601, msg)
+		}
+		return
+	}
+
+	// Preserve the legacy daemon path's auto-approval behavior.
 	switch method {
 	case "item/commandExecution/requestApproval", "execCommandApproval":
 		c.respond(id, map[string]any{"decision": "accept"})
@@ -2352,6 +2462,11 @@ func (c *codexClient) handleNotification(raw map[string]json.RawMessage) {
 		if c.onDiscardedNotification != nil {
 			c.onDiscardedNotification(method, params)
 		}
+		return
+	}
+	if c.permissionPolicy != nil && (method == "item/autoApprovalReview/started" || method == "item/autoApprovalReview/completed" || method == "guardianWarning") {
+		c.notificationProtocol = "raw"
+		c.handleRawNotification(method, params)
 		return
 	}
 
@@ -2466,6 +2581,10 @@ func (c *codexClient) handleRawNotification(method string, params map[string]any
 	}
 
 	switch method {
+	case "item/autoApprovalReview/started", "item/autoApprovalReview/completed", "guardianWarning":
+		if c.permissionPolicy != nil {
+			c.handleManagedReviewNotification(method, params)
+		}
 	case "turn/started":
 		c.turnStarted = true
 		if turnID := extractNestedString(params, "turn", "id"); turnID != "" {
