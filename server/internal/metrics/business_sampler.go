@@ -20,14 +20,14 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
-// Default knobs. Kept conservative so the very first scrape on a busy DB
-// cannot stall /metrics for more than ~half a second per query, and so a
-// single scrape can never spawn a flood of identical reads even if multiple
-// Prometheus replicas attach to the same pod at once.
+// Default knobs. Kept conservative so PostgreSQL cancels each statement
+// after ~half a second and the caller gives the cancellation response a
+// bounded delivery window, even when the database runs behind a local VM.
 const (
-	defaultSamplerCacheTTL     = 8 * time.Second
-	defaultSamplerQueryTimeout = 500 * time.Millisecond
-	samplerRowLimit            = 100
+	defaultSamplerCacheTTL      = 8 * time.Second
+	defaultSamplerQueryTimeout  = 500 * time.Millisecond
+	samplerQueryContextHeadroom = 500 * time.Millisecond
+	samplerRowLimit             = 100
 
 	// Active-user / active-workspace DB windows. Keep this DB-sampled path
 	// to the short window only: PR2's counters do not carry user/workspace
@@ -437,7 +437,11 @@ func (c *BusinessSamplerCollector) runQuery(
 	name string,
 	body func(ctx context.Context, tx pgx.Tx) error,
 ) {
-	queryCtx, cancel := context.WithTimeout(ctx, c.queryTimeout+50*time.Millisecond)
+	// Keep the caller deadline later than PostgreSQL's statement_timeout so
+	// pgx can receive the server's SQLSTATE 57014 response through VM/network
+	// scheduling jitter. The caller deadline remains the final bounded safety
+	// net if the server never responds.
+	queryCtx, cancel := context.WithTimeout(ctx, c.queryTimeout+samplerQueryContextHeadroom)
 	defer cancel()
 
 	start := c.now()

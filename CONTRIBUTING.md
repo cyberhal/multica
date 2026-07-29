@@ -57,6 +57,7 @@ By default, `.env` points to:
 ```bash
 POSTGRES_DB=multica
 POSTGRES_PORT=5432
+MULTICA_POSTGRES_RUNTIME=docker
 DATABASE_URL=postgres://multica:multica@localhost:5432/multica?sslmode=disable
 PORT=8080
 FRONTEND_PORT=3000
@@ -75,6 +76,7 @@ That generates values like:
 ```bash
 POSTGRES_DB=multica_my_feature_702
 POSTGRES_PORT=5432
+MULTICA_POSTGRES_RUNTIME=docker
 PORT=18782
 FRONTEND_PORT=13702
 DATABASE_URL=postgres://multica:multica@localhost:5432/multica_my_feature_702?sslmode=disable
@@ -83,7 +85,7 @@ DATABASE_URL=postgres://multica:multica@localhost:5432/multica_my_feature_702?ss
 Notes:
 
 - `POSTGRES_DB` is unique per worktree
-- `POSTGRES_PORT` stays fixed at `5432`
+- `POSTGRES_PORT` defaults to `5432`; set it before generation when the selected local runtime needs another shared port
 - backend and frontend ports are derived from the worktree path hash
 - `make worktree-env` refuses to overwrite an existing `.env.worktree`
 
@@ -91,6 +93,25 @@ To regenerate a worktree env file:
 
 ```bash
 FORCE=1 make worktree-env
+```
+
+### Local PostgreSQL Runtime
+
+Docker Compose remains the default on every host. Local development can opt in
+to Apple's `container` CLI by setting `MULTICA_POSTGRES_RUNTIME=apple-container`
+in the checkout env file. This path requires Apple silicon, macOS 26 or newer,
+and a one-time interactive `container system start` after installing the signed
+package from the [Apple container releases](https://github.com/apple/container/releases).
+
+If Docker already owns port `5432`, use another shared port (for example `5433`)
+for Apple Container and keep `POSTGRES_PORT` and `DATABASE_URL` aligned. Docker
+and Apple Container use separate persistent volumes, so switching runtimes does
+not migrate existing databases automatically.
+
+For a new worktree, generate both settings together:
+
+```bash
+POSTGRES_PORT=5433 MULTICA_POSTGRES_RUNTIME=apple-container make worktree-env
 ```
 
 ## First-Time Setup
@@ -191,10 +212,10 @@ Example:
   - backend: generated worktree port such as `18782`
   - frontend: generated worktree port such as `13702`
 
-Both checkouts use:
+Both checkouts normally use:
 
-- the same PostgreSQL container
-- the same PostgreSQL port: `5432`
+- the same selected PostgreSQL runtime
+- the same PostgreSQL container and port
 
 But they do not share application data, because each uses a different database.
 
@@ -216,7 +237,7 @@ make db-down
 
 Important:
 
-- `make db-down` stops the container but keeps the Docker volume
+- `make db-down` stops the selected local container but keeps its persistent volume
 - your local databases are preserved
 
 ### App Lifecycle
@@ -269,7 +290,7 @@ The following commands all ensure the target database exists before they continu
 - `make migrate-down`
 - `make check`
 
-That logic lives in `scripts/ensure-postgres.sh`.
+That logic lives in `scripts/postgres.sh`; self-hosting continues to use Docker Compose independently.
 
 ## Testing
 
@@ -573,8 +594,11 @@ Look for:
 ### List All Local Databases in Shared PostgreSQL
 
 ```bash
-docker compose exec -T postgres psql -U multica -d postgres -At -c "select datname from pg_database order by datname;"
+bash scripts/postgres.sh exec .env.worktree psql -U multica -d postgres -At \
+  -c "select datname from pg_database order by datname;"
 ```
+
+Use `.env` instead when inspecting the main checkout.
 
 ### Worktree Is Accidentally Using the Main Database
 
@@ -627,7 +651,7 @@ make start
 - refuses to run if `DATABASE_URL` points at a remote host
 - pass `ENV_FILE=.env.worktree` to target a specific worktree
 
-If you want to wipe all local PostgreSQL data for this repo:
+If you use Docker and want to wipe all local PostgreSQL data for this repo:
 
 ```bash
 docker compose down -v
@@ -638,6 +662,10 @@ Warning:
 - this deletes the shared Docker volume
 - this deletes the main database and every worktree database in that volume
 - after that you must run `make setup-main` or `make setup-worktree` again
+
+Apple Container data lives in the named volume `multica-postgres-pg17` and is
+not removed by `make db-down`. Runtime switching and destructive cross-volume
+migration are intentionally not automatic.
 
 ## Typical Flows
 

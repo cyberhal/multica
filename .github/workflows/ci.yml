@@ -295,6 +295,9 @@ jobs:
       - name: Verify Go test wrapper
         run: bash scripts/test-go.test.sh
 
+      - name: Verify local PostgreSQL runtime wrapper
+        run: bash scripts/postgres.test.sh
+
       - name: Test
         run: bash scripts/test-go.sh --race
 

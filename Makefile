@@ -12,6 +12,7 @@ POSTGRES_DB ?= multica
 POSTGRES_USER ?= multica
 POSTGRES_PASSWORD ?= multica
 POSTGRES_PORT ?= 5432
+MULTICA_POSTGRES_RUNTIME ?= docker
 PORT := $(or $(BACKEND_PORT),$(API_PORT),$(SERVER_PORT),$(PORT),8080)
 FRONTEND_PORT ?= 3000
 FRONTEND_ORIGIN ?= http://localhost:$(FRONTEND_PORT)
@@ -200,7 +201,7 @@ setup: ## Prepare the current checkout from its env file: install deps, ensure D
 	@echo "==> Using env file: $(ENV_FILE)"
 	@echo "==> Installing dependencies..."
 	pnpm install
-	@bash scripts/ensure-postgres.sh "$(ENV_FILE)"
+	@bash scripts/postgres.sh ensure "$(ENV_FILE)"
 	@echo "==> Running migrations..."
 	cd server && go run ./cmd/migrate up
 	@echo ""
@@ -211,7 +212,7 @@ start: ## Start backend and frontend for the current checkout and run migrations
 	@echo "Using env file: $(ENV_FILE)"
 	@echo "Backend: http://localhost:$(PORT)"
 	@echo "Frontend: http://localhost:$(FRONTEND_PORT)"
-	@bash scripts/ensure-postgres.sh "$(ENV_FILE)"
+	@bash scripts/postgres.sh ensure "$(ENV_FILE)"
 	@echo "Running migrations..."
 	cd server && go run ./cmd/migrate up
 	@echo "Starting backend and frontend..."
@@ -237,10 +238,12 @@ check: ## Run typecheck, TS tests, Go tests, and Playwright E2E for the current 
 	@ENV_FILE="$(ENV_FILE)" bash scripts/check.sh
 
 db-up: ## Start the shared PostgreSQL container used by main and worktrees
-	@$(COMPOSE) up -d postgres
+	$(REQUIRE_ENV)
+	@bash scripts/postgres.sh up "$(ENV_FILE)"
 
-db-down: ## Stop the shared PostgreSQL container without removing its Docker volume
-	@$(COMPOSE) down
+db-down: ## Stop the shared PostgreSQL container without removing its persistent volume
+	$(REQUIRE_ENV)
+	@bash scripts/postgres.sh down "$(ENV_FILE)"
 
 # Drop + recreate the current env's database, then run all migrations.
 # Use for a clean slate in local dev. Only affects the DB named in
@@ -248,15 +251,7 @@ db-down: ## Stop the shared PostgreSQL container without removing its Docker vol
 # worktree DBs are untouched. Refuses to run against a remote host.
 db-reset: ## Drop and recreate the current env's database, then re-run all migrations
 	$(REQUIRE_ENV)
-	@case "$(DATABASE_URL)" in \
-		""|*@localhost:*|*@localhost/*|*@127.0.0.1:*|*@127.0.0.1/*|*@\[::1\]:*|*@\[::1\]/*) ;; \
-		*) echo "Refusing to reset: DATABASE_URL points at a remote host."; exit 1 ;; \
-	esac
-	@bash scripts/ensure-postgres.sh "$(ENV_FILE)"
-	@echo "==> Dropping and recreating database '$(POSTGRES_DB)'..."
-	@$(COMPOSE) exec -T postgres psql -U $(POSTGRES_USER) -d postgres -v ON_ERROR_STOP=1 \
-		-c "DROP DATABASE IF EXISTS \"$(POSTGRES_DB)\" WITH (FORCE);" \
-		-c "CREATE DATABASE \"$(POSTGRES_DB)\";"
+	@bash scripts/postgres.sh reset "$(ENV_FILE)"
 	@echo "==> Running migrations..."
 	cd server && go run ./cmd/migrate up
 	@echo ""
@@ -303,7 +298,7 @@ dev: ## Bootstrap this checkout end-to-end: create env if needed, ensure DB, mig
 
 server: ## Run only the Go server for the current checkout
 	$(REQUIRE_ENV)
-	@bash scripts/ensure-postgres.sh "$(ENV_FILE)"
+	@bash scripts/postgres.sh ensure "$(ENV_FILE)"
 	cd server && go run ./cmd/server
 
 daemon: ## Restart the local agent daemon using the CLI's stored auth/session
@@ -326,7 +321,7 @@ build: ## Build the server, CLI, and migrate binaries into server/bin
 
 test: ## Run Go tests after ensuring the target DB exists and migrations are applied
 	$(REQUIRE_ENV)
-	@bash scripts/ensure-postgres.sh "$(ENV_FILE)"
+	@bash scripts/postgres.sh ensure "$(ENV_FILE)"
 	cd server && go run ./cmd/migrate up
 	bash scripts/test-go.sh --race
 
@@ -335,12 +330,12 @@ test: ## Run Go tests after ensuring the target DB exists and migrations are app
 
 migrate-up: ## Create the target DB if needed, then apply database migrations
 	$(REQUIRE_ENV)
-	@bash scripts/ensure-postgres.sh "$(ENV_FILE)"
+	@bash scripts/postgres.sh ensure "$(ENV_FILE)"
 	cd server && go run ./cmd/migrate up
 
 migrate-down: ## Create the target DB if needed, then roll back database migrations
 	$(REQUIRE_ENV)
-	@bash scripts/ensure-postgres.sh "$(ENV_FILE)"
+	@bash scripts/postgres.sh ensure "$(ENV_FILE)"
 	cd server && go run ./cmd/migrate down
 
 sqlc: ## Regenerate sqlc code

@@ -154,12 +154,23 @@ cat .env           # or .env.worktree
 
 Look for `POSTGRES_DB`, `DATABASE_URL`, `PORT`, `FRONTEND_PORT`.
 
+本地 PostgreSQL 默认由 Docker Compose 运行。Apple silicon 且 macOS 26 以上的
+开发机可在 checkout env 中设置 `MULTICA_POSTGRES_RUNTIME=apple-container`，并先按
+[Apple container 官方 release](https://github.com/apple/container/releases) 安装后交互执行一次
+`container system start`。若 Docker 已占用 `5432`，需为 Apple Container 选择另一共享端口，
+并同时更新 `POSTGRES_PORT` 与 `DATABASE_URL`。两种 runtime 的持久卷相互独立，不会自动迁移数据。
+
+新 worktree 可用 `POSTGRES_PORT=5433 MULTICA_POSTGRES_RUNTIME=apple-container make worktree-env`
+一次生成一致配置。
+
 ### List All Local Databases
 
 ```bash
-docker compose exec -T postgres psql -U multica -d postgres \
+bash scripts/postgres.sh exec .env.worktree psql -U multica -d postgres \
   -At -c "select datname from pg_database order by datname;"
 ```
+
+主 checkout 使用 `.env` 替代 `.env.worktree`。
 
 ### Destructive Reset
 
@@ -179,10 +190,12 @@ make start
 
 > `make db-reset` refuses to run if `DATABASE_URL` points at a remote host.
 
-Wipe all local PostgreSQL data:
+使用 Docker 时，清空全部本地 PostgreSQL 数据：
 
 ```bash
 docker compose down -v
 ```
 
 > **Warning:** This deletes the shared Docker volume and all databases. After that you must run `make setup-main` or `make setup-worktree` again.
+
+Apple Container 使用 named volume `multica-postgres-pg17`；`make db-down` 只停止容器，不删除该卷。

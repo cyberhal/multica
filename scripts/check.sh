@@ -27,17 +27,41 @@ STARTED_BACKEND=false
 STARTED_FRONTEND=false
 EXIT_CODE=0
 
+http_responds() {
+  curl --connect-timeout 1 --max-time 2 -sf "$1" >/dev/null 2>&1
+}
+
+stop_process_tree() {
+  local parent_pid="$1" child_pid child_pids attempt
+
+  child_pids="$(pgrep -P "$parent_pid" 2>/dev/null || true)"
+  for child_pid in $child_pids; do
+    stop_process_tree "$child_pid"
+  done
+
+  kill "$parent_pid" 2>/dev/null || return 0
+  for attempt in {1..20}; do
+    if ! kill -0 "$parent_pid" 2>/dev/null; then
+      return 0
+    fi
+    sleep 0.05
+  done
+  kill -9 "$parent_pid" 2>/dev/null || true
+}
+
 # --------------------------------------------------------------------------
 # Cleanup: kill only services this script started
 # --------------------------------------------------------------------------
 cleanup() {
   echo ""
   if [ "$STARTED_BACKEND" = true ] && [ -n "$BACKEND_PID" ]; then
-    kill "$BACKEND_PID" 2>/dev/null && wait "$BACKEND_PID" 2>/dev/null || true
+    stop_process_tree "$BACKEND_PID"
+    wait "$BACKEND_PID" 2>/dev/null || true
     echo "    Stopped backend (PID $BACKEND_PID)"
   fi
   if [ "$STARTED_FRONTEND" = true ] && [ -n "$FRONTEND_PID" ]; then
-    kill "$FRONTEND_PID" 2>/dev/null && wait "$FRONTEND_PID" 2>/dev/null || true
+    stop_process_tree "$FRONTEND_PID"
+    wait "$FRONTEND_PID" 2>/dev/null || true
     echo "    Stopped frontend (PID $FRONTEND_PID)"
   fi
   echo ""
@@ -49,24 +73,24 @@ cleanup() {
   exit "$EXIT_CODE"
 }
 trap cleanup EXIT
+trap 'EXIT_CODE=130; exit "$EXIT_CODE"' INT TERM
 
 # --------------------------------------------------------------------------
 # Utility: wait until a port responds
 # --------------------------------------------------------------------------
 wait_for_port() {
   local port=$1 name=$2 max_wait=${3:-60} path=${4:-/}
-  local elapsed=0
+  local deadline=$((SECONDS + max_wait))
   echo "    Waiting for $name on :$port..."
-  while ! curl -sf "http://localhost:${port}${path}" > /dev/null 2>&1; do
-    sleep 1
-    elapsed=$((elapsed + 1))
-    if [ "$elapsed" -ge "$max_wait" ]; then
+  while ! http_responds "http://localhost:${port}${path}"; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
       echo "    ERROR: $name did not start within ${max_wait}s"
       EXIT_CODE=1
       exit 1
     fi
+    sleep 1
   done
-  echo "    $name ready (${elapsed}s)"
+  echo "    $name ready"
 }
 
 # --------------------------------------------------------------------------
@@ -74,7 +98,7 @@ wait_for_port() {
 # --------------------------------------------------------------------------
 echo "==> Using env file: $ENV_FILE"
 echo "==> Checking PostgreSQL..."
-bash scripts/ensure-postgres.sh "$ENV_FILE"
+bash scripts/postgres.sh ensure "$ENV_FILE"
 
 # --------------------------------------------------------------------------
 # Step 1: TypeScript typecheck
@@ -97,6 +121,8 @@ echo ""
 echo "==> [3/5] Go tests..."
 echo "==> Verifying Go test wrapper..."
 bash scripts/test-go.test.sh || { EXIT_CODE=1; exit 1; }
+echo "==> Verifying local PostgreSQL runtime wrapper..."
+bash scripts/postgres.test.sh || { EXIT_CODE=1; exit 1; }
 echo "==> Running database migrations..."
 (cd server && go run ./cmd/migrate up) || { EXIT_CODE=1; exit 1; }
 bash scripts/test-go.sh || { EXIT_CODE=1; exit 1; }
@@ -107,7 +133,7 @@ bash scripts/test-go.sh || { EXIT_CODE=1; exit 1; }
 echo ""
 echo "==> [4/5] Starting services for E2E..."
 
-if curl -sf "http://localhost:${PORT}/health" > /dev/null 2>&1; then
+if http_responds "http://localhost:${PORT}/health"; then
   echo "    Backend already running on :$PORT"
 else
   echo "    Starting backend..."
@@ -117,7 +143,7 @@ else
   wait_for_port "$PORT" "Backend" 90 "/health"
 fi
 
-if curl -sf "http://localhost:${FRONTEND_PORT}" > /dev/null 2>&1; then
+if http_responds "http://localhost:${FRONTEND_PORT}"; then
   echo "    Frontend already running on :$FRONTEND_PORT"
 else
   echo "    Starting frontend..."
