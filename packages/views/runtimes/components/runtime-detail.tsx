@@ -24,6 +24,7 @@ import {
   deriveRuntimeHealth,
   runtimeDisplayName,
   runtimeProfileListOptions,
+  runtimeSubscriptionUsage,
 } from "@multica/core/runtimes";
 import {
   type AgentPresenceDetail,
@@ -45,6 +46,7 @@ import { ProviderLogo } from "./provider-logo";
 import { UsageSection } from "./usage-section";
 import { DeleteRuntimeDialog } from "./delete-runtime-dialog";
 import { DeleteRuntimeProfileDialog } from "./delete-runtime-profile-dialog";
+import { SubscriptionUsageBars } from "./subscription-usage-bars";
 import { useT, useTimeAgo } from "../../i18n";
 
 function getCliVersion(metadata: Record<string, unknown>): string | null {
@@ -191,8 +193,8 @@ export function RuntimeDetail({
             <UsageSection runtime={runtime} />
           </div>
 
-          {/* Right rail: serving agents + diagnostics */}
           <div className="space-y-4">
+            <SubscriptionUsageCard runtime={runtime} />
             <ServingAgentsCard
               agents={servingAgents}
               presenceMap={presenceMap}
@@ -381,6 +383,31 @@ function Fact({
         {label}
       </dt>
       <dd className={`mt-1 ${mono ? "font-mono text-xs" : ""}`}>{children}</dd>
+    </div>
+  );
+}
+
+function SubscriptionUsageCard({ runtime }: { runtime: AgentRuntime }) {
+  const { t } = useT("runtimes");
+  const usage = runtimeSubscriptionUsage(runtime);
+
+  if (!usage) return null;
+
+  return (
+    <div className="rounded-lg border">
+      <div className="border-b px-4 py-2.5">
+        <span className="text-xs font-semibold">
+          {t(($) => $.subscription_usage.title)}
+        </span>
+      </div>
+      <div className="p-4">
+        <SubscriptionUsageBars
+          fiveHourPercent={usage.fiveHourPercent}
+          weeklyPercent={usage.weeklyPercent}
+          fiveHourLabel={t(($) => $.subscription_usage.five_hour)}
+          weeklyLabel={t(($) => $.subscription_usage.weekly)}
+        />
+      </div>
     </div>
   );
 }

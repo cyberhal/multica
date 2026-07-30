@@ -36,25 +36,32 @@ vi.mock("@multica/core/runtimes/mutations", () => ({
   }),
 }));
 
-vi.mock("@multica/core/runtimes", () => ({
-  deriveRuntimeHealth: () => "online",
-  runtimeUsageOptions: () => ({ kind: "usage" }),
-  runtimeProfileListOptions: () => ({ kind: "runtime-profiles" }),
-  parseRuntimeProfileBoundConflict: () => null,
-  useDeleteRuntimeProfile: () => ({
-    mutate: vi.fn(),
-    isPending: false,
-    mutateAsync: vi.fn(),
-  }),
-  useCreateRuntimeProfile: () => ({
-    isPending: false,
-    mutateAsync: vi.fn(),
-  }),
-  useUpdateRuntimeProfile: () => ({
-    isPending: false,
-    mutateAsync: vi.fn(),
-  }),
-}));
+vi.mock("@multica/core/runtimes", async () => {
+  const actual =
+    await vi.importActual<typeof import("@multica/core/runtimes")>(
+      "@multica/core/runtimes",
+    );
+  return {
+    ...actual,
+    deriveRuntimeHealth: () => "online",
+    runtimeUsageOptions: () => ({ kind: "usage" }),
+    runtimeProfileListOptions: () => ({ kind: "runtime-profiles" }),
+    parseRuntimeProfileBoundConflict: () => null,
+    useDeleteRuntimeProfile: () => ({
+      mutate: vi.fn(),
+      isPending: false,
+      mutateAsync: vi.fn(),
+    }),
+    useCreateRuntimeProfile: () => ({
+      isPending: false,
+      mutateAsync: vi.fn(),
+    }),
+    useUpdateRuntimeProfile: () => ({
+      isPending: false,
+      mutateAsync: vi.fn(),
+    }),
+  };
+});
 
 vi.mock("@multica/core/agents", () => ({
   deriveWorkload: () => "idle",
@@ -91,7 +98,12 @@ vi.mock("./shared", () => ({
   useHealthLabel: () => () => "Online",
 }));
 
-import { CliCell, RuntimeRowMenu, type RuntimeRow } from "./runtime-list";
+import {
+  CliCell,
+  RuntimeRowMenu,
+  SubscriptionUsageCell,
+  type RuntimeRow,
+} from "./runtime-list";
 
 function makeRuntime(overrides: Partial<AgentRuntime>): AgentRuntime {
   return {
@@ -293,5 +305,29 @@ describe("runtime list CLI column", () => {
       ),
     );
     expect(screen.getByText("—")).toBeInTheDocument();
+  });
+});
+
+describe("runtime list subscription limits column", () => {
+  it("shows the limits reported by this runtime", () => {
+    render(
+      <I18nProvider locale="en" resources={TEST_RESOURCES}>
+        <SubscriptionUsageCell
+          runtime={makeRuntime({
+            provider: "codex",
+            metadata: {
+              subscription_usage: {
+                supported: true,
+                weekly_percent: 47,
+              },
+            },
+          })}
+        />
+      </I18nProvider>,
+    );
+
+    expect(
+      screen.getByRole("progressbar", { name: "Weekly limit: 47%" }),
+    ).toHaveAttribute("aria-valuenow", "47");
   });
 });

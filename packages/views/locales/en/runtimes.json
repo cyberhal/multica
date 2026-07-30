@@ -280,6 +280,7 @@
     "col_owner": "Owner",
     "col_agents": "Agents",
     "col_cost": "Cost · 7d",
+    "col_subscription_usage": "Limits",
     "col_cli": "CLI",
     "cost_delta_flat": "flat",
     "cli_managed_badge": "Desktop",
@@ -383,6 +384,11 @@
       "error_bound": "This runtime can't be deleted while agents are still using it.",
       "error_generic": "Failed to delete the runtime."
     }
+  },
+  "subscription_usage": {
+    "title": "Subscription limits",
+    "five_hour": "5-hour limit",
+    "weekly": "Weekly limit"
   },
   "usage": {
     "period_label": "Period",

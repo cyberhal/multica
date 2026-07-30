@@ -29,6 +29,7 @@ import { agentTaskSnapshotOptions } from "@multica/core/agents";
 import {
   deriveRuntimeHealth,
   runtimeProfileListOptions,
+  runtimeSubscriptionUsage,
   runtimeUsageOptions,
 } from "@multica/core/runtimes";
 import { useWorkspacePaths } from "@multica/core/paths";
@@ -58,6 +59,7 @@ import { HealthIcon, useHealthLabel } from "./shared";
 import { DeleteRuntimeDialog } from "./delete-runtime-dialog";
 import { DeleteRuntimeProfileDialog } from "./delete-runtime-profile-dialog";
 import { RuntimeProfilesDialog } from "./runtime-profiles-dialog";
+import { SubscriptionUsageBars } from "./subscription-usage-bars";
 import {
   computeCostInWindow,
   pctChange,
@@ -82,7 +84,7 @@ import { useT, useTimeAgo } from "../../i18n";
 // operation) is deliberately not offered.
 const GRID_COLS =
   "grid-cols-[0.75rem_minmax(120px,1fr)_var(--rtc-health)_var(--rtc-kebab)_0.75rem] " +
-  "@2xl:grid-cols-[0.75rem_minmax(140px,1fr)_var(--rtc-health)_var(--rtc-owner)_var(--rtc-agents)_var(--rtc-cost)_var(--rtc-cli)_var(--rtc-kebab)_0.75rem]";
+  "@2xl:grid-cols-[0.75rem_minmax(140px,1fr)_var(--rtc-health)_var(--rtc-owner)_var(--rtc-agents)_var(--rtc-cost)_var(--rtc-usage)_var(--rtc-cli)_var(--rtc-kebab)_0.75rem]";
 
 const COLUMN_WIDTHS = {
   // Health folds the workload in as a suffix ("Healthy · 2 running") —
@@ -91,13 +93,14 @@ const COLUMN_WIDTHS = {
   owner: 96,
   agents: 92,
   cost: 96,
+  usage: 132,
   cli: 112,
 } as const;
 
-// Fixed tracks (edges 12+12, name min 140) plus the 8 gap-x-3 gaps
-// between the wide template's 9 tracks (zero-width tracks still carry
+// Fixed tracks (edges 12+12, name min 140) plus the 9 gap-x-3 gaps
+// between the wide template's 10 tracks (zero-width tracks still carry
 // gaps).
-const FIXED_TRACKS_WIDTH = 164 + 8 * 12;
+const FIXED_TRACKS_WIDTH = 164 + 9 * 12;
 
 // The kebab track is conditional like the owner column: on a list where
 // no row carries a delete-permission, EVERY row's only action is hidden,
@@ -113,6 +116,7 @@ function columnTrackVars(
     (showOwner ? COLUMN_WIDTHS.owner : 0) +
     COLUMN_WIDTHS.agents +
     COLUMN_WIDTHS.cost +
+    COLUMN_WIDTHS.usage +
     COLUMN_WIDTHS.cli +
     (showActions ? 28 : 0);
   return {
@@ -120,6 +124,7 @@ function columnTrackVars(
     "--rtc-owner": showOwner ? `${COLUMN_WIDTHS.owner}px` : "0px",
     "--rtc-agents": `${COLUMN_WIDTHS.agents}px`,
     "--rtc-cost": `${COLUMN_WIDTHS.cost}px`,
+    "--rtc-usage": `${COLUMN_WIDTHS.usage}px`,
     "--rtc-cli": `${COLUMN_WIDTHS.cli}px`,
     "--rtc-kebab": showActions ? "1.75rem" : "0px",
     "--rtc-minw": `${minWidth}px`,
@@ -423,6 +428,30 @@ export function CostCell({ runtimeId }: { runtimeId: string }) {
         </span>
       )}
     </div>
+  );
+}
+
+export function SubscriptionUsageCell({ runtime }: { runtime: AgentRuntime }) {
+  const { t } = useT("runtimes");
+  const usage = runtimeSubscriptionUsage(runtime);
+
+  if (!usage) {
+    return (
+      <ListGridCell className="hidden @2xl:flex">
+        <span className="text-xs text-muted-foreground/50">—</span>
+      </ListGridCell>
+    );
+  }
+
+  return (
+    <ListGridCell className="hidden @2xl:flex">
+      <SubscriptionUsageBars
+        fiveHourPercent={usage.fiveHourPercent}
+        weeklyPercent={usage.weeklyPercent}
+        fiveHourLabel={t(($) => $.subscription_usage.five_hour)}
+        weeklyLabel={t(($) => $.subscription_usage.weekly)}
+      />
+    </ListGridCell>
   );
 }
 
@@ -737,6 +766,9 @@ export function RuntimeList({
             {t(($) => $.list.col_cost)}
           </ListGridHeaderCell>
           <ListGridHeaderCell className="hidden @2xl:flex">
+            {t(($) => $.list.col_subscription_usage)}
+          </ListGridHeaderCell>
+          <ListGridHeaderCell className="hidden @2xl:flex">
             {t(($) => $.list.col_cli)}
           </ListGridHeaderCell>
           <span aria-hidden="true" />
@@ -792,6 +824,7 @@ export function RuntimeList({
                   <CostCell runtimeId={row.runtime.id} />
                 )}
               </ListGridCell>
+              <SubscriptionUsageCell runtime={row.runtime} />
               <ListGridCell className="hidden @2xl:flex">
                 <CliCell runtime={row.runtime} />
               </ListGridCell>

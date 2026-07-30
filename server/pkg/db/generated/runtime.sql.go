@@ -108,6 +108,20 @@ func (q *Queries) CancelAgentTasksByRuntimeOrAgent(ctx context.Context, arg Canc
 	return items, nil
 }
 
+const clearAgentRuntimeSubscriptionUsage = `-- name: ClearAgentRuntimeSubscriptionUsage :exec
+UPDATE agent_runtime
+SET metadata = COALESCE(metadata, '{}'::jsonb) - 'subscription_usage',
+    updated_at = now()
+WHERE id = $1
+`
+
+// API-key and other non-subscription modes remove a previously reported
+// snapshot while preserving all unrelated runtime metadata.
+func (q *Queries) ClearAgentRuntimeSubscriptionUsage(ctx context.Context, id pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, clearAgentRuntimeSubscriptionUsage, id)
+	return err
+}
+
 const countActiveAgentsByRuntime = `-- name: CountActiveAgentsByRuntime :one
 SELECT count(*) FROM agent WHERE runtime_id = $1 AND archived_at IS NULL
 `
@@ -962,6 +976,30 @@ WHERE id = $1
 
 func (q *Queries) SetAgentRuntimeOffline(ctx context.Context, id pgtype.UUID) error {
 	_, err := q.db.Exec(ctx, setAgentRuntimeOffline, id)
+	return err
+}
+
+const setAgentRuntimeSubscriptionUsage = `-- name: SetAgentRuntimeSubscriptionUsage :exec
+UPDATE agent_runtime
+SET metadata = jsonb_set(
+    COALESCE(metadata, '{}'::jsonb),
+    '{subscription_usage}',
+    $1::jsonb,
+    true
+  ),
+  updated_at = now()
+WHERE id = $2
+`
+
+type SetAgentRuntimeSubscriptionUsageParams struct {
+	Usage []byte      `json:"usage"`
+	ID    pgtype.UUID `json:"id"`
+}
+
+// Stores account-level subscription quota telemetry without replacing other
+// daemon-owned metadata such as cli_version.
+func (q *Queries) SetAgentRuntimeSubscriptionUsage(ctx context.Context, arg SetAgentRuntimeSubscriptionUsageParams) error {
+	_, err := q.db.Exec(ctx, setAgentRuntimeSubscriptionUsage, arg.Usage, arg.ID)
 	return err
 }
 

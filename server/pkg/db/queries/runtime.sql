@@ -193,6 +193,27 @@ SET status = 'online', last_seen_at = now(), updated_at = now()
 WHERE id = $1
 RETURNING *;
 
+-- name: SetAgentRuntimeSubscriptionUsage :exec
+-- Stores account-level subscription quota telemetry without replacing other
+-- daemon-owned metadata such as cli_version.
+UPDATE agent_runtime
+SET metadata = jsonb_set(
+    COALESCE(metadata, '{}'::jsonb),
+    '{subscription_usage}',
+    sqlc.arg('usage')::jsonb,
+    true
+  ),
+  updated_at = now()
+WHERE id = sqlc.arg('id');
+
+-- name: ClearAgentRuntimeSubscriptionUsage :exec
+-- API-key and other non-subscription modes remove a previously reported
+-- snapshot while preserving all unrelated runtime metadata.
+UPDATE agent_runtime
+SET metadata = COALESCE(metadata, '{}'::jsonb) - 'subscription_usage',
+    updated_at = now()
+WHERE id = sqlc.arg('id');
+
 -- name: SetAgentRuntimeOffline :exec
 UPDATE agent_runtime
 SET status = 'offline', updated_at = now()

@@ -137,6 +137,7 @@ vi.mock("@multica/core/workspace/queries", () => ({
 
 vi.mock("@multica/core/runtimes", () => ({
   runtimeListOptions: () => ({ queryKey: ["runtimes"] }),
+  runtimeDisplayLabel: () => "Runtime",
 }));
 
 // View-layer children with heavy / portal deps — stub to keep the test focused

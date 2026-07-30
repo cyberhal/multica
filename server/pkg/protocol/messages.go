@@ -265,8 +265,19 @@ type ChatSessionUpdatedPayload struct {
 // Mirrors the body of POST /api/daemon/heartbeat so both transports share
 // identical semantics.
 type DaemonHeartbeatRequestPayload struct {
-	RuntimeID           string `json:"runtime_id"`
-	SupportsBatchImport bool   `json:"supports_batch_import,omitempty"`
+	RuntimeID           string                          `json:"runtime_id"`
+	SupportsBatchImport bool                            `json:"supports_batch_import,omitempty"`
+	SubscriptionUsage   *RuntimeSubscriptionUsageReport `json:"subscription_usage,omitempty"`
+}
+
+// RuntimeSubscriptionUsageReport is the daemon's tri-state account quota
+// snapshot. A nil report means the probe did not run or failed transiently;
+// Supported=false authoritatively clears an old subscription snapshot. Each
+// quota window is optional because Codex plans do not always expose both.
+type RuntimeSubscriptionUsageReport struct {
+	Supported       bool `json:"supported"`
+	FiveHourPercent *int `json:"five_hour_percent,omitempty"`
+	WeeklyPercent   *int `json:"weekly_percent,omitempty"`
 }
 
 // DaemonHeartbeatAckPayload is the server's reply to DaemonHeartbeatRequestPayload.

@@ -466,11 +466,12 @@ type (
 	PendingLocalSkillImport = protocol.DaemonHeartbeatPendingLocalSkillImport
 )
 
-func (c *Client) SendHeartbeat(ctx context.Context, runtimeID string) (*HeartbeatResponse, error) {
+func (c *Client) SendHeartbeat(ctx context.Context, runtimeID string, subscriptionUsage *protocol.RuntimeSubscriptionUsageReport) (*HeartbeatResponse, error) {
 	var resp HeartbeatResponse
-	if err := c.postJSON(ctx, "/api/daemon/heartbeat", map[string]any{
-		"runtime_id":            runtimeID,
-		"supports_batch_import": true,
+	if err := c.postJSON(ctx, "/api/daemon/heartbeat", protocol.DaemonHeartbeatRequestPayload{
+		RuntimeID:           runtimeID,
+		SupportsBatchImport: true,
+		SubscriptionUsage:   subscriptionUsage,
 	}, &resp); err != nil {
 		return nil, err
 	}

@@ -73,20 +73,27 @@ vi.mock("@multica/core/auth", () => ({
     sel({ user: { id: "user-me" } }),
 }));
 
-vi.mock("@multica/core/runtimes", () => ({
-  deriveRuntimeHealth: () => "online",
-  runtimeDisplayName: (rt: { name: string; custom_name?: string | null }) =>
-    rt.custom_name?.trim() || rt.name,
-  runtimeProfileListOptions: (wsId: string) => ({
-    queryKey: ["runtime-profiles", wsId],
-  }),
-  parseRuntimeProfileBoundConflict: () => null,
-  useDeleteRuntimeProfile: () => ({
-    mutate: vi.fn(),
-    isPending: false,
-    mutateAsync: (...args: unknown[]) => mockDeleteRuntimeProfile(...args),
-  }),
-}));
+vi.mock("@multica/core/runtimes", async () => {
+  const actual =
+    await vi.importActual<typeof import("@multica/core/runtimes")>(
+      "@multica/core/runtimes",
+    );
+  return {
+    ...actual,
+    deriveRuntimeHealth: () => "online",
+    runtimeDisplayName: (rt: { name: string; custom_name?: string | null }) =>
+      rt.custom_name?.trim() || rt.name,
+    runtimeProfileListOptions: (wsId: string) => ({
+      queryKey: ["runtime-profiles", wsId],
+    }),
+    parseRuntimeProfileBoundConflict: () => null,
+    useDeleteRuntimeProfile: () => ({
+      mutate: vi.fn(),
+      isPending: false,
+      mutateAsync: (...args: unknown[]) => mockDeleteRuntimeProfile(...args),
+    }),
+  };
+});
 
 vi.mock("@multica/core/agents", () => ({
   useWorkspacePresenceMap: () => ({ byAgent: new Map() }),
@@ -185,7 +192,7 @@ function renderDetail(runtime: AgentRuntime) {
   );
 }
 
-describe("RuntimeDetail visibility section", () => {
+describe("RuntimeDetail", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockQueryData.members = [];
@@ -215,6 +222,28 @@ describe("RuntimeDetail visibility section", () => {
     expect(screen.getByText("0.3.17")).toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: "Update" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("shows subscription limits on the runtime that reports them", () => {
+    renderDetail(
+      makeRuntime({
+        provider: "codex",
+        metadata: {
+          subscription_usage: {
+            supported: true,
+            weekly_percent: 47,
+          },
+        },
+      }),
+    );
+
+    expect(screen.getByText("Subscription limits")).toBeInTheDocument();
+    expect(
+      screen.getByRole("progressbar", { name: "Weekly limit: 47%" }),
+    ).toHaveAttribute("aria-valuenow", "47");
+    expect(
+      screen.queryByRole("progressbar", { name: /5-hour limit/ }),
     ).not.toBeInTheDocument();
   });
 

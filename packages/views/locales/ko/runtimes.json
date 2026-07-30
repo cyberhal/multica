@@ -268,6 +268,7 @@
     "col_owner": "소유자",
     "col_agents": "에이전트",
     "col_cost": "비용 · 7일",
+    "col_subscription_usage": "구독 한도",
     "col_cli": "CLI",
     "cost_delta_flat": "변화 없음",
     "cli_managed_badge": "데스크톱",
@@ -371,6 +372,11 @@
       "error_bound": "아직 에이전트가 사용 중이어서 이 런타임을 삭제할 수 없습니다.",
       "error_generic": "런타임 삭제에 실패했습니다."
     }
+  },
+  "subscription_usage": {
+    "title": "구독 한도",
+    "five_hour": "5시간 한도",
+    "weekly": "주간 한도"
   },
   "usage": {
     "period_label": "기간",

@@ -268,6 +268,7 @@
     "col_owner": "所有者",
     "col_agents": "智能体",
     "col_cost": "费用 · 7 天",
+    "col_subscription_usage": "订阅限额",
     "col_cli": "CLI",
     "cost_delta_flat": "持平",
     "cli_managed_badge": "桌面端",
@@ -371,6 +372,11 @@
       "error_bound": "仍有智能体在使用此运行时，无法删除。",
       "error_generic": "删除运行时失败。"
     }
+  },
+  "subscription_usage": {
+    "title": "订阅限额",
+    "five_hour": "5 小时限额",
+    "weekly": "每周限额"
   },
   "usage": {
     "period_label": "时间范围",
