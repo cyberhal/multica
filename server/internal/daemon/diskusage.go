@@ -154,7 +154,7 @@ func ScanDiskUsage(workspacesRoot string, artifactPatterns []string) (DiskUsageR
 		// Skip the bare-repo cache and any non-directory entries; the GC loop
 		// applies the same exclusions, so the disk-usage report stays in sync
 		// with what the GC actually walks.
-		if !wsEntry.IsDir() || wsEntry.Name() == ".repos" {
+		if !wsEntry.IsDir() || wsEntry.Name() == ".repos" || wsEntry.Name() == execenv.TaskSandboxIssueStoreName {
 			continue
 		}
 		wsID := wsEntry.Name()

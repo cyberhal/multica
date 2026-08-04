@@ -82,6 +82,63 @@ func TestShouldCleanTaskDir_DoneIssueOverTTL(t *testing.T) {
 	}
 }
 
+func TestRunGC_SandboxIssueStateHasSeparateBoundedLifecycle(t *testing.T) {
+	t.Parallel()
+	d := newGCTestDaemon(t, http.NewServeMux())
+	d.cfg.GCOrphanTTL = 0
+	d.cfg.GCSandboxStateTTL = time.Hour
+	storage, err := execenv.EnsureTaskSandboxIssueStorageRoot(d.cfg.WorkspacesRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	createState := func(name string, age time.Duration) string {
+		t.Helper()
+		path := filepath.Join(storage, name)
+		if err := os.Mkdir(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(path, "state"), []byte("resume"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		when := time.Now().Add(-age)
+		if err := os.Chtimes(path, when, when); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	fresh := createState("sandbox-issue-codex-fresh", time.Minute)
+	stale := createState("sandbox-issue-claude-stale", 2*time.Hour)
+	active := createState("sandbox-issue-kimi-active", 2*time.Hour)
+	unrelated := createState("operator-owned", 2*time.Hour)
+	d.markActiveEnvRoot(active)
+	defer d.unmarkActiveEnvRoot(active)
+	if !d.isActiveEnvRoot(active) {
+		t.Fatal("active sandbox issue state guard was not recorded")
+	}
+	if release, ok := d.reserveEnvRootForGC(active); ok {
+		release()
+		t.Fatal("GC reservation accepted an active sandbox issue state root")
+	}
+
+	removed, _ := d.pruneTaskSandboxIssueStates(d.cfg.WorkspacesRoot, time.Now())
+	if removed != 1 {
+		t.Fatalf("sandbox issue state prune removed %d roots, want only the one stale inactive root", removed)
+	}
+	// The ordinary workspace scan must also leave the reserved namespace
+	// alone even when every metadata-free workspace would be an orphan.
+	d.cfg.GCSandboxStateTTL = 0
+	d.runGC(context.Background())
+
+	for _, kept := range []string{fresh, active, unrelated, storage} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Errorf("sandbox state lifecycle removed %q: %v", kept, err)
+		}
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Fatalf("stale sandbox issue state was not reclaimed: %v", err)
+	}
+}
+
 func TestShouldCleanTaskDir_CancelledIssueOverTTL(t *testing.T) {
 	t.Parallel()
 	issueID := "22222222-2222-2222-2222-222222222222"

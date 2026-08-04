@@ -35,6 +35,12 @@ func TestDefaultGCIntervalIsTwoHours(t *testing.T) {
 	}
 }
 
+func TestDefaultGCSandboxStateTTLIsBounded(t *testing.T) {
+	if DefaultGCSandboxStateTTL != 14*24*time.Hour {
+		t.Fatalf("DefaultGCSandboxStateTTL = %s, want 14d", DefaultGCSandboxStateTTL)
+	}
+}
+
 func TestPatternsFromEnv_DropsSeparatorBearingEntries(t *testing.T) {
 	t.Setenv("MULTICA_GC_ARTIFACT_PATTERNS", "node_modules, .next ,foo/bar, ../etc, ,target")
 	got := patternsFromEnv("MULTICA_GC_ARTIFACT_PATTERNS", nil)

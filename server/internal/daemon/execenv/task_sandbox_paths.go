@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/multica-ai/multica/server/pkg/sandbox"
 )
@@ -17,7 +18,10 @@ import (
 const (
 	taskSandboxHomeDirName    = "home"
 	taskSandboxControlDirName = "sandbox-control"
-	taskSandboxIssueStoreName = ".sandbox-state"
+	// TaskSandboxIssueStoreName is a daemon-owned namespace, not a workspace.
+	// The daemon GC and disk-usage scanner must treat it separately from task
+	// environment directories.
+	TaskSandboxIssueStoreName = ".sandbox-state"
 	taskSandboxStatePrefix    = "runtime-state-"
 	taskSandboxIssuePrefix    = "sandbox-issue-"
 	taskSandboxTempPrefix     = "multica-task-"
@@ -32,13 +36,18 @@ func EnsureTaskSandboxIssueStorageRoot(workspacesRoot string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	storage := filepath.Join(root, taskSandboxIssueStoreName)
+	storage := filepath.Join(root, TaskSandboxIssueStoreName)
 	info, err := os.Lstat(storage)
-	switch {
-	case os.IsNotExist(err):
-		if err := os.Mkdir(storage, 0o700); err != nil {
-			return "", fmt.Errorf("create sandbox issue state storage: %w", err)
+	if os.IsNotExist(err) {
+		if mkdirErr := os.Mkdir(storage, 0o700); mkdirErr != nil && !os.IsExist(mkdirErr) {
+			return "", fmt.Errorf("create sandbox issue state storage: %w", mkdirErr)
 		}
+		// A concurrent first task may have won the mkdir race. Always inspect
+		// the published path again so EEXIST never bypasses the symlink, type,
+		// ownership, or canonical-path checks below.
+		info, err = os.Lstat(storage)
+	}
+	switch {
 	case err != nil:
 		return "", fmt.Errorf("stat sandbox issue state storage: %w", err)
 	case info.Mode()&os.ModeSymlink != 0:
@@ -157,12 +166,23 @@ func PrepareTaskSandboxPaths(input TaskSandboxPathInput) (sandbox.TaskPaths, err
 		if err := ensureOwnedDirectory("provider issue state", issueStateDir); err != nil {
 			return sandbox.TaskPaths{}, err
 		}
+		now := time.Now()
+		if err := os.Chtimes(issueStateDir, now, now); err != nil {
+			return sandbox.TaskPaths{}, fmt.Errorf("refresh provider issue state activity: %w", err)
+		}
 	}
 
 	return sandbox.NewTaskPaths(sandbox.TaskPathInput{
 		WorkDir: workDir, TaskHome: taskHome, TaskTemp: taskTemp,
 		ControlDir: controlDir, TaskStateDir: taskStateDir, IssueStateDir: issueStateDir,
 	})
+}
+
+// IsTaskSandboxIssueStateDirName recognizes only directories created by
+// PrepareTaskSandboxPaths. It lets the daemon's bounded state GC ignore any
+// unrelated or operator-owned entry in the reserved namespace.
+func IsTaskSandboxIssueStateDirName(name string) bool {
+	return strings.HasPrefix(name, taskSandboxIssuePrefix)
 }
 
 func preflightTaskSandboxSlot(workDir, label, path string) error {

@@ -50,14 +50,15 @@ func (d *Daemon) gcLoop(ctx context.Context) {
 
 // gcStats accumulates byte counts and per-pattern hit counts for one GC cycle.
 type gcStats struct {
-	cleaned         int            // whole task dirs removed (issue done/cancelled)
-	orphaned        int            // whole task dirs removed (no meta / unreachable issue)
-	skipped         int            // task dirs left untouched
-	artifactDirs    int            // task dirs that had at least one artifact reclaimed
-	artifactRemoved int            // count of removed artifact subdirs
-	storesReclaimed int            // per-issue Codex session stores reclaimed past their TTL
-	bytesReclaimed  int64          // total bytes freed in this cycle
-	byPattern       map[string]int // configured basename or managed path label -> reclaim count
+	cleaned                int            // whole task dirs removed (issue done/cancelled)
+	orphaned               int            // whole task dirs removed (no meta / unreachable issue)
+	skipped                int            // task dirs left untouched
+	artifactDirs           int            // task dirs that had at least one artifact reclaimed
+	artifactRemoved        int            // count of removed artifact subdirs
+	storesReclaimed        int            // per-issue Codex session stores reclaimed past their TTL
+	sandboxStatesReclaimed int            // issue-local SRT provider states reclaimed past their TTL
+	bytesReclaimed         int64          // total bytes freed in this cycle
+	byPattern              map[string]int // configured basename or managed path label -> reclaim count
 }
 
 // runGC performs a single GC scan across all workspace directories.
@@ -74,7 +75,7 @@ func (d *Daemon) runGC(ctx context.Context) {
 
 	stats := &gcStats{byPattern: map[string]int{}}
 	for _, wsEntry := range entries {
-		if !wsEntry.IsDir() || wsEntry.Name() == ".repos" {
+		if !wsEntry.IsDir() || wsEntry.Name() == ".repos" || wsEntry.Name() == execenv.TaskSandboxIssueStoreName {
 			continue
 		}
 		wsDir := filepath.Join(root, wsEntry.Name())
@@ -84,6 +85,14 @@ func (d *Daemon) runGC(ctx context.Context) {
 	// Prune stale worktree references from all bare repo caches.
 	d.pruneRepoWorktrees(root)
 
+	// Issue-local SRT provider state is deliberately outside the workspace/task
+	// namespace so ordinary task GC cannot erase resume state or expose it as a
+	// fake workspace. It has its own idle-TTL lifecycle and uses the same atomic
+	// active-root reservation as task environments.
+	statesRemoved, stateBytes := d.pruneTaskSandboxIssueStates(root, time.Now())
+	stats.sandboxStatesReclaimed += statesRemoved
+	stats.bytesReclaimed += stateBytes
+
 	// Reclaim per-issue Codex session stores idle past their TTL. These live
 	// under the shared ~/.codex home (outside WorkspacesRoot) so resume survives
 	// the task GC, which means they need their own bounded lifecycle (MUL-4424).
@@ -92,7 +101,7 @@ func (d *Daemon) runGC(ctx context.Context) {
 		stats.bytesReclaimed += storeBytes
 	}
 
-	if stats.cleaned > 0 || stats.orphaned > 0 || stats.artifactDirs > 0 || stats.storesReclaimed > 0 {
+	if stats.cleaned > 0 || stats.orphaned > 0 || stats.artifactDirs > 0 || stats.storesReclaimed > 0 || stats.sandboxStatesReclaimed > 0 {
 		d.logger.Info("gc: cycle complete",
 			"cleaned", stats.cleaned,
 			"orphaned", stats.orphaned,
@@ -100,10 +109,77 @@ func (d *Daemon) runGC(ctx context.Context) {
 			"artifact_dirs", stats.artifactDirs,
 			"artifact_removed", stats.artifactRemoved,
 			"codex_session_stores_reclaimed", stats.storesReclaimed,
+			"sandbox_issue_states_reclaimed", stats.sandboxStatesReclaimed,
 			"bytes_reclaimed", stats.bytesReclaimed,
 			"by_pattern", stats.byPattern,
 		)
 	}
+}
+
+func (d *Daemon) pruneTaskSandboxIssueStates(workspacesRoot string, now time.Time) (int, int64) {
+	if d.cfg.GCSandboxStateTTL <= 0 {
+		return 0, 0
+	}
+	storage := filepath.Join(workspacesRoot, execenv.TaskSandboxIssueStoreName)
+	storageInfo, err := os.Lstat(storage)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			d.logger.Warn("gc: stat sandbox issue state storage failed", "error", err)
+		}
+		return 0, 0
+	}
+	if storageInfo.Mode()&os.ModeSymlink != 0 || !storageInfo.IsDir() {
+		d.logger.Warn("gc: sandbox issue state storage is unsafe")
+		return 0, 0
+	}
+	canonicalRoot, rootErr := filepath.EvalSymlinks(workspacesRoot)
+	canonicalStorage, storageErr := filepath.EvalSymlinks(storage)
+	if rootErr != nil || storageErr != nil || filepath.Dir(canonicalStorage) != canonicalRoot {
+		d.logger.Warn("gc: sandbox issue state storage identity is invalid")
+		return 0, 0
+	}
+	storage = canonicalStorage
+	entries, err := os.ReadDir(storage)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			d.logger.Warn("gc: read sandbox issue state storage failed", "error", err)
+		}
+		return 0, 0
+	}
+
+	var removed int
+	var bytes int64
+	for _, entry := range entries {
+		if !entry.IsDir() || !execenv.IsTaskSandboxIssueStateDirName(entry.Name()) {
+			continue
+		}
+		stateDir := filepath.Join(storage, entry.Name())
+		info, err := entry.Info()
+		if err != nil || now.Sub(info.ModTime()) <= d.cfg.GCSandboxStateTTL {
+			continue
+		}
+		release, ok := d.reserveEnvRootForGC(stateDir)
+		if !ok {
+			continue
+		}
+		func() {
+			defer release()
+			// Recheck after reserving: task preparation may have refreshed the
+			// directory between the scan and reservation.
+			current, statErr := os.Lstat(stateDir)
+			if statErr != nil || !current.IsDir() || current.Mode()&os.ModeSymlink != 0 || now.Sub(current.ModTime()) <= d.cfg.GCSandboxStateTTL {
+				return
+			}
+			size := dirSize(stateDir)
+			if removeErr := os.RemoveAll(stateDir); removeErr != nil {
+				d.logger.Warn("gc: remove sandbox issue state failed", "error", removeErr)
+				return
+			}
+			removed++
+			bytes += size
+		}()
+	}
+	return removed, bytes
 }
 
 // gcWorkspace scans task directories inside a single workspace directory.

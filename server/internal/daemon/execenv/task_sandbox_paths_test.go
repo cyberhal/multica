@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/multica-ai/multica/server/pkg/sandbox"
@@ -177,7 +178,7 @@ func TestEnsureTaskSandboxIssueStorageRootCreatesAndRejectsUnsafeLeaf(t *testing
 	t.Run("symlink", func(t *testing.T) {
 		root := t.TempDir()
 		external := t.TempDir()
-		if err := os.Symlink(external, filepath.Join(root, taskSandboxIssueStoreName)); err != nil {
+		if err := os.Symlink(external, filepath.Join(root, TaskSandboxIssueStoreName)); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := EnsureTaskSandboxIssueStorageRoot(root); err == nil || !strings.Contains(err.Error(), "symlink") {
@@ -187,13 +188,54 @@ func TestEnsureTaskSandboxIssueStorageRootCreatesAndRejectsUnsafeLeaf(t *testing
 
 	t.Run("file", func(t *testing.T) {
 		root := t.TempDir()
-		if err := os.WriteFile(filepath.Join(root, taskSandboxIssueStoreName), []byte("not a directory"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(root, TaskSandboxIssueStoreName), []byte("not a directory"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := EnsureTaskSandboxIssueStorageRoot(root); err == nil || !strings.Contains(err.Error(), "not a directory") {
 			t.Fatalf("error = %v, want file rejection", err)
 		}
 	})
+}
+
+func TestEnsureTaskSandboxIssueStorageRootConcurrentFirstUse(t *testing.T) {
+	root := t.TempDir()
+	const callers = 32
+	results := make(chan string, callers)
+	errs := make(chan error, callers)
+	var start sync.WaitGroup
+	start.Add(1)
+	var calls sync.WaitGroup
+	for range callers {
+		calls.Add(1)
+		go func() {
+			defer calls.Done()
+			start.Wait()
+			path, err := EnsureTaskSandboxIssueStorageRoot(root)
+			if err != nil {
+				errs <- err
+				return
+			}
+			results <- path
+		}()
+	}
+	start.Done()
+	calls.Wait()
+	close(results)
+	close(errs)
+	for err := range errs {
+		t.Errorf("concurrent EnsureTaskSandboxIssueStorageRoot: %v", err)
+	}
+	want := mustCanonicalDirectory(t, filepath.Join(root, TaskSandboxIssueStoreName))
+	count := 0
+	for got := range results {
+		count++
+		if got != want {
+			t.Errorf("storage root = %q, want %q", got, want)
+		}
+	}
+	if count != callers {
+		t.Fatalf("successful callers = %d, want %d", count, callers)
+	}
 }
 
 func TestPrepareTaskSandboxPathsKeysIssueStateByDaemonIdentity(t *testing.T) {

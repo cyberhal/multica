@@ -204,6 +204,24 @@ func TestScanDiskUsage_AggregatesAndCategorizes(t *testing.T) {
 	}
 }
 
+func TestScanDiskUsage_ExcludesSandboxIssueStateNamespace(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "workspace", "task", "workdir", "main.go"), 10)
+	writeFile(t, filepath.Join(root, execenv.TaskSandboxIssueStoreName, "sandbox-issue-codex-key", "resume.json"), 100)
+
+	report, err := ScanDiskUsage(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.TotalWorkspaceCount != 1 || report.TotalTaskCount != 1 {
+		t.Fatalf("disk usage counted sandbox state as workspace/task: workspaces=%d tasks=%d", report.TotalWorkspaceCount, report.TotalTaskCount)
+	}
+	if report.Workspaces[0].WorkspaceID == execenv.TaskSandboxIssueStoreName {
+		t.Fatal("sandbox issue state namespace leaked into disk usage report")
+	}
+}
+
 func TestScanDiskUsage_ManagedCodexSandboxIsExactAndDeduplicated(t *testing.T) {
 	t.Parallel()
 
