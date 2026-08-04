@@ -12,7 +12,7 @@ execution: code
 
 > 本文定义 Multica 在一台开发用 macOS 主机上运行 Codex agent 时的首阶段权限边界。目标是停止用 `danger-full-access` 换取可用性，改用 Codex named permission profile 限制本地命令写入，同时保留完全开放的网络和无人值守 Auto-review。Host 级 egress 控制是后续独立增强，不属于本阶段。
 
-> **后续 selection 契约：** 本文仍是 Codex named permission profile 的实现与安全契约；守护进程本地开关、其他 provider 的外层 sandbox、以及 Codex 在 named profile 与 Anthropic SRT 之间的互斥选择，由 [`specs/anthropic-sandbox-runtime/`](../../specs/anthropic-sandbox-runtime/README.md) 接管。新的类型化 selection 已取代本文最初的 boolean/env 入口，不把 named profile 嵌套进 SRT。
+> **后续 selection 契约：** 本文仍是 Codex named permission profile 的实现与安全契约；守护进程本地开关、其他 provider 的外层 sandbox、以及 Codex 在 named profile 与 Anthropic SRT 之间的互斥选择，由 [已归档的 Anthropic SRT rationale](../../specs/done/anthropic-sandbox-runtime/README.md) 接管。新的类型化 selection 已取代本文最初的 boolean/env 入口，不把 named profile 嵌套进 SRT。
 
 ## Goal Capsule
 
@@ -322,7 +322,7 @@ Smoke 必须使用该开发机实际安装的 Codex 和真实 Seatbelt，而不�
 - MCP/apps/browser/host tools 的统一外层 sandbox；
 - unauthenticated loopback daemon endpoints 与 repo checkout 的 confused-deputy 风险；
 - attachment download 的 token/workspace binding 与跨 workspace 风险；
-- 其他 agent provider 的 filesystem/network 隔离（已由后续 [Anthropic SRT integration spec](../../specs/anthropic-sandbox-runtime/README.md) 拆分；不在本文回填实现）。
+- 其他 agent provider 的 filesystem/network 隔离（已由后续 [Anthropic SRT integration rationale](../../specs/done/anthropic-sandbox-runtime/README.md) 接管；不在本文回填实现）。
 
 未来 egress 计划可以在同一个 named profile 上替换 network wildcard 和 local binding policy，但不得削弱本文的 filesystem、reviewer 和 fail-closed contract。
 

@@ -31,7 +31,7 @@ Turn coding agents into real teammates — assign tasks, track progress, compoun
 
 Multica turns coding agents into real teammates. Assign issues to an agent like you'd assign to a colleague — they'll pick up the work, write code, report blockers, and update statuses autonomously.
 
-No more copy-pasting prompts. No more babysitting runs. Your agents show up on the board, participate in conversations, and compound reusable skills over time. Think of it as open-source infrastructure for managed agents — vendor-neutral, self-hosted, and designed for human + AI teams. Works with **Claude Code**, **Codex**, **CodeBuddy**, **GitHub Copilot CLI**, **OpenCode**, **OpenClaw**, **Hermes**, **Pi**, **Cursor Agent**, **Kimi**, **Kiro CLI**, **Antigravity**, **Qoder CLI**, and **Trae CLI**.
+No more copy-pasting prompts. No more babysitting runs. Your agents show up on the board, participate in conversations, and compound reusable skills over time. Think of it as open-source infrastructure for managed agents — vendor-neutral, self-hosted, and designed for human + AI teams. Works with **Claude Code**, **Codex**, **CodeBuddy**, **GitHub Copilot CLI**, **OpenCode**, **OpenClaw**, **Hermes**, **Pi**, **Cursor Agent**, **Kimi**, **Kiro CLI**, **Antigravity**, **Qoder CLI**, **Trae CLI**, and **Grok Build CLI**.
 
 For larger teams, Squads add a stable routing layer: assign work to a group led by an agent, and the leader delegates to the right member.
 
@@ -144,7 +144,7 @@ multica setup          # Connect to Multica Cloud, log in, start daemon
 multica setup           # Configure, authenticate, and start the daemon
 ```
 
-The daemon runs in the background and auto-detects agent CLIs (`claude`, `codex`, `codebuddy`, `copilot`, `opencode`, `openclaw`, `hermes`, `pi`, `cursor-agent`, `kimi`, `kiro-cli`, `agy`, `qodercli`, `traecli`) on your PATH.
+The daemon runs in the background and auto-detects agent CLIs (`claude`, `codex`, `codebuddy`, `copilot`, `opencode`, `openclaw`, `hermes`, `pi`, `cursor-agent`, `kimi`, `kiro-cli`, `agy`, `qodercli`, `traecli`, `grok`) on your PATH.
 
 ### 2. Verify your runtime
 
@@ -154,7 +154,7 @@ Open your workspace in the Multica web app. Navigate to **Settings → Runtimes*
 
 ### 3. Create an agent
 
-Go to **Settings → Agents** and click **New Agent**. Pick the runtime you just connected and choose a provider (Claude Code, Codex, CodeBuddy, GitHub Copilot CLI, OpenCode, OpenClaw, Hermes, Pi, Cursor Agent, Kimi, Kiro CLI, Antigravity, Qoder CLI, or Trae CLI). Give your agent a name — this is how it will appear on the board, in comments, and in assignments.
+Go to **Settings → Agents** and click **New Agent**. Pick the runtime you just connected and choose a provider (Claude Code, Codex, CodeBuddy, GitHub Copilot CLI, OpenCode, OpenClaw, Hermes, Pi, Cursor Agent, Kimi, Kiro CLI, Antigravity, Qoder CLI, Trae CLI, or Grok Build CLI). Give your agent a name — this is how it will appear on the board, in comments, and in assignments.
 
 ### 4. Assign your first task
 
@@ -260,7 +260,9 @@ multica config set agent_sandbox.providers.codex codex-permission-profile
 ```
 
 That selects the existing Codex named permission profile instead of SRT; the
-two boundaries are never nested. Select `legacy`, clear a provider override
+two boundaries are never nested. See the
+[Codex sandbox troubleshooting guide](docs/codex-sandbox-troubleshooting.md)
+for named-profile diagnostics. Select `legacy`, clear a provider override
 with an empty value, or remove the whole `agent_sandbox` object to restore the
 default behavior:
 
@@ -280,9 +282,10 @@ multica config set agent_sandbox.providers.codex ""
   destinations. A compromised process can read host credentials and exfiltrate
   them. This is write-damage containment, not confidentiality or DLP.
 - Network access is mediated by SRT's HTTP(S)/SOCKS proxy. Raw UDP and programs
-  that bypass proxy configuration are unsupported. Sandbox-local loopback
-  bind/connect works; Linux host-loopback Multica URLs use a daemon-owned proxy
-  route.
+  that bypass proxy configuration are unsupported. On Linux, sandbox-local
+  loopback bind/connect stays inside SRT's network namespace and host-loopback
+  Multica URLs use a daemon-owned proxy route. macOS SRT has no network
+  namespace, so its `localhost` is host loopback.
 - SRT's mandatory write protections still apply inside writable roots. They
   include Git config/hooks, shell startup files, `.ripgreprc`, `.mcp.json`,
   `.vscode`, `.idea`, `.claude/commands`, and `.claude/agents`. Source checkout
@@ -353,7 +356,8 @@ See the [CLI and Daemon Guide](CLI_AND_DAEMON.md) for the full command reference
                      │ Agent Daemon │  runs on your machine
                      └──────────────┘  (Claude Code, Codex, CodeBuddy, GitHub Copilot CLI,
                                         OpenCode, OpenClaw, Hermes, Pi, Cursor Agent,
-                                        Kimi, Kiro CLI, Antigravity, Qoder CLI, Trae CLI)
+                                        Kimi, Kiro CLI, Antigravity, Qoder CLI, Trae CLI,
+                                        Grok Build CLI)
 ```
 
 | Layer | Stack |
@@ -361,7 +365,7 @@ See the [CLI and Daemon Guide](CLI_AND_DAEMON.md) for the full command reference
 | Frontend | Next.js 16 (App Router) |
 | Backend | Go (Chi router, sqlc, gorilla/websocket) |
 | Database | PostgreSQL 17 with pgvector |
-| Agent Runtime | Local daemon executing Claude Code, Codex, CodeBuddy, GitHub Copilot CLI, OpenCode, OpenClaw, Hermes, Pi, Cursor Agent, Kimi, Kiro CLI, Antigravity, Qoder CLI, or Trae CLI |
+| Agent Runtime | Local daemon executing Claude Code, Codex, CodeBuddy, GitHub Copilot CLI, OpenCode, OpenClaw, Hermes, Pi, Cursor Agent, Kimi, Kiro CLI, Antigravity, Qoder CLI, Trae CLI, or Grok Build CLI |
 
 ## Development
 
