@@ -421,6 +421,9 @@ type Daemon struct {
 	// srtInstallationResolver is the one host-capability owner for startup and
 	// per-task probes. Tests may replace it without installing SRT.
 	srtInstallationResolver srt.InstallationResolver
+	// srtLauncherFactory binds the per-task installation and policy snapshot.
+	// Tests replace it to prove daemon orchestration without a host SRT install.
+	srtLauncherFactory func(srt.Installation, srt.Policy) (agent.RuntimeProcessLauncher, error)
 	// runUpdateFn executes the brew-or-download upgrade. Set to d.runUpdate by
 	// New() and overridable in tests so the auto-update poller can be exercised
 	// without touching the real network or the brew CLI.
@@ -468,6 +471,7 @@ func New(cfg Config, logger *slog.Logger) *Daemon {
 		cancelPollInterval:        5 * time.Second,
 		taskPrepareTimeout:        defaultTaskPrepareTimeout,
 		srtInstallationResolver:   srt.NewInstallationResolver(),
+		srtLauncherFactory:        srt.NewLauncher,
 		reconcile:                 newReconcileBroadcaster(),
 		workspaceChanges:          newWorkspaceChangeSignal(),
 		wsRPC:                     newWSRPCClient(wsRPCResponseGrace),

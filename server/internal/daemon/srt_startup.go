@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/multica-ai/multica/server/pkg/agent"
 	"github.com/multica-ai/multica/server/pkg/sandbox/srt"
 )
 
@@ -15,6 +16,13 @@ func (d *Daemon) anthropicSRTResolver() srt.InstallationResolver {
 		return d.srtInstallationResolver
 	}
 	return srt.NewInstallationResolver()
+}
+
+func (d *Daemon) newAnthropicSRTLauncher(installation srt.Installation, policy srt.Policy) (agent.RuntimeProcessLauncher, error) {
+	if d.srtLauncherFactory != nil {
+		return d.srtLauncherFactory(installation, policy)
+	}
+	return srt.NewLauncher(installation, policy)
 }
 
 func (d *Daemon) probeAnthropicSRTAtStartup(ctx context.Context) {
