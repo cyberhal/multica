@@ -97,6 +97,19 @@ func (s SandboxPolicySet) ConfiguredSelection(provider string) SandboxPolicySele
 	return SandboxPolicySelection{Policy: policy, Source: source}
 }
 
+// usesAnthropicSRT reports whether any supported provider can resolve to SRT
+// from this immutable config snapshot. It deliberately ignores which runtimes
+// are currently installed; startup probing is advisory and task launch still
+// performs the authoritative per-provider check.
+func (s SandboxPolicySet) usesAnthropicSRT() bool {
+	for _, provider := range ConfigurableSandboxProviders() {
+		if s.ConfiguredSelection(provider).Policy == SandboxAnthropicSRT {
+			return true
+		}
+	}
+	return false
+}
+
 func (s SandboxPolicySet) resolve(provider, goos string) (SandboxPolicySelection, error) {
 	selection := s.ConfiguredSelection(provider)
 	policy := selection.Policy

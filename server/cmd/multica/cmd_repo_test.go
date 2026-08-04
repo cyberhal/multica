@@ -226,3 +226,33 @@ func TestRunRepoCheckoutForwardsManagedCheckoutMode(t *testing.T) {
 		t.Fatalf("ref = %q, want release/v2", got)
 	}
 }
+
+func TestRepoCheckoutEndpointPrefersDaemonOwnedURL(t *testing.T) {
+	t.Parallel()
+	got, err := repoCheckoutEndpoint("19514", "http://127.1:27182")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "http://127.1:27182/repo/checkout" {
+		t.Fatalf("endpoint = %q", got)
+	}
+
+	legacy, err := repoCheckoutEndpoint("19514", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if legacy != "http://127.0.0.1:19514/repo/checkout" {
+		t.Fatalf("legacy endpoint = %q", legacy)
+	}
+
+	for _, invalid := range []string{
+		"https://127.1:19514",
+		"http://user@127.1:19514",
+		"http://127.1:19514/other",
+		"http://127.1:19514?token=secret",
+	} {
+		if _, err := repoCheckoutEndpoint("19514", invalid); err == nil {
+			t.Fatalf("accepted invalid daemon URL %q", invalid)
+		}
+	}
+}

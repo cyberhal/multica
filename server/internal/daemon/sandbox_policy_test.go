@@ -127,6 +127,44 @@ func TestSandboxPolicySelectionReportsSource(t *testing.T) {
 	}
 }
 
+func TestSandboxPolicySetUsesAnthropicSRTOnlyWhenEffective(t *testing.T) {
+	t.Parallel()
+
+	legacy, err := NewSandboxPolicySet(cli.AgentSandboxConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if legacy.usesAnthropicSRT() {
+		t.Fatal("implicit legacy config unexpectedly requires an SRT startup probe")
+	}
+
+	selected, err := NewSandboxPolicySet(cli.AgentSandboxConfig{
+		Providers: map[string]cli.SandboxPolicy{"kimi": cli.SandboxAnthropicSRT},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !selected.usesAnthropicSRT() {
+		t.Fatal("provider SRT override did not require a startup probe")
+	}
+
+	overridden, err := NewSandboxPolicySet(cli.AgentSandboxConfig{
+		Default: cli.SandboxAnthropicSRT,
+		Providers: map[string]cli.SandboxPolicy{
+			"codex":  cli.SandboxLegacy,
+			"claude": cli.SandboxLegacy,
+			"kimi":   cli.SandboxLegacy,
+			"grok":   cli.SandboxLegacy,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if overridden.usesAnthropicSRT() {
+		t.Fatal("fully overridden SRT default unexpectedly required a startup probe")
+	}
+}
+
 func TestRunTaskSelectedAnthropicSRTNeverLaunchesDirect(t *testing.T) {
 	set, err := NewSandboxPolicySet(cli.AgentSandboxConfig{Default: cli.SandboxAnthropicSRT})
 	if err != nil {

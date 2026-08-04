@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -335,8 +336,9 @@ func runRepoCheckout(cmd *cobra.Command, args []string) error {
 	repoURL := args[0]
 
 	daemonPort := os.Getenv("MULTICA_DAEMON_PORT")
-	if daemonPort == "" {
-		return fmt.Errorf("MULTICA_DAEMON_PORT not set (this command is intended to be run by an agent inside a daemon task)")
+	endpoint, err := repoCheckoutEndpoint(daemonPort, os.Getenv("MULTICA_DAEMON_URL"))
+	if err != nil {
+		return err
 	}
 
 	workspaceID := os.Getenv("MULTICA_WORKSPACE_ID")
@@ -366,7 +368,7 @@ func runRepoCheckout(cmd *cobra.Command, args []string) error {
 
 	client := &http.Client{Timeout: 5 * time.Minute}
 	resp, err := client.Post(
-		fmt.Sprintf("http://127.0.0.1:%s/repo/checkout", daemonPort),
+		endpoint,
 		"application/json",
 		bytes.NewReader(data),
 	)
@@ -393,4 +395,25 @@ func runRepoCheckout(cmd *cobra.Command, args []string) error {
 	fmt.Fprintf(os.Stderr, "Checked out %s → %s (branch: %s)\n", repoURL, result.Path, result.BranchName)
 
 	return nil
+}
+
+func repoCheckoutEndpoint(port, daemonURL string) (string, error) {
+	daemonURL = strings.TrimSpace(daemonURL)
+	if daemonURL == "" {
+		port = strings.TrimSpace(port)
+		if port == "" {
+			return "", fmt.Errorf("MULTICA_DAEMON_PORT not set (this command is intended to be run by an agent inside a daemon task)")
+		}
+		daemonURL = "http://127.0.0.1:" + port
+	}
+	parsed, err := url.Parse(daemonURL)
+	if err != nil {
+		return "", fmt.Errorf("invalid MULTICA_DAEMON_URL: %w", err)
+	}
+	if parsed.Scheme != "http" || parsed.Host == "" || parsed.User != nil ||
+		(parsed.Path != "" && parsed.Path != "/") || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return "", fmt.Errorf("MULTICA_DAEMON_URL must be an absolute HTTP origin")
+	}
+	parsed.Path = "/repo/checkout"
+	return parsed.String(), nil
 }
