@@ -1,0 +1,77 @@
+# Slice 08 — Grok Build CLI SRT adapter
+
+**Status:** pending
+
+**Depends on:** Slices 01–04
+
+**Unlocks:** Grok row in Slice 09's policy/platform matrix.
+
+## Contract unlocked
+
+Grok Build CLI ACP runs with daemon-owned always-approve behavior, task/issue-local `GROK_HOME`, and the shared SRT process-tree boundary, without a competing native OS sandbox.
+
+## API seam and ownership
+
+`execenv` adds a Grok state adapter rooted at a Slice 04 state root and exports `GROK_HOME` only after custom env layering. `server/pkg/agent/grok.go` keeps ownership of Grok ACP argv/protocol and consumes only `RuntimeProcessLauncher`.
+
+## Front-loaded provider probe
+
+Census the supported installed Grok generation for config/auth/session/log/cache writes, resume, ACP permission behavior, late notifications and child processes. Prove whether ACP mode has a native OS sandbox and the supported daemon-owned way to disable it.
+
+The outcome is binary:
+
+- if effective ACP mode is already unsandboxed, record that capability and add no fictional flag;
+- if a version-gated flag/config disables it, force and protect that exact setting;
+- if neither can be proved, `anthropic-srt` for Grok remains unsupported and fails before prompt.
+
+Do not retain a second OS sandbox merely because positive smoke happens to pass.
+
+## Locked behavior
+
+- Preserve the daemon-owned command shape `grok --no-auto-update agent --always-approve … stdio`, plus only the proven inner-sandbox disable setting if required.
+- Reject custom/fixed args that alter auto-update, approval, transport, worktree/state owner, or inner sandbox mode.
+- Set `GROK_HOME` to exact local state; seed mutable credentials/config by bounded copy and keep shared `~/.grok` read-only.
+- Preserve ACP late-message reader drain, session/result handling and process cancellation.
+- The Grok leader and all descendants use the generic SRT launcher; provider code does not construct SRT argv.
+- Legacy Grok behavior remains unchanged under `legacy`.
+
+## Runnable artifact
+
+```bash
+cd server
+go test ./pkg/agent ./internal/daemon/execenv ./internal/daemon \
+  -run 'Grok.*SRT|GrokTaskState|AlwaysApprove|LateNotification|ACP.*Cancel' -count=1
+```
+
+The fake Grok ACP runtime writes/resumes state, emits a permission/late notification, spawns a grandchild and exits through a capturing SRT launcher.
+
+## Verification gates
+
+- Final command has exactly one daemon-owned `--always-approve`, `--no-auto-update` and `stdio`; blocked args cannot alter them.
+- The pinned capability proves there is no competing OS sandbox; missing/mismatched capability aborts.
+- Fresh/resume/auth-refresh/model/tool writes stay inside WorkDir, TaskHome, TaskTemp and exact Grok state root.
+- Shared `GROK_HOME` sources remain unchanged; custom env cannot redirect the local root.
+- ACP output, late notifications and reader drain remain correct with bridge stderr separated.
+- Capturing launcher/grandchild sentinel prove full-tree containment and cancellation leaves no process/proxy.
+- SRT/state/capability failure never retries direct.
+
+## Provisional review tier
+
+**High.** Concrete risk: Grok's existing blocked-arg boundary is strong, but its ACP late-reader lifecycle and unverified native sandbox state can be changed by the extra supervisor in ways a simple success response does not reveal.
+
+## Decisions delegated to the implementer
+
+- The exact version-gated proof/flag for native sandbox state, derived from the installed CLI's primary evidence.
+- Minimal copied state seed list from the census.
+
+The binary fail rule, command ownership, always-approve value, state root and no-fallback behavior are not delegated.
+
+## Must stay green
+
+- Existing Grok argv, blocked-arg, ACP, late-notification and result tests.
+- Slices 01, 03 and 04 contracts.
+- Legacy Grok behavior.
+
+## Feedback that changes this slice
+
+Allowing Grok's native OS sandbox to remain nested, allowing auto-update, or making user args control approval/state changes the contract and requires explicit reslicing.

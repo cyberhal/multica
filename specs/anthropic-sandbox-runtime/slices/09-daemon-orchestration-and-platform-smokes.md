@@ -1,0 +1,108 @@
+# Slice 09 — Daemon orchestration and platform smokes
+
+**Status:** pending
+
+**Depends on:** Slices 02–08
+
+**Unlocks:** operator documentation and final review in Slice 10.
+
+## Contract unlocked
+
+One daemon task-launch transaction resolves policy, prepares exact roots/provider state, proves SRT installation identity, activates the matching inner policy, starts the runtime behind SRT, and records failure without any downgrade. All four providers pass daemon-level and real macOS/Linux matrices.
+
+## API seam and ownership
+
+`Daemon.runTask` (or its existing focused helper) resolves `SandboxPolicy` exactly once and creates an immutable launch snapshot containing:
+
+```text
+provider + platform + policy
+sandbox.TaskPaths
+provider inner-policy/state snapshot
+SRT Installation identity (only for anthropic-srt)
+RuntimeProcessLauncher
+```
+
+The same snapshot feeds execenv preparation, provider construction and logging. No function re-resolves config or infers policy from non-nil fields.
+
+The SRT `RuntimeProcess.Start` contract waits for a bridge readiness acknowledgment sent only after `SandboxManager.initialize`, wrapping and inner target spawn succeed. Because no raw `*exec.Cmd` escapes the launcher, the daemon/provider cannot bypass this wait, send prompt/protocol input, or report a successfully running agent before readiness. Direct/named paths preserve their existing readiness semantics.
+
+## Locked orchestration order
+
+1. Resolve local sandbox policy and validate provider/platform.
+2. Prepare/reuse `sandbox.TaskPaths` and provider task state.
+3. For SRT, probe/revalidate Node/SRT/platform dependencies and installation identity.
+4. Build provider inner policy and final managed environment after custom env.
+5. Construct exactly one launcher and one provider backend.
+6. Start and await SRT readiness; only then begin provider handshake/prompt work.
+7. Wait/terminate/finish through the single process lifecycle owner.
+8. Persist only valid provider session pointers/state; cleanup task temp/control/proxies.
+
+At daemon startup, if local config can resolve to SRT, run a non-fatal capability probe and log/register its availability. A failed startup probe does not stop legacy work, but every selected SRT task rechecks and fails before launch. Config syntax errors still fail daemon startup.
+
+For Linux loopback, preserve sandbox-local `localhost` in `NO_PROXY` while ensuring the daemon-supplied Multica API URL uses the proxied host-loopback form. This rewrite is daemon-owned and applies only inside the selected SRT environment; user custom env cannot undo it.
+
+## Runnable artifacts
+
+```bash
+cd server
+go test ./internal/daemon ./internal/daemon/execenv ./pkg/agent ./pkg/sandbox/srt \
+  -run 'SandboxPolicy|SRT|TaskSandbox|RuntimeProcess' -count=1
+go test ./...
+```
+
+Tagged platform/security smokes:
+
+```bash
+MULTICA_RUN_SRT_INTEGRATION=1 go test -tags=srtintegration ./... -run TestSRT -count=1 -v
+```
+
+Separately gated, credential-requiring real-runtime smokes run one no-op/tool/state/resume task for each installed Codex/Claude/Kimi/Grok. They never run by default and must clearly report skipped vs passed.
+
+## Verification gates
+
+### Policy matrix
+
+- Absent config keeps legacy launches unchanged for every provider.
+- Default and provider overrides select SRT for each of the four providers.
+- Codex `legacy`, `codex-permission-profile` and `anthropic-srt` prove exactly one owner each.
+- Unsupported provider, Windows, invalid combination and unavailable provider capability fail before execenv/runtime side effects beyond bounded preparation.
+- Project/agent/runtime-profile/custom args/custom env cannot select, disable, nest or widen SRT.
+
+### Failure matrix
+
+- Missing Node/SRT/bwrap/socat/rg, package identity drift, path/state preparation failure, initialize, callback, wrap, spawn, readiness, protocol handshake and cleanup errors preserve their cause and never call a direct/named/legacy launcher.
+- A failure before readiness sends no prompt bytes and does not persist a resume pointer.
+- Cancellation at every phase leaves no process/proxy/socket/control artifact.
+- Daemon restart/reuse repeats installation/path/effective-policy checks; cached success cannot mask identity or symlink drift.
+
+### End-to-end behavior
+
+- Fake daemon tasks for all four providers exercise task claim → paths → policy → launcher → protocol result.
+- Real macOS and Linux SRT matrices repeat Slice 01 with the daemon-produced policy snapshot, not a test-only config.
+- Real provider smokes cover fresh and resume/state continuity, one child tool, open proxy egress, sandbox-local dev bind/connect, host-loopback Multica API access, outside-root read and denied outside-root write.
+- Runtime-spawned stdio MCP remains contained; daemon-executed MCP/remote tool behavior is unchanged and explicitly outside evidence.
+- Runtime cannot modify source checkout external `.git`; existing git-mcp-server path still works without opening broad Unix sockets or gitdirs.
+- Logs include provider, selected policy, platform, SRT package version/package identity prefix, readiness and writable-root count; they omit full paths, env, args, prompts, tokens and URL queries.
+
+## Provisional review tier
+
+**High.** Concrete risk: orchestration is the layer where individually correct policy, paths and launcher can still be bypassed by ordering, nil-default or retry branches.
+
+## Decisions delegated to the implementer
+
+- Exact internal launch-snapshot type/file and structured log keys.
+- Whether startup capability is surfaced only in logs or also an existing runtime status field, provided no schema migration is introduced.
+- Safe real-runtime smoke prompts/fixtures.
+
+No discretion is delegated over ordering, readiness, URL ownership, fallback, policy matrix or evidence required on both platforms.
+
+## Must stay green
+
+- All prior slice tests and existing daemon task/reuse/recovery tests.
+- `go test ./...` and repository-required Go race path.
+- Existing named-profile real smoke on macOS.
+- User dirty file remains untouched.
+
+## Feedback that changes this slice
+
+Feedback changes this slice if daemon startup itself must fail whenever optional SRT is unhealthy, if provider smokes may not use credentials, or if host→Linux-sandbox dev-server exposure is required. Each alters operator/runtime semantics and needs an explicit plan edit.
