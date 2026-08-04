@@ -13,7 +13,7 @@ status: implementing
 你正在实现 Multica 的 Anthropic Sandbox Runtime（SRT）执行策略。先完整阅读本 README、当前 pickup slice，以及根目录 `CLAUDE.md`；使用 `implement-spec` 按 slice 推进，不要从聊天记录补设计。
 
 - **状态（2026-08-04）：** Slice 00 已完成；Slice 01 的双平台 real-SRT matrix 已通过，但 macOS complete-tree 契约因可被主动 scrub 的 process marker 仍处于 kill-gate blocker，provider 接入未解锁。
-- **已完成提交：** Slice 00 implementation `4360d2c6c`（`feat(sandbox): add anthropic srt process bridge`）。
+- **已完成提交：** Slice 00 implementation `4360d2c6c`（`feat(sandbox): add anthropic srt process bridge`）；Slice 01 implementation `e1ace5948`（`feat(sandbox): prove srt boundary conformance`）。
 - **分支 / base：** `local/multica-dev`，base 为 `origin/main` merge-base `545afea827dea2939d6395ca3002691ef36c1f18`；implementation 起点 HEAD 为 `2e5f2dfcfbccfcb6be69dd10c47f442f1b67a0e2`。
 - **未提交状态：** `apps/web/next-env.d.ts` 是用户已有修改，与本 feature 无关；不得改写、暂存或清理它。
 - **下一 pickup：** 先处理 [Slice 01 — SRT boundary conformance](slices/01-srt-boundary-conformance.md) 的 macOS lifecycle product decision：接受 inherited-marker residual、首发改为 Linux-only，或新增更强的 macOS containment slice。没有选择前不得开始 Slices 05–09。
