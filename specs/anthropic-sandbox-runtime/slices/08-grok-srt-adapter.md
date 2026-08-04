@@ -1,6 +1,6 @@
 # Slice 08 — Grok Build CLI SRT adapter
 
-**Status:** pending
+**Status:** implementation complete; independent high-risk review pending
 
 **Depends on:** Slices 01–04
 
@@ -75,3 +75,33 @@ The binary fail rule, command ownership, always-approve value, state root and no
 ## Feedback that changes this slice
 
 Allowing Grok's native OS sandbox to remain nested, allowing auto-update, or making user args control approval/state changes the contract and requires explicit reslicing.
+
+## Implementation record
+
+- The installed Grok Build CLI generation used for the capability census is
+  `0.2.118`. Its bundled primary documentation establishes that `--sandbox
+  off` is the no-native-sandbox mode, explicit CLI/env selection outranks
+  `[sandbox] profile`, and `--no-leader` forces the ACP agent to remain local
+  rather than delegating tools to a shared leader. SRT selection is therefore
+  gated to that exact semantic version and owns both settings.
+- The same bundled documentation defines `--no-subagents` separately from
+  `--no-leader` and documents blocking plus background subagents. The adapter
+  does not inject `--no-subagents`; async/background semantics remain the
+  upstream Grok contract and all resulting runtime descendants remain owned by
+  the selected outer launcher.
+- `GROK_HOME` is issue-persistent when resume state is requested and otherwise
+  task-local. The bounded seed manifest covers mutable `auth.json`,
+  `mcp_credentials.json`, and `config.toml`, plus read-only replacement of
+  `managed_config.toml` and `requirements.toml`. Shared state is never written;
+  a missing shared home is valid for API-key-only installations.
+- SRT argv has exactly one daemon-owned `--no-auto-update`, `--sandbox off`,
+  `agent`, `--always-approve`, `--no-leader`, and final `stdio`. Fixed and custom
+  args that can change transport, approval, state/worktree, leader, sandbox, or
+  tool/plugin ownership fail before launcher preparation. Legacy argv remains
+  unchanged.
+- The selected-launcher fake ACP test exercises resume, late notification
+  drain, and observed Wait/Terminate/Finish ordering. A deliberate
+  `GROK_SANDBOX=strict` fault made the policy test fail before restoration.
+  Focused/race tests, full `pkg/agent` and `execenv` packages, vet, and
+  Linux/Windows compile-only gates pass. Real-runtime and real-SRT smoke remains
+  owned by Slice 09.

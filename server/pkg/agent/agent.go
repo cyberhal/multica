@@ -56,7 +56,7 @@ type ExecOptions struct {
 	// the backend surfaces a continuity notice to the user instead of silently
 	// restarting. Currently honoured by the codex backend (MUL-4424).
 	ResumeExpected bool
-	ExtraArgs      []string        // daemon-wide default CLI arguments appended before CustomArgs; currently read by claude and codex backends only
+	ExtraArgs      []string        // daemon-wide default CLI arguments appended before CustomArgs; read by Claude/Codex and by Grok when external SRT is selected
 	CustomArgs     []string        // per-agent CLI arguments appended after ExtraArgs
 	McpConfig      json.RawMessage // if non-nil, MCP server config to pass via --mcp-config
 	// ThinkingLevel is the runtime-native reasoning/effort value (e.g.
@@ -226,6 +226,7 @@ type Config struct {
 	DaemonVersion           string
 	CodexVersion            string
 	RuntimeProcessLauncher  RuntimeProcessLauncherSelection
+	GrokRuntimePolicy       GrokRuntimePolicy
 }
 
 // New creates a Backend for the given agent type.
@@ -341,6 +342,9 @@ func New(agentType string, cfg Config) (Backend, error) {
 	case "traecli":
 		return &traecliBackend{cfg: cfg}, nil
 	case "grok":
+		if err := cfg.GrokRuntimePolicy.validate(cfg.RuntimeProcessLauncher); err != nil {
+			return nil, err
+		}
 		return &grokBackend{cfg: cfg}, nil
 	case "qwen":
 		return &qwenBackend{cfg: cfg}, nil

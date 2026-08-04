@@ -138,15 +138,32 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 	// xAI recommends it for headless/ACP/CI runs so a background update check
 	// never interferes with an unattended daemon task. It is daemon-owned
 	// (grokBlockedArgs) so user custom_args cannot double it or strip it.
-	grokArgs := []string{"--no-auto-update", "agent", "--always-approve"}
+	grokArgs := []string{"--no-auto-update"}
+	if b.cfg.GrokRuntimePolicy.externalSRT() {
+		if err := validateGrokSRTArgs(opts.ExtraArgs, opts.CustomArgs); err != nil {
+			cancel()
+			return nil, err
+		}
+		grokArgs = append(grokArgs, "--sandbox", "off")
+	}
+	grokArgs = append(grokArgs, "agent", "--always-approve")
+	if b.cfg.GrokRuntimePolicy.externalSRT() {
+		grokArgs = append(grokArgs, "--no-leader")
+	}
 	if opts.ThinkingLevel != "" {
 		grokArgs = append(grokArgs, "--effort", opts.ThinkingLevel)
+	}
+	if b.cfg.GrokRuntimePolicy.externalSRT() {
+		grokArgs = append(grokArgs, filterCustomArgs(opts.ExtraArgs, nil, b.cfg.Logger)...)
 	}
 	grokArgs = append(grokArgs, filterCustomArgs(opts.CustomArgs, grokBlockedArgs, b.cfg.Logger)...)
 	grokArgs = append(grokArgs, "stdio")
 
 	b.cfg.Logger.Info("agent command", "exec", execPath, "args", grokArgs)
 	childEnv := buildEnv(b.cfg.Env)
+	if b.cfg.GrokRuntimePolicy.externalSRT() {
+		childEnv = layerGrokSRTEnv(childEnv, b.cfg.GrokRuntimePolicy)
+	}
 	process, err := b.cfg.RuntimeProcessLauncher.resolve().Prepare(runCtx, RuntimeProcessSpec{
 		Executable: resolvedExecPath,
 		Args:       grokArgs,

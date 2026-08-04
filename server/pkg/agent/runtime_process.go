@@ -164,6 +164,18 @@ func (s RuntimeProcessLauncherSelection) resolve() RuntimeProcessLauncher {
 	return NewDirectRuntimeProcessLauncher()
 }
 
+func (s RuntimeProcessLauncherSelection) selectedNonDirect() bool {
+	if !s.selected || s.launcher == nil {
+		return false
+	}
+	switch s.launcher.(type) {
+	case directRuntimeProcessLauncher, *directRuntimeProcessLauncher:
+		return false
+	default:
+		return true
+	}
+}
+
 type invalidRuntimeProcessLauncher struct{ err error }
 
 func (l invalidRuntimeProcessLauncher) Prepare(context.Context, RuntimeProcessSpec) (RuntimeProcess, error) {
