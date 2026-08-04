@@ -165,7 +165,11 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 	grokArgs = append(grokArgs, filterCustomArgs(opts.CustomArgs, grokBlockedArgs, b.cfg.Logger)...)
 	grokArgs = append(grokArgs, "stdio")
 
-	b.cfg.Logger.Info("agent command", "exec", execPath, "args", grokArgs)
+	if b.cfg.GrokRuntimePolicy.externalSRT() {
+		b.cfg.Logger.Info("agent command", "provider", "grok", "external_sandbox", true)
+	} else {
+		b.cfg.Logger.Info("agent command", "exec", execPath, "args", grokArgs)
+	}
 	childEnv := buildEnv(b.cfg.Env)
 	if b.cfg.GrokRuntimePolicy.externalSRT() {
 		childEnv = layerGrokSRTEnv(childEnv, b.cfg.GrokRuntimePolicy)
@@ -232,7 +236,11 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 	}()
 
 	pid := process.PID()
-	b.cfg.Logger.Info("grok acp started", "pid", pid, "cwd", opts.Cwd)
+	if b.cfg.GrokRuntimePolicy.externalSRT() {
+		b.cfg.Logger.Info("grok acp started", "pid", pid, "external_sandbox", true)
+	} else {
+		b.cfg.Logger.Info("grok acp started", "pid", pid, "cwd", opts.Cwd)
+	}
 	processOwned = false
 
 	msgStream := newGrokMessageStream(256)

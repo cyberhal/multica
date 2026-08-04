@@ -918,7 +918,11 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 	} else {
 		codexArgs = buildCodexArgs(opts, b.cfg.Logger)
 	}
-	b.cfg.Logger.Info("agent command", "exec", execPath, "args", codexArgs)
+	if opts.CodexRuntimePolicy.isExternalSRT() {
+		b.cfg.Logger.Info("agent command", "provider", "codex", "external_sandbox", true)
+	} else {
+		b.cfg.Logger.Info("agent command", "exec", execPath, "args", codexArgs)
+	}
 	childEnv := buildEnv(b.cfg.Env)
 	process, err := opts.CodexRuntimePolicy.launcher(b.cfg.RuntimeProcessLauncher).resolve().Prepare(runCtx, RuntimeProcessSpec{
 		Executable: resolvedExecPath,
@@ -978,7 +982,11 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 	}
 
 	pid := process.PID()
-	b.cfg.Logger.Info("codex lifecycle", "phase", "spawn", "task_id", b.cfg.TaskID, "runtime_id", b.cfg.RuntimeID, "pid", pid, "cwd", opts.Cwd, "attempt", attempt, "active_launches", activeLaunches, "codex_version", codexVersion, "daemon_version", b.cfg.DaemonVersion)
+	if opts.CodexRuntimePolicy.isExternalSRT() {
+		b.cfg.Logger.Info("codex lifecycle", "phase", "spawn", "task_id", b.cfg.TaskID, "runtime_id", b.cfg.RuntimeID, "pid", pid, "attempt", attempt, "active_launches", activeLaunches, "codex_version", codexVersion, "daemon_version", b.cfg.DaemonVersion, "external_sandbox", true)
+	} else {
+		b.cfg.Logger.Info("codex lifecycle", "phase", "spawn", "task_id", b.cfg.TaskID, "runtime_id", b.cfg.RuntimeID, "pid", pid, "cwd", opts.Cwd, "attempt", attempt, "active_launches", activeLaunches, "codex_version", codexVersion, "daemon_version", b.cfg.DaemonVersion)
+	}
 
 	msgCh := make(chan Message, 256)
 	resCh := make(chan Result, 1)

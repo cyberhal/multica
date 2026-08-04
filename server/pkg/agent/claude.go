@@ -99,7 +99,11 @@ func (b *claudeBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 		}
 	}()
 
-	b.cfg.Logger.Info("agent command", "exec", execPath, "args", args)
+	if b.cfg.ClaudeSRTPolicy != nil {
+		b.cfg.Logger.Info("agent command", "provider", "claude", "external_sandbox", true)
+	} else {
+		b.cfg.Logger.Info("agent command", "exec", execPath, "args", args)
+	}
 	childEnv := buildEnv(b.cfg.Env)
 	if b.cfg.ClaudeSRTPolicy != nil {
 		childEnv = stripClaudeSRTPolicyOverrideEnvironment(childEnv)
@@ -189,7 +193,11 @@ func (b *claudeBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 	}
 
 	pid := process.PID()
-	b.cfg.Logger.Info("claude started", "pid", pid, "cwd", opts.Cwd, "model", opts.Model)
+	if b.cfg.ClaudeSRTPolicy != nil {
+		b.cfg.Logger.Info("claude started", "pid", pid, "model", opts.Model, "external_sandbox", true)
+	} else {
+		b.cfg.Logger.Info("claude started", "pid", pid, "cwd", opts.Cwd, "model", opts.Model)
+	}
 
 	// Start succeeded — transfer temp file and process ownership to the goroutine.
 	mcpFileCleanup = nil

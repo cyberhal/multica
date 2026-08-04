@@ -165,7 +165,7 @@ func TestSandboxPolicySetUsesAnthropicSRTOnlyWhenEffective(t *testing.T) {
 	}
 }
 
-func TestRunTaskSelectedAnthropicSRTNeverLaunchesDirect(t *testing.T) {
+func TestRunTaskSelectedAnthropicSRTStillRequiresConfiguredProvider(t *testing.T) {
 	set, err := NewSandboxPolicySet(cli.AgentSandboxConfig{Default: cli.SandboxAnthropicSRT})
 	if err != nil {
 		t.Fatal(err)
@@ -173,10 +173,7 @@ func TestRunTaskSelectedAnthropicSRTNeverLaunchesDirect(t *testing.T) {
 	d := &Daemon{cfg: Config{SandboxPolicies: set}}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	_, err = d.runTask(context.Background(), Task{ID: "task-srt-selection", WorkspaceID: "workspace-srt-selection"}, "codex", 0, logger)
-	if err == nil || !strings.Contains(err.Error(), "agent sandbox policy") {
-		t.Fatalf("runTask error = %v, want selected SRT failure", err)
-	}
-	if strings.Contains(err.Error(), "no agent configured") {
-		t.Fatalf("runTask reached agent launch setup instead of failing selected SRT: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "no agent configured") {
+		t.Fatalf("runTask error = %v, want missing provider failure", err)
 	}
 }

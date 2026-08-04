@@ -28,6 +28,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/selfexec"
 	"github.com/multica-ai/multica/server/pkg/agent"
 	"github.com/multica-ai/multica/server/pkg/protocol"
+	tasksandbox "github.com/multica-ai/multica/server/pkg/sandbox"
 	"github.com/multica-ai/multica/server/pkg/sandbox/srt"
 	"github.com/multica-ai/multica/server/pkg/skillbundle"
 	"github.com/multica-ai/multica/server/pkg/taskfailure"
@@ -4686,10 +4687,6 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		"policy", sandboxSelection.Policy,
 		"source", sandboxSelection.Source,
 	)
-	if sandboxSelection.Policy == SandboxAnthropicSRT {
-		return TaskResult{}, fmt.Errorf("agent sandbox policy %q is selected for provider %q, but its runtime integration is not yet available", sandboxSelection.Policy, provider)
-	}
-
 	prepareTimeout := d.effectiveTaskPrepareTimeout()
 	prepareCtx, cancelPrepare := context.WithTimeoutCause(ctx, prepareTimeout, errTaskPrepareTimeout)
 	prepareComplete := false
@@ -5000,10 +4997,21 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		d.markActiveEnvRoot(env.RootDir)
 		defer d.unmarkActiveEnvRoot(env.RootDir)
 	}
+	var anthropicSRTPaths tasksandbox.TaskPaths
 	if sandboxSelection.Policy == SandboxCodexPermissionProfile {
 		taskTempDir = env.TaskTempDir
 		if taskTempDir == "" {
 			return TaskResult{}, errors.New("Codex named permission profile preparation returned no exact task temp directory")
+		}
+	} else if sandboxSelection.Policy == SandboxAnthropicSRT {
+		anthropicSRTPaths, err = prepareAnthropicSRTTaskPaths(d.cfg, task, provider, agentID, env, taskLog)
+		if err != nil {
+			return TaskResult{}, err
+		}
+		taskTempDir = anthropicSRTPaths.TaskTemp()
+		if issueStateDir, ok := anthropicSRTPaths.IssueStateDir(); ok {
+			d.markActiveEnvRoot(issueStateDir)
+			defer d.unmarkActiveEnvRoot(issueStateDir)
 		}
 	} else {
 		var tempErr error
@@ -5012,11 +5020,26 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 			return TaskResult{}, fmt.Errorf("prepare task temp dir: %w", tempErr)
 		}
 	}
-	defer func() {
-		if cerr := os.RemoveAll(taskTempDir); cerr != nil {
-			taskLog.Warn("task temp dir cleanup failed", "path", taskTempDir, "error", cerr)
+	if sandboxSelection.Policy == SandboxAnthropicSRT {
+		defer func() {
+			if cerr := execenv.CleanupTaskSandboxPaths(anthropicSRTPaths); cerr != nil {
+				taskLog.Warn("anthropic SRT task path cleanup failed", "error", cerr)
+			}
+		}()
+	} else {
+		defer func() {
+			if cerr := os.RemoveAll(taskTempDir); cerr != nil {
+				taskLog.Warn("task temp dir cleanup failed", "path", taskTempDir, "error", cerr)
+			}
+		}()
+	}
+	effectiveCodexHome := env.CodexHome
+	if sandboxSelection.Policy == SandboxAnthropicSRT && provider == "codex" {
+		effectiveCodexHome = anthropicSRTPaths.TaskStateDir()
+		if issueStateDir, ok := anthropicSRTPaths.IssueStateDir(); ok {
+			effectiveCodexHome = issueStateDir
 		}
-	}()
+	}
 	// Issue #3999 race A: now that env.WorkDir is on disk, transition the
 	// server-side state machine dispatched (or waiting_local_directory) →
 	// running. The legacy path preserves its existing transition point. The
@@ -5039,7 +5062,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		})
 		return startPreparedTaskErr
 	}
-	if sandboxSelection.Policy != SandboxCodexPermissionProfile {
+	if sandboxSelection.Policy != SandboxCodexPermissionProfile && sandboxSelection.Policy != SandboxAnthropicSRT {
 		if err := startPreparedTask(); err != nil {
 			return TaskResult{}, err
 		}
@@ -5052,7 +5075,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	// generated below if it isn't, so we never tell the agent it is continuing a
 	// conversation Codex will silently restart from scratch.
 	if reused {
-		gateCodexResumeToRolloutPresence(&task, &taskCtx, provider, env.CodexHome, taskLog)
+		gateCodexResumeToRolloutPresence(&task, &taskCtx, provider, effectiveCodexHome, taskLog)
 	}
 
 	// Inject runtime-specific config (meta skill) so the agent discovers .agent_context/.
@@ -5152,8 +5175,8 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	}
 	// Point Codex to the per-task CODEX_HOME so it discovers skills natively
 	// without polluting the system ~/.codex/skills/.
-	if env.CodexHome != "" {
-		agentEnv["CODEX_HOME"] = env.CodexHome
+	if effectiveCodexHome != "" {
+		agentEnv["CODEX_HOME"] = effectiveCodexHome
 	}
 	// Redirect HOME/XDG/npm_config_cache to the per-task writable home under the
 	// Linux codex workspace-write sandbox, where the real home is read-only. This
@@ -5206,8 +5229,44 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	var codexPermissionPolicy *agent.CodexPermissionPolicy
 	codexRuntimePolicy := agent.NewCodexLegacyRuntimePolicy()
 	backendExecutablePath := entry.Path
+	backendCLIVersion := resolvedVersion
+	var anthropicSRTSnapshot anthropicSRTLaunchSnapshot
 	var codexExecutableSHA256 string
-	if sandboxSelection.Policy == SandboxCodexPermissionProfile {
+	if sandboxSelection.Policy == SandboxAnthropicSRT {
+		anthropicSRTSnapshot, err = d.prepareAnthropicSRTLaunchSnapshot(prepareCtx, anthropicSRTLaunchInput{
+			Provider:              provider,
+			ExecutablePath:        entry.Path,
+			CLIVersion:            resolvedVersion,
+			Paths:                 anthropicSRTPaths,
+			BaseEnvironment:       agentEnv,
+			CustomEnvironment:     agentCustomEnv,
+			MCPConfig:             effectiveMcpConfig,
+			DisabledRuntimeSkills: taskCtx.DisabledRuntimeSkills,
+			WorkspaceSkills:       taskCtx.AgentSkills,
+		})
+		if err != nil {
+			return TaskResult{}, err
+		}
+		agentEnv = anthropicSRTSnapshot.environment
+		backendExecutablePath = anthropicSRTSnapshot.backendExecutablePath
+		backendCLIVersion = anthropicSRTSnapshot.backendCLIVersion
+		codexRuntimePolicy = anthropicSRTSnapshot.codexRuntimePolicy
+		if provider == "codex" {
+			effectiveCodexHome = anthropicSRTSnapshot.codexHome
+		}
+		packageDigest := anthropicSRTSnapshot.installation.PackageSHA256
+		if len(packageDigest) > 12 {
+			packageDigest = packageDigest[:12]
+		}
+		taskLog.Info("anthropic SRT task launch prepared",
+			"provider", provider,
+			"policy", SandboxAnthropicSRT,
+			"platform", runtimePlatform(),
+			"package_version", anthropicSRTSnapshot.installation.Version,
+			"package_identity_prefix", packageDigest,
+			"writable_roots", len(anthropicSRTPaths.WritableRoots()),
+		)
+	} else if sandboxSelection.Policy == SandboxCodexPermissionProfile {
 		managedTaskEnv, err := execenv.CodexPermissionProfileTaskEnv(env.TaskHome, taskTempDir)
 		if err != nil {
 			return TaskResult{}, fmt.Errorf("configure Codex permission-profile task environment: %w", err)
@@ -5216,11 +5275,11 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		includeOnly := execenv.CodexShellEnvAllowlist(os.Environ(), agentEnv, codexShellAuthorizedCustomEnvNames(agentCustomEnv))
 		materialized, err := d.materializeCodexPermissionProfileConfig(prepareCtx, execenv.CodexPermissionProfileConfigInput{
 			SharedConfigPath:            execenv.SharedCodexConfigPath(),
-			ConfigPath:                  filepath.Join(env.CodexHome, "config.toml"),
+			ConfigPath:                  filepath.Join(effectiveCodexHome, "config.toml"),
 			WorkDir:                     env.WorkDir,
 			TaskHome:                    env.TaskHome,
 			TaskTempDir:                 taskTempDir,
-			CodexHome:                   env.CodexHome,
+			CodexHome:                   effectiveCodexHome,
 			ShellEnvironmentIncludeOnly: includeOnly,
 			McpConfig:                   effectiveMcpConfig,
 			DisabledRuntimeSkills:       taskCtx.DisabledRuntimeSkills,
@@ -5264,12 +5323,12 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 			"additional_writable_roots", len(codexPermissionPolicy.WritableRoots()),
 			"reviewer", "auto_review",
 		)
-	} else if err := configureCodexTaskShellEnvironment(provider, env.CodexHome, os.Environ(), agentEnv, agentCustomEnv, d.logger); err != nil {
+	} else if err := configureCodexTaskShellEnvironment(provider, effectiveCodexHome, os.Environ(), agentEnv, agentCustomEnv, d.logger); err != nil {
 		return TaskResult{}, err
 	}
 	backend, err := agent.New(provider, agent.Config{
 		ExecutablePath:          backendExecutablePath,
-		CLIVersion:              resolvedVersion,
+		CLIVersion:              backendCLIVersion,
 		CodexExecutableSHA256:   codexExecutableSHA256,
 		CodexExecutableRealPath: backendExecutablePath,
 		Env:                     agentEnv,
@@ -5278,17 +5337,25 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		RuntimeID:               task.RuntimeID,
 		DaemonVersion:           d.cfg.CLIVersion,
 		CodexVersion:            codexVersion,
+		RuntimeProcessLauncher:  anthropicSRTSnapshot.runtimeProcessLauncher,
+		GrokRuntimePolicy:       anthropicSRTSnapshot.grokRuntimePolicy,
+		KimiSRTRuntimePolicy:    anthropicSRTSnapshot.kimiRuntimePolicy,
+		ClaudeSRTPolicy:         anthropicSRTSnapshot.claudeRuntimePolicy,
 	})
 	if err != nil {
 		return TaskResult{}, fmt.Errorf("create agent backend: %w", err)
 	}
 
-	taskLog.Info("starting agent",
-		"provider", provider,
-		"workdir", env.WorkDir,
-		"model", entry.Model,
-		"reused", reused,
-	)
+	if sandboxSelection.Policy == SandboxAnthropicSRT {
+		taskLog.Info("starting sandboxed agent", "provider", provider, "model", entry.Model, "reused", reused)
+	} else {
+		taskLog.Info("starting agent",
+			"provider", provider,
+			"workdir", env.WorkDir,
+			"model", entry.Model,
+			"reused", reused,
+		)
+	}
 	if task.PriorSessionID != "" {
 		taskLog.Info("resuming session", "session_id", task.PriorSessionID)
 	}
@@ -5412,6 +5479,15 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	}
 	if sandboxSelection.Policy == SandboxCodexPermissionProfile {
 		execOpts.OnCodexRuntimePolicyVerified = startPreparedTask
+	} else if sandboxSelection.Policy == SandboxAnthropicSRT {
+		execOpts.ClaudeSettingsPath = anthropicSRTSnapshot.claudeSettingsPath
+		execOpts.ClaudeMCPConfigPath = anthropicSRTSnapshot.claudeManagedMCPConfigPath
+		execOpts.ClaudeSRTTaskState = anthropicSRTSnapshot.claudeTaskState
+		if provider == "codex" {
+			execOpts.OnCodexRuntimePolicyVerified = startPreparedTask
+		} else {
+			execOpts.OnRuntimeReady = startPreparedTask
+		}
 	}
 	// Some providers do not reliably load the per-task runtime config files we
 	// write into the task workdir:
@@ -5455,7 +5531,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	// Shared across the resume-retry below so the retry's transcript rows
 	// keep ascending seq values for the same task.
 	var msgSeq atomic.Int32
-	result, tools, err := d.executeAndDrain(ctx, backend, prompt, execOpts, taskLog, task.ID, env.CodexHome, &msgSeq)
+	result, tools, err := d.executeAndDrain(ctx, backend, prompt, execOpts, taskLog, task.ID, effectiveCodexHome, &msgSeq)
 	if err != nil {
 		return TaskResult{}, err
 	}
@@ -5507,7 +5583,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		}
 		freshPrompt := freshSessionRetryPrompt(BuildPrompt(task, provider))
 
-		retryResult, retryTools, retryErr := d.executeAndDrain(ctx, backend, freshPrompt, execOpts, taskLog, task.ID, env.CodexHome, &msgSeq)
+		retryResult, retryTools, retryErr := d.executeAndDrain(ctx, backend, freshPrompt, execOpts, taskLog, task.ID, effectiveCodexHome, &msgSeq)
 		if retryErr != nil {
 			taskLog.Error("fresh session also failed to start; keeping the original poisoned result", "error", retryErr)
 		} else if retryResult.Status != "completed" && retryResult.SessionID == "" {
@@ -5565,11 +5641,16 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	// session and record a continuity gap, so the next claim still discloses the
 	// loss (PriorSessionResumeUnavailable, MUL-4424 transparency) even while
 	// resuming that older good session. No-op for non-Codex providers
-	// (env.CodexHome == "") and when there is no session.
+	// (effectiveCodexHome == "") and when there is no session.
 	var sessionRolloutMissing bool
-	if result.SessionID != "" && !codexSessionResumable(env.CodexHome, result.SessionID, codexRolloutFlushWait) {
-		taskLog.Warn("codex session rollout not present in task CODEX_HOME; withholding resume pointer and flagging continuity gap",
-			"session_id", result.SessionID, "codex_home", env.CodexHome, "status", result.Status)
+	if result.SessionID != "" && !codexSessionResumable(effectiveCodexHome, result.SessionID, codexRolloutFlushWait) {
+		if sandboxSelection.Policy == SandboxAnthropicSRT {
+			taskLog.Warn("codex session rollout not present in sandbox task state; withholding resume pointer and flagging continuity gap",
+				"session_id", result.SessionID, "status", result.Status)
+		} else {
+			taskLog.Warn("codex session rollout not present in task CODEX_HOME; withholding resume pointer and flagging continuity gap",
+				"session_id", result.SessionID, "codex_home", effectiveCodexHome, "status", result.Status)
+		}
 		result.SessionID = ""
 		sessionRolloutMissing = true
 	}

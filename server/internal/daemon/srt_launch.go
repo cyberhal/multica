@@ -1,0 +1,183 @@
+package daemon
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+
+	"github.com/multica-ai/multica/server/internal/daemon/execenv"
+	"github.com/multica-ai/multica/server/pkg/agent"
+	tasksandbox "github.com/multica-ai/multica/server/pkg/sandbox"
+	"github.com/multica-ai/multica/server/pkg/sandbox/srt"
+)
+
+// anthropicSRTLaunchInput contains only values resolved before external SRT is
+// selected as the launch owner. prepareAnthropicSRTLaunchSnapshot consumes it
+// once and returns the closed provider/environment/launcher projection used by
+// the backend; runTask must not re-resolve any of these inputs afterwards.
+type anthropicSRTLaunchInput struct {
+	Provider              string
+	ExecutablePath        string
+	CLIVersion            string
+	Paths                 tasksandbox.TaskPaths
+	BaseEnvironment       map[string]string
+	CustomEnvironment     map[string]string
+	MCPConfig             json.RawMessage
+	DisabledRuntimeSkills []execenv.RuntimeSkillRefForEnv
+	WorkspaceSkills       []execenv.SkillContextForEnv
+}
+
+type anthropicSRTLaunchSnapshot struct {
+	paths                      tasksandbox.TaskPaths
+	installation               srt.Installation
+	environment                map[string]string
+	backendExecutablePath      string
+	backendCLIVersion          string
+	runtimeProcessLauncher     agent.RuntimeProcessLauncherSelection
+	codexRuntimePolicy         agent.CodexRuntimePolicy
+	codexHome                  string
+	claudeRuntimePolicy        *agent.ClaudeSRTPolicy
+	kimiRuntimePolicy          *agent.KimiSRTRuntimePolicy
+	grokRuntimePolicy          agent.GrokRuntimePolicy
+	claudeTaskState            *agent.ClaudeSRTTaskState
+	claudeSettingsPath         string
+	claudeManagedMCPConfigPath string
+}
+
+func (d *Daemon) prepareAnthropicSRTLaunchSnapshot(ctx context.Context, input anthropicSRTLaunchInput) (anthropicSRTLaunchSnapshot, error) {
+	snapshot := anthropicSRTLaunchSnapshot{
+		paths:                 input.Paths,
+		backendExecutablePath: input.ExecutablePath,
+		backendCLIVersion:     input.CLIVersion,
+		codexRuntimePolicy:    agent.NewCodexLegacyRuntimePolicy(),
+	}
+	managedEnvironment := execenv.TaskSandboxEnv(input.Paths)
+
+	// Provider state is materialized before host SRT resolution. If a later
+	// capability step fails, runTask's TaskPaths owner still removes every
+	// task-local artifact while preserving issue-persistent state.
+	switch input.Provider {
+	case "codex":
+		includeOnly := execenv.CodexShellEnvAllowlist(
+			os.Environ(),
+			input.BaseEnvironment,
+			codexShellAuthorizedCustomEnvNames(input.CustomEnvironment),
+		)
+		state, err := execenv.PrepareCodexSRTState(execenv.CodexSRTStateInput{
+			Paths:                       input.Paths,
+			ShellEnvironmentIncludeOnly: includeOnly,
+			McpConfig:                   input.MCPConfig,
+			DisabledRuntimeSkills:       input.DisabledRuntimeSkills,
+			WorkspaceSkills:             input.WorkspaceSkills,
+		})
+		if err != nil {
+			return anthropicSRTLaunchSnapshot{}, fmt.Errorf("prepare Codex external-SRT state: %w", err)
+		}
+		layerExactManagedEnvironment(managedEnvironment, state.Environment())
+		snapshot.codexHome = state.CodexHome()
+	case "claude":
+		sourceHome, err := os.UserHomeDir()
+		if err != nil {
+			return anthropicSRTLaunchSnapshot{}, fmt.Errorf("resolve Claude shared home: %w", err)
+		}
+		state, err := execenv.PrepareClaudeTaskState(execenv.ClaudeTaskStateInput{
+			Paths:           input.Paths,
+			SourceHome:      sourceHome,
+			DisabledSkills:  input.DisabledRuntimeSkills,
+			WorkspaceSkills: input.WorkspaceSkills,
+		})
+		if err != nil {
+			return anthropicSRTLaunchSnapshot{}, fmt.Errorf("prepare Claude external-SRT state: %w", err)
+		}
+		policy, err := agent.ProbeClaudeSRTCapability(ctx, input.ExecutablePath, input.CLIVersion)
+		if err != nil {
+			return anthropicSRTLaunchSnapshot{}, fmt.Errorf("prove Claude external-SRT capability: %w", err)
+		}
+		layerExactManagedEnvironment(managedEnvironment, state.Env)
+		snapshot.claudeRuntimePolicy = policy
+		snapshot.claudeTaskState = state.SRTTaskState
+		snapshot.claudeSettingsPath = state.SettingsPath
+		snapshot.claudeManagedMCPConfigPath = state.MCPConfigPath
+	case "kimi":
+		capability, err := agent.ProbeKimiSRTCapability(input.ExecutablePath)
+		if err != nil {
+			return anthropicSRTLaunchSnapshot{}, fmt.Errorf("prove Kimi Code external-SRT capability: %w", err)
+		}
+		sharedHome, err := execenv.ResolveKimiSharedHome()
+		if err != nil {
+			return anthropicSRTLaunchSnapshot{}, err
+		}
+		state, err := execenv.PrepareKimiTaskState(execenv.KimiTaskStateInput{
+			Paths:      input.Paths,
+			SharedHome: sharedHome,
+			CLIVersion: capability.Version(),
+		})
+		if err != nil {
+			return anthropicSRTLaunchSnapshot{}, fmt.Errorf("prepare Kimi Code external-SRT state: %w", err)
+		}
+		policy, err := agent.NewKimiSRTRuntimePolicy(capability, state.Home)
+		if err != nil {
+			return anthropicSRTLaunchSnapshot{}, fmt.Errorf("construct Kimi Code external-SRT policy: %w", err)
+		}
+		layerExactManagedEnvironment(managedEnvironment, state.Env)
+		snapshot.backendExecutablePath = capability.ExecutablePath()
+		snapshot.backendCLIVersion = capability.Version()
+		snapshot.kimiRuntimePolicy = policy
+	case "grok":
+		state, err := execenv.PrepareGrokTaskState(input.Paths, "")
+		if err != nil {
+			return anthropicSRTLaunchSnapshot{}, fmt.Errorf("prepare Grok external-SRT state: %w", err)
+		}
+		policy, err := agent.ProbeGrokSRTCapability(ctx, input.ExecutablePath, input.CLIVersion, state.Home())
+		if err != nil {
+			return anthropicSRTLaunchSnapshot{}, fmt.Errorf("prove Grok external-SRT capability: %w", err)
+		}
+		layerExactManagedEnvironment(managedEnvironment, state.Env())
+		snapshot.grokRuntimePolicy = policy
+	default:
+		return anthropicSRTLaunchSnapshot{}, fmt.Errorf("anthropic SRT does not support provider %q", input.Provider)
+	}
+
+	installation, err := d.anthropicSRTResolver().Resolve(ctx, daemonPATH())
+	if err != nil {
+		return anthropicSRTLaunchSnapshot{}, fmt.Errorf("resolve anthropic SRT installation: %w", err)
+	}
+	outerPolicy, err := srt.NewPolicy(input.Paths)
+	if err != nil {
+		return anthropicSRTLaunchSnapshot{}, fmt.Errorf("compile anthropic SRT policy: %w", err)
+	}
+	launcher, err := d.newAnthropicSRTLauncher(installation, outerPolicy)
+	if err != nil {
+		return anthropicSRTLaunchSnapshot{}, fmt.Errorf("construct anthropic SRT launcher: %w", err)
+	}
+	selection, err := agent.SelectRuntimeProcessLauncher(launcher)
+	if err != nil {
+		return anthropicSRTLaunchSnapshot{}, fmt.Errorf("select anthropic SRT launcher: %w", err)
+	}
+	if input.Provider == "codex" {
+		snapshot.codexRuntimePolicy, err = agent.NewCodexExternalSRTRuntimePolicy(launcher, snapshot.codexHome)
+		if err != nil {
+			return anthropicSRTLaunchSnapshot{}, fmt.Errorf("construct Codex external-SRT policy: %w", err)
+		}
+	}
+
+	environment := cloneTaskEnvironment(input.BaseEnvironment)
+	layerManagedTaskEnvironment(environment, managedEnvironment)
+	layerExactManagedEnvironment(environment, managedEnvironment)
+	if err := configureAnthropicSRTDaemonEnvironment(environment, d.cfg.ServerBaseURL, d.cfg.HealthPort); err != nil {
+		return anthropicSRTLaunchSnapshot{}, err
+	}
+	snapshot.installation = installation
+	snapshot.environment = environment
+	snapshot.runtimeProcessLauncher = selection
+	return snapshot, nil
+}
+
+func cloneTaskEnvironment(source map[string]string) map[string]string {
+	clone := make(map[string]string, len(source))
+	for key, value := range source {
+		clone[key] = value
+	}
+	return clone
+}

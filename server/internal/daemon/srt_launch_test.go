@@ -1,0 +1,157 @@
+package daemon
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/multica-ai/multica/server/internal/daemon/execenv"
+	"github.com/multica-ai/multica/server/pkg/agent"
+	tasksandbox "github.com/multica-ai/multica/server/pkg/sandbox"
+	"github.com/multica-ai/multica/server/pkg/sandbox/srt"
+)
+
+func TestPrepareAnthropicSRTLaunchSnapshotOwnsCodexStateEnvironmentAndLauncher(t *testing.T) {
+	sharedCodexHome := t.TempDir()
+	t.Setenv("CODEX_HOME", sharedCodexHome)
+	paths := testAnthropicSRTPaths(t, "codex")
+
+	resolver := &staticSRTInstallationResolver{installation: srt.Installation{
+		Version:       srt.SupportedVersion,
+		PackageSHA256: "0123456789abcdef",
+	}}
+	launcher := &daemonTestExternalLauncher{
+		RuntimeProcessLauncher: agent.NewDirectRuntimeProcessLauncher(),
+	}
+	launcherCalls := 0
+	providerStateRoot, _ := paths.IssueStateDir()
+	d := &Daemon{
+		cfg: Config{
+			ServerBaseURL: "http://localhost:8080/api",
+			HealthPort:    19514,
+		},
+		srtInstallationResolver: resolver,
+		srtLauncherFactory: func(installation srt.Installation, _ srt.Policy) (agent.RuntimeProcessLauncher, error) {
+			launcherCalls++
+			if installation.PackageSHA256 != resolver.installation.PackageSHA256 {
+				t.Fatal("launcher factory did not receive resolved installation snapshot")
+			}
+			if _, err := os.Stat(filepath.Join(providerStateRoot, "config.toml")); err != nil {
+				t.Fatalf("provider state was not materialized before launcher construction: %v", err)
+			}
+			return launcher, nil
+		},
+	}
+	base := map[string]string{
+		"home":               "/custom/home",
+		"CODEX_HOME":         "/custom/codex",
+		"Multica_Server_URL": "http://attacker.invalid",
+		"MULTICA_DAEMON_URL": "http://attacker.invalid",
+		"NO_PROXY":           "localhost,::1",
+		"UNRELATED":          "kept",
+	}
+	snapshot, err := d.prepareAnthropicSRTLaunchSnapshot(context.Background(), anthropicSRTLaunchInput{
+		Provider:          "codex",
+		ExecutablePath:    "/usr/bin/codex",
+		CLIVersion:        "0.144.6",
+		Paths:             paths,
+		BaseEnvironment:   base,
+		CustomEnvironment: map[string]string{"HOME": "/custom/home", "CODEX_HOME": "/custom/codex"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolver.calls != 1 || launcherCalls != 1 {
+		t.Fatalf("snapshot resolution calls = resolver:%d launcher:%d, want 1/1", resolver.calls, launcherCalls)
+	}
+	if snapshot.installation.PackageSHA256 != resolver.installation.PackageSHA256 {
+		t.Fatal("snapshot did not retain resolved SRT installation identity")
+	}
+	if snapshot.codexHome == "" || snapshot.codexHome != snapshot.environment["CODEX_HOME"] {
+		t.Fatalf("CODEX_HOME snapshot = %q, env = %q", snapshot.codexHome, snapshot.environment["CODEX_HOME"])
+	}
+	if snapshot.environment["HOME"] != paths.TaskHome() || snapshot.environment["TMPDIR"] != paths.TaskTemp() {
+		t.Fatalf("managed task environment = %#v", snapshot.environment)
+	}
+	if snapshot.environment["MULTICA_SERVER_URL"] != "http://127.1:8080/api" || snapshot.environment["MULTICA_DAEMON_URL"] != "http://127.1:19514" {
+		t.Fatalf("managed daemon routes = %#v", snapshot.environment)
+	}
+	if snapshot.environment["NO_PROXY"] != "localhost,::1" || snapshot.environment["UNRELATED"] != "kept" {
+		t.Fatal("snapshot changed an environment name it does not own")
+	}
+	for _, alias := range []string{"home", "Multica_Server_URL"} {
+		if _, ok := snapshot.environment[alias]; ok {
+			t.Fatalf("case-variant managed alias %q survived", alias)
+		}
+	}
+	if base["home"] != "/custom/home" || base["CODEX_HOME"] != "/custom/codex" {
+		t.Fatal("snapshot mutated its base environment input")
+	}
+}
+
+func TestPrepareAnthropicSRTLaunchSnapshotNeverFallsBackWhenLauncherFails(t *testing.T) {
+	t.Setenv("CODEX_HOME", t.TempDir())
+	paths := testAnthropicSRTPaths(t, "codex")
+	resolver := &staticSRTInstallationResolver{installation: srt.Installation{Version: srt.SupportedVersion}}
+	wantErr := errors.New("SRT launcher unavailable")
+	d := &Daemon{
+		cfg:                     Config{ServerBaseURL: "http://localhost:8080", HealthPort: 19514},
+		srtInstallationResolver: resolver,
+		srtLauncherFactory: func(srt.Installation, srt.Policy) (agent.RuntimeProcessLauncher, error) {
+			return nil, wantErr
+		},
+	}
+	_, err := d.prepareAnthropicSRTLaunchSnapshot(context.Background(), anthropicSRTLaunchInput{
+		Provider: "codex", ExecutablePath: "/usr/bin/codex", Paths: paths,
+	})
+	if err == nil || !strings.Contains(err.Error(), wantErr.Error()) {
+		t.Fatalf("snapshot error = %v, want launcher failure", err)
+	}
+	if resolver.calls != 1 {
+		t.Fatalf("resolver calls = %d, want exactly one", resolver.calls)
+	}
+}
+
+func testAnthropicSRTPaths(t *testing.T, provider string) tasksandbox.TaskPaths {
+	t.Helper()
+	root := t.TempDir()
+	workDir := filepath.Join(root, "workdir")
+	if err := os.Mkdir(workDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	issueStorage := t.TempDir()
+	paths, err := execenv.PrepareTaskSandboxPaths(execenv.TaskSandboxPathInput{
+		RootDir: root, WorkDir: workDir, Provider: provider,
+		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Profile: "default", WorkspaceID: "workspace", AgentID: "agent", IssueID: "issue",
+		PersistIssueState: true, IssueStateStorageRoot: issueStorage,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = execenv.CleanupTaskSandboxPaths(paths) })
+	return paths
+}
+
+type daemonTestExternalLauncher struct {
+	agent.RuntimeProcessLauncher
+
+	mu    sync.Mutex
+	specs []agent.RuntimeProcessSpec
+}
+
+func (l *daemonTestExternalLauncher) Prepare(ctx context.Context, spec agent.RuntimeProcessSpec) (agent.RuntimeProcess, error) {
+	l.mu.Lock()
+	l.specs = append(l.specs, spec)
+	l.mu.Unlock()
+	return l.RuntimeProcessLauncher.Prepare(ctx, spec)
+}
+
+func (*daemonTestExternalLauncher) IsExternalSandboxRuntimeProcessLauncher() bool { return true }
+func (*daemonTestExternalLauncher) EnforcesRuntimeExecutableIdentity() bool       { return true }

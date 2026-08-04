@@ -69,7 +69,11 @@ func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 	// a safe granting option the agent offered (see
 	// selectACPApprovalOptionID) for each session/request_permission request.
 	kimiArgs := append([]string{"acp"}, filterCustomArgs(opts.CustomArgs, kimiBlockedArgs, b.cfg.Logger)...)
-	b.cfg.Logger.Info("agent command", "exec", execPath, "args", kimiArgs)
+	if b.cfg.KimiSRTRuntimePolicy != nil {
+		b.cfg.Logger.Info("agent command", "provider", "kimi", "external_sandbox", true)
+	} else {
+		b.cfg.Logger.Info("agent command", "exec", execPath, "args", kimiArgs)
+	}
 	process, err := b.cfg.RuntimeProcessLauncher.resolve().Prepare(runCtx, RuntimeProcessSpec{
 		Executable:         resolvedExecPath,
 		ExecutableIdentity: kimiRuntimeExecutableIdentity(b.cfg.KimiSRTRuntimePolicy),
@@ -141,7 +145,11 @@ func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 	}()
 
 	pid := process.PID()
-	b.cfg.Logger.Info("kimi acp started", "pid", pid, "cwd", opts.Cwd)
+	if b.cfg.KimiSRTRuntimePolicy != nil {
+		b.cfg.Logger.Info("kimi acp started", "pid", pid, "external_sandbox", true)
+	} else {
+		b.cfg.Logger.Info("kimi acp started", "pid", pid, "cwd", opts.Cwd)
+	}
 	processOwned = false
 
 	msgCh := make(chan Message, 256)
