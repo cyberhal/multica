@@ -12,13 +12,13 @@ status: implementing
 
 你正在实现 Multica 的 Anthropic Sandbox Runtime（SRT）执行策略。先完整阅读本 README、当前 pickup slice，以及根目录 `CLAUDE.md`；使用 `implement-spec` 按 slice 推进，不要从聊天记录补设计。
 
-- **状态（2026-08-04）：** Slices 00–04 已完成并集成。用户已接受 macOS 主动 scrub marker 后 double-fork 属极少概率 task-lifecycle failure 的 residual；四个 provider adapter 已解锁，Slices 05–08 是下一并行 wave。
-- **已完成提交：** SRT bridge/boundary 为 `4360d2c6c`、`e1ace5948`；shared selection/launcher/path foundation 为 `380d6410a..259571b6d`。
-- **分支 / base：** `local/multica-dev`，base 为 `origin/main` merge-base `545afea827dea2939d6395ca3002691ef36c1f18`；implementation 起点 HEAD 为 `2e5f2dfcfbccfcb6be69dd10c47f442f1b67a0e2`。
+- **状态（2026-08-04）：** Slices 00–04 已完成并集成。Slice 05 Codex 已实现，Kimi high-risk review 的两个 findings 已修复，等待原 reviewer 定向复审；Slices 06–08 仍是当前并行 wave。用户已接受 macOS 主动 scrub marker 后 double-fork 属极少概率 task-lifecycle failure 的 residual。
+- **已完成提交：** SRT bridge/boundary 为 `4360d2c6c`、`e1ace5948`；shared selection/launcher/path foundation 为 `380d6410a..259571b6d`；Slice 05 主实现为 `a784fd12a`，定向 review 修复为当前 `local/srt-codex` HEAD。
+- **分支 / base：** Slice 05 工作树分支为 `local/srt-codex`，当前提交基于 `a784fd12a`；integration 分支仍为 `local/multica-dev`。
 - **未提交状态：** `apps/web/next-env.d.ts` 是用户已有修改，与本 feature 无关；不得改写、暂存或清理它。
-- **下一 pickup：** 从当前 HEAD 分离实现 [Slice 05 — Codex](slices/05-codex-srt-adapter.md)、[Slice 06 — Claude](slices/06-claude-srt-adapter.md)、[Slice 07 — Kimi](slices/07-kimi-srt-adapter.md) 和 [Slice 08 — Grok](slices/08-grok-srt-adapter.md)，逐个独立复审后再进入 Slice 09 daemon orchestration。
+- **下一 pickup：** 由原 Kimi reviewer 定向复审 [Slice 05 — Codex](slices/05-codex-srt-adapter.md) 的 resume replay 与 reviewer projection 修复；[Slice 06 — Claude](slices/06-claude-srt-adapter.md)、[Slice 07 — Kimi](slices/07-kimi-srt-adapter.md) 和 [Slice 08 — Grok](slices/08-grok-srt-adapter.md) 继续独立实现/复审，全部通过后再进入 Slice 09 daemon orchestration。
 - **已锁定：** macOS + Linux；仅 Codex、Claude Code、Kimi Code、Grok Build CLI；显式 opt-in；daemon-local config；SRT 包住 runtime leader 及全部 descendants；全读、限定写、proxy-mediated open network；失败不降级；Codex named permission profile 与 SRT 平行且互斥；依赖由用户安装。
-- **当前证据：** production resolver/bridge 与真实 macOS/Linux boundary matrix 已落地；daemon selection、四-provider process launcher 和 canonical task paths/state seed 已集成。共享层 targeted race、完整 agent、daemon/CLI、vet 与 macOS/Linux/Windows compile 均绿。macOS reparent cleanup 依赖环境 marker，不是 kernel-level complete-tree guarantee；该 residual 已显式接受，真实四-provider smoke 尚未开始。
+- **当前证据：** production resolver/bridge 与真实 macOS/Linux boundary matrix 已落地；daemon selection、四-provider process launcher、canonical task paths/state seed 与 Codex SRT adapter 已实现。Slice 05 定向修复的 focused/race、完整 affected package 与 vet 均绿：external-SRT resume 不会因 catalog failure 重放 prompt，response reviewer 缺失/空/null/非 `user` 均在 turn 前失败。macOS reparent cleanup 依赖环境 marker，不是 kernel-level complete-tree guarantee；该 residual 已显式接受，真实四-provider smoke 尚未开始。
 - **仓库级验证注记：** 完整 `pkg/agent` 需要允许既有 Pi fixture 在 `~/.multica/pi-sessions` 创建临时文件；在该测试既有权限下通过。Repository-wide `make test` / `make check` 留到 feature final closeout，不用局部 package 结果冒充全仓 verdict。
 - **警告：** SRT 是 `0.0.x` research preview；`srt --version` 不能证明 package 版本；Linux user namespace/AppArmor、SRT 默认额外写路径、loopback 分流和 PID namespace cleanup 都是前两个 slice 的 kill gates。
 - **已接受 residual：** macOS Seatbelt/SRT 没有 Linux PID namespace 等价物。继承 marker 的普通与 detached descendants 可清理；主动 scrub marker 后 double-fork 可能在 parent turn 结束后残留。用户将其视为极少概率 task failure 并接受，文档与最终 smoke 不得把它表述为内核级 complete-tree guarantee。
@@ -62,9 +62,16 @@ review:
     session_id: null
     initial_verdict: findings
     recheck_count: 3
+  - pass_id: srt-05-codex-adapter
+    risk: high
+    lane: kimi
+    effort_class: critical
+    session_id: null
+    initial_verdict: findings
+    recheck_count: 0
 ```
 
-Slices 00–01 建立 bridge 与真实边界；Slices 02–04 建立一次性 typed selection、统一 process-tree owner 与不可重定向的 task path/state seed。所有 shared-foundation review findings 均已复核关闭；Slice 01 的 macOS blocker 随用户 residual-risk 决策关闭。实现选择见 [choices ledger](choices.md)。
+Slices 00–01 建立 bridge 与真实边界；Slices 02–04 建立一次性 typed selection、统一 process-tree owner 与不可重定向的 task path/state seed。所有 shared-foundation review findings 均已复核关闭；Slice 01 的 macOS blocker 随用户 residual-risk 决策关闭。Slice 05 的两个 initial findings 已修复、尚待同一 reviewer recheck。实现选择见 [choices ledger](choices.md)。
 
 全局 TODO：
 

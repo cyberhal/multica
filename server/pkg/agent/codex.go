@@ -733,6 +733,11 @@ func (b *codexBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 		return nil, err
 	}
 	opts.CodexRuntimePolicy = policy
+	// An external-SRT resume may fall back to a fresh thread only when the
+	// resume RPC itself returns the typed missing-rollout error handled by
+	// startOrResumeThread. Once this execution attempt starts, an outer retry
+	// could submit the same prompt again against state we no longer control.
+	externalSRTResume := policy.isExternalSRT() && opts.ResumeSessionID != ""
 	firstSession, err := b.executeOnce(ctx, prompt, opts, 1)
 	if err != nil {
 		return nil, err
@@ -788,9 +793,9 @@ func (b *codexBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 			}
 			retryReason := ""
 			switch {
-			case result.codexInitializeRetrySafe:
+			case result.codexInitializeRetrySafe && !externalSRTResume:
 				retryReason = "initialize"
-			case result.codexStartupRefreshRetrySafe:
+			case result.codexStartupRefreshRetrySafe && !externalSRTResume:
 				retryReason = "model_catalog_refresh"
 			}
 			if retryReason == "" || attempt == 2 {

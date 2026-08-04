@@ -7,8 +7,10 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 type testExternalRuntimeLauncher struct {
@@ -18,6 +20,18 @@ type testExternalRuntimeLauncher struct {
 
 func (l *testExternalRuntimeLauncher) IsExternalSandboxRuntimeProcessLauncher() bool {
 	return l.external
+}
+
+type testExternalDelegatingRuntimeLauncher struct {
+	delegate RuntimeProcessLauncher
+}
+
+func (l *testExternalDelegatingRuntimeLauncher) Prepare(ctx context.Context, spec RuntimeProcessSpec) (RuntimeProcess, error) {
+	return l.delegate.Prepare(ctx, spec)
+}
+
+func (*testExternalDelegatingRuntimeLauncher) IsExternalSandboxRuntimeProcessLauncher() bool {
+	return true
 }
 
 func newTestCodexExternalRuntimePolicy(t *testing.T) (CodexRuntimePolicy, *testExternalRuntimeLauncher, string) {
@@ -194,24 +208,119 @@ func assertExternalCodexThreadParams(t *testing.T, params map[string]any) {
 func TestCodexExternalSRTResponseMismatchStopsBeforeTurn(t *testing.T) {
 	policy, _, _ := newTestCodexExternalRuntimePolicy(t)
 	for name, mutate := range map[string]func(map[string]any){
-		"approval":        func(response map[string]any) { response["approvalPolicy"] = "on-request" },
-		"sandbox":         func(response map[string]any) { response["sandbox"] = map[string]any{"type": "workspaceWrite"} },
-		"profile":         func(response map[string]any) { response["activePermissionProfile"] = map[string]any{"id": "named"} },
-		"legacy_reviewer": func(response map[string]any) { response["approvalsReviewer"] = "guardian_subagent" },
+		"approval":         func(response map[string]any) { response["approvalPolicy"] = "on-request" },
+		"sandbox":          func(response map[string]any) { response["sandbox"] = map[string]any{"type": "workspaceWrite"} },
+		"profile":          func(response map[string]any) { response["activePermissionProfile"] = map[string]any{"id": "named"} },
+		"reviewer_missing": func(response map[string]any) { delete(response, "approvalsReviewer") },
+		"reviewer_empty":   func(response map[string]any) { response["approvalsReviewer"] = "" },
+		"reviewer_null":    func(response map[string]any) { response["approvalsReviewer"] = nil },
+		"reviewer_auto":    func(response map[string]any) { response["approvalsReviewer"] = codexManagedReviewer },
+		"legacy_reviewer":  func(response map[string]any) { response["approvalsReviewer"] = "guardian_subagent" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			client, stream, _ := newTestCodexClient(t)
 			wait := drainRPCScript(t, client, stream, []rpcResponse{{
 				method: "thread/start", result: externalCodexThreadResponse(t, "thr", mutate),
 			}})
+			verified := 0
 			_, _, err := client.startOrResumeThread(context.Background(), ExecOptions{
 				Cwd: t.TempDir(), CodexRuntimePolicy: policy,
+				OnCodexRuntimePolicyVerified: func() error {
+					verified++
+					return nil
+				},
 			}, slog.Default())
 			wait()
 			if err == nil || !strings.Contains(err.Error(), "policy validation") {
 				t.Fatalf("mismatched response err = %v", err)
 			}
+			if verified != 0 {
+				t.Fatalf("runtime policy callback ran %d time(s) before response validation", verified)
+			}
 		})
+	}
+}
+
+func TestCodexExternalSRTResumeDoesNotReplayAfterCatalogFailure(t *testing.T) {
+	// Not t.Parallel(): this test mutates codexGracefulShutdownTimeoutNanos.
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script fixture is POSIX-only")
+	}
+	codexGracefulShutdownTimeoutNanos.Store(int64(100 * time.Millisecond))
+	t.Cleanup(func() { codexGracefulShutdownTimeoutNanos.Store(0) })
+
+	fakePath := writeFakeCodexAppServer(t, ""+
+		`DIR="$(dirname "$0")"`+"\n"+
+		`ATTEMPT=$(cat "$DIR/attempts" 2>/dev/null || echo 0)`+"\n"+
+		`ATTEMPT=$((ATTEMPT+1))`+"\n"+
+		`echo "$ATTEMPT" > "$DIR/attempts"`+"\n"+
+		`LOG="$DIR/rpc-$ATTEMPT.log"`+"\n"+
+		`read line; echo "$line" >> "$LOG"`+"\n"+
+		`echo '{"jsonrpc":"2.0","id":1,"result":{}}'`+"\n"+
+		`read line; echo "$line" >> "$LOG"`+"\n"+
+		`read line; echo "$line" >> "$LOG"`+"\n"+
+		`if [ "$ATTEMPT" = "1" ]; then`+"\n"+
+		`  echo '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr-prior"},"approvalPolicy":"never","approvalsReviewer":"user","sandbox":{"type":"dangerFullAccess"}}}'`+"\n"+
+		`  read line; echo "$line" >> "$LOG"`+"\n"+
+		`  echo '{"jsonrpc":"2.0","id":3,"result":{}}'`+"\n"+
+		`  echo '{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"thr-prior","turn":{"id":"turn-prior"}}}'`+"\n"+
+		`  echo 'ERROR codex_models_manager::manager: failed to refresh available models: timeout waiting for child process to exit' >&2`+"\n"+
+		`  sleep 2`+"\n"+
+		`else`+"\n"+
+		`  echo '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr-fresh"},"approvalPolicy":"never","approvalsReviewer":"user","sandbox":{"type":"dangerFullAccess"}}}'`+"\n"+
+		`  read line; echo "$line" >> "$LOG"`+"\n"+
+		`  echo '{"jsonrpc":"2.0","id":3,"result":{}}'`+"\n"+
+		`  echo '{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"thr-fresh","turn":{"id":"turn-fresh"}}}'`+"\n"+
+		`  echo '{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"thr-fresh","item":{"type":"agentMessage","id":"msg-1","text":"Replayed"}}}'`+"\n"+
+		`  echo '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr-fresh","turn":{"id":"turn-fresh","status":"completed"}}}'`+"\n"+
+		`fi`+"\n")
+
+	home := t.TempDir()
+	launcher := &testExternalDelegatingRuntimeLauncher{delegate: NewDirectRuntimeProcessLauncher()}
+	policy, err := NewCodexExternalSRTRuntimePolicy(launcher, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend, err := New("codex", Config{
+		ExecutablePath: fakePath,
+		Env:            map[string]string{"CODEX_HOME": home},
+		Logger:         slog.Default(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	session, err := backend.Execute(ctx, "prompt", ExecOptions{
+		Cwd:                       t.TempDir(),
+		ResumeSessionID:           "thr-prior",
+		ResumeExpected:            true,
+		Timeout:                   20 * time.Second,
+		SemanticInactivityTimeout: 100 * time.Millisecond,
+		CodexRuntimePolicy:        policy,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		for range session.Messages {
+		}
+	}()
+	result := <-session.Result
+	if result.Status != "timeout" {
+		t.Fatalf("external-SRT resumed turn must fail without replay, got status=%q error=%q", result.Status, result.Error)
+	}
+	assertCodexAttemptCount(t, fakePath, "1")
+	dir := filepath.Dir(fakePath)
+	first, err := os.ReadFile(filepath.Join(dir, "rpc-1.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(first), "thread/resume") != 1 || strings.Count(string(first), "turn/start") != 1 || strings.Count(string(first), "prompt") != 1 {
+		t.Fatalf("expected one resumed prompt submission, got %s", first)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "rpc-2.log")); !os.IsNotExist(err) {
+		t.Fatalf("external-SRT resume created a second attempt: %v", err)
 	}
 }
 

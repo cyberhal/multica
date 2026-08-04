@@ -254,7 +254,10 @@ func validateCodexExternalThreadResponse(result json.RawMessage) (string, error)
 	if len(response.Sandbox) == 0 || decodeCodexStrictJSON(response.Sandbox, &sandbox) != nil || sandbox.Type != codexExternalSandboxType {
 		return "", errors.New("external-SRT Codex thread response dangerFullAccess projection mismatch")
 	}
-	if !rawCodexJSONAbsentOrNull(response.ActivePermissionProfile) || !rawCodexJSONAbsentOrNull(response.Permissions) || len(response.RuntimeWorkspaceRoots) != 0 || response.ApprovalsReviewer != "" && response.ApprovalsReviewer != "user" {
+	if response.ApprovalsReviewer != "user" {
+		return "", errors.New("external-SRT Codex thread response approvals reviewer mismatch")
+	}
+	if !rawCodexJSONAbsentOrNull(response.ActivePermissionProfile) || !rawCodexJSONAbsentOrNull(response.Permissions) || len(response.RuntimeWorkspaceRoots) != 0 {
 		return "", errors.New("external-SRT Codex thread response contains a competing permission owner")
 	}
 	return response.Thread.ID, nil
