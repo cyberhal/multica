@@ -336,3 +336,49 @@ func TestCLIConfig_DaemonKnobs_RoundTrip(t *testing.T) {
 		t.Errorf("AgentTimeout tri-state lost: got %v, want &\"0s\"", loaded.AgentTimeout)
 	}
 }
+
+func TestCLIConfig_AgentSandboxRoundTrip(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+
+	original := CLIConfig{
+		AgentSandbox: &AgentSandboxConfig{
+			Default: SandboxAnthropicSRT,
+			Providers: map[string]SandboxPolicy{
+				"codex": SandboxCodexPermissionProfile,
+				"kimi":  SandboxLegacy,
+			},
+		},
+	}
+	if err := SaveCLIConfig(original); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadCLIConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.AgentSandbox == nil || loaded.AgentSandbox.Default != SandboxAnthropicSRT {
+		t.Fatalf("AgentSandbox = %#v, want anthropic-srt default", loaded.AgentSandbox)
+	}
+	if got := loaded.AgentSandbox.Providers["codex"]; got != SandboxCodexPermissionProfile {
+		t.Fatalf("codex policy = %q, want %q", got, SandboxCodexPermissionProfile)
+	}
+	if got := loaded.AgentSandbox.Providers["kimi"]; got != SandboxLegacy {
+		t.Fatalf("kimi policy = %q, want %q", got, SandboxLegacy)
+	}
+}
+
+func TestCLIConfig_AgentSandboxRejectsInvalidEnum(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	configDir := filepath.Join(home, ".multica")
+	if err := os.MkdirAll(configDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(configDir, "config.json"), []byte(`{"agent_sandbox":{"default":"dangerous-full-access"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := LoadCLIConfig()
+	if err == nil || !strings.Contains(err.Error(), "invalid agent sandbox policy") {
+		t.Fatalf("LoadCLIConfig error = %v, want invalid policy", err)
+	}
+}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/multica-ai/multica/server/internal/cli"
+	"github.com/multica-ai/multica/server/internal/daemon"
 )
 
 var configCmd = &cobra.Command{
@@ -27,31 +29,33 @@ var configShowCmd = &cobra.Command{
 // configSetSupportedKeys is the whitelist consumed by both `config set`'s
 // switch and its --help output, so a new key gets validation, error text,
 // and documentation in one place. Order matches configShow output.
-var configSetSupportedKeys = []string{
-	"server_url",
-	"app_url",
-	"workspace_id",
-	"device_name",
-	"runtime_name",
-	"max_concurrent_tasks",
-	"poll_interval",
-	"heartbeat_interval",
-	"agent_timeout",
-	"codex_semantic_inactivity_timeout",
-	"codex_handshake_timeout",
-	"disable_auto_update",
-	"auto_update_check_interval",
-}
+var configSetSupportedKeys = func() []string {
+	keys := []string{
+		"server_url",
+		"app_url",
+		"workspace_id",
+		"device_name",
+		"runtime_name",
+		"max_concurrent_tasks",
+		"poll_interval",
+		"heartbeat_interval",
+		"agent_timeout",
+		"codex_semantic_inactivity_timeout",
+		"codex_handshake_timeout",
+		"disable_auto_update",
+		"auto_update_check_interval",
+		"agent_sandbox.default",
+	}
+	for _, provider := range daemon.ConfigurableSandboxProviders() {
+		keys = append(keys, "agent_sandbox.providers."+provider)
+	}
+	return keys
+}()
 
 var configSetCmd = &cobra.Command{
 	Use:   "set <key> <value>",
 	Short: "Set a CLI configuration value",
-	Long: "Supported keys: " +
-		"server_url, app_url, workspace_id, " +
-		"device_name, runtime_name, max_concurrent_tasks, poll_interval, " +
-		"heartbeat_interval, agent_timeout, " +
-		"codex_semantic_inactivity_timeout, codex_handshake_timeout, " +
-		"disable_auto_update, auto_update_check_interval.\n\n" +
+	Long: "Supported keys: " + joinKeys(configSetSupportedKeys) + ".\n\n" +
 		"The daemon keys (device_name, runtime_name, max_concurrent_tasks, " +
 		"poll_interval, heartbeat_interval, agent_timeout, " +
 		"codex_semantic_inactivity_timeout, codex_handshake_timeout, " +
@@ -64,7 +68,9 @@ var configSetCmd = &cobra.Command{
 		"'0s' is meaningful and explicitly disables the wall-clock cap. " +
 		"disable_auto_update takes 'true' or 'false' (single-direction: setting " +
 		"it to 'true' turns auto-update off, 'false' clears the override so " +
-		"env/default decides). Pass an empty string to clear a persisted " +
+		"env/default decides). agent_sandbox accepts legacy, anthropic-srt, or " +
+		"codex-permission-profile and has no flag or environment override. " +
+		"Pass an empty string to clear a persisted " +
 		"value (e.g. `config set poll_interval \"\"`).",
 	Args: exactArgs(2),
 	RunE: runConfigSet,
@@ -80,6 +86,13 @@ func runConfigShow(cmd *cobra.Command, _ []string) error {
 	cfg, err := cli.LoadCLIConfigForProfile(profile)
 	if err != nil {
 		return err
+	}
+	agentSandboxConfig := cli.AgentSandboxConfig{}
+	if cfg.AgentSandbox != nil {
+		agentSandboxConfig = *cfg.AgentSandbox
+	}
+	if _, err := daemon.NewSandboxPolicySet(agentSandboxConfig); err != nil {
+		return fmt.Errorf("load agent sandbox config: %w", err)
 	}
 
 	path, _ := cli.CLIConfigPathForProfile(profile)
@@ -100,6 +113,7 @@ func runConfigShow(cmd *cobra.Command, _ []string) error {
 	fmt.Fprintf(os.Stdout, "%-34s %s\n", "codex_handshake_timeout:", valueOrDefault(cfg.CodexHandshakeTimeout, "(not set)"))
 	fmt.Fprintf(os.Stdout, "%-34s %t\n", "disable_auto_update:", cfg.DisableAutoUpdate)
 	fmt.Fprintf(os.Stdout, "%-34s %s\n", "auto_update_check_interval:", valueOrDefault(cfg.AutoUpdateCheckInterval, "(not set)"))
+	writeAgentSandboxConfig(os.Stdout, cfg.AgentSandbox)
 	return nil
 }
 
@@ -135,6 +149,9 @@ func runConfigSet(cmd *cobra.Command, args []string) error {
 // server_url ""` clearing a URL), a non-parseable duration is rejected
 // up front rather than being persisted and re-erroring later.
 func applyConfigSet(cfg *cli.CLIConfig, key, value string) error {
+	if key == "agent_sandbox.default" || strings.HasPrefix(key, "agent_sandbox.providers.") {
+		return applyAgentSandboxConfigSet(cfg, key, value)
+	}
 	switch key {
 	case "server_url":
 		cfg.ServerURL = value
@@ -227,6 +244,84 @@ func applyConfigSet(cfg *cli.CLIConfig, key, value string) error {
 		return fmt.Errorf("unknown config key %q (supported: %s)", key, joinKeys(configSetSupportedKeys))
 	}
 	return nil
+}
+
+func applyAgentSandboxConfigSet(cfg *cli.CLIConfig, key, value string) error {
+	candidate := cli.AgentSandboxConfig{}
+	if cfg.AgentSandbox != nil {
+		candidate.Default = cfg.AgentSandbox.Default
+		if len(cfg.AgentSandbox.Providers) > 0 {
+			candidate.Providers = make(map[string]cli.SandboxPolicy, len(cfg.AgentSandbox.Providers))
+			for provider, policy := range cfg.AgentSandbox.Providers {
+				candidate.Providers[provider] = policy
+			}
+		}
+	}
+
+	if key == "agent_sandbox.default" {
+		if value == "" {
+			candidate.Default = ""
+		} else {
+			policy, err := cli.ParseSandboxPolicy(value)
+			if err != nil {
+				return err
+			}
+			candidate.Default = policy
+		}
+	} else {
+		provider := strings.TrimPrefix(key, "agent_sandbox.providers.")
+		if value == "" {
+			if candidate.Providers == nil {
+				candidate.Providers = make(map[string]cli.SandboxPolicy)
+			}
+			// Keep an empty entry through validation so clearing an unknown
+			// provider key is rejected just like setting it.
+			candidate.Providers[provider] = ""
+		} else {
+			policy, err := cli.ParseSandboxPolicy(value)
+			if err != nil {
+				return err
+			}
+			if candidate.Providers == nil {
+				candidate.Providers = make(map[string]cli.SandboxPolicy)
+			}
+			candidate.Providers[provider] = policy
+		}
+	}
+
+	if _, err := daemon.NewSandboxPolicySet(candidate); err != nil {
+		return err
+	}
+	if value == "" && strings.HasPrefix(key, "agent_sandbox.providers.") {
+		delete(candidate.Providers, strings.TrimPrefix(key, "agent_sandbox.providers."))
+	}
+	if candidate.Default == "" && len(candidate.Providers) == 0 {
+		cfg.AgentSandbox = nil
+		return nil
+	}
+	cfg.AgentSandbox = &candidate
+	return nil
+}
+
+func writeAgentSandboxConfig(out io.Writer, config *cli.AgentSandboxConfig) {
+	defaultPolicy := cli.SandboxLegacy
+	defaultSource := "implicit"
+	if config != nil && config.Default != "" {
+		defaultPolicy = config.Default
+		defaultSource = "default"
+	}
+	fmt.Fprintf(out, "%-34s %s (%s)\n", "agent_sandbox.default:", defaultPolicy, defaultSource)
+	for _, provider := range daemon.ConfigurableSandboxProviders() {
+		policy := defaultPolicy
+		source := defaultSource
+		if config != nil {
+			if override, ok := config.Providers[provider]; ok {
+				policy = override
+				source = "override"
+			}
+		}
+		fmt.Fprintf(out, "%-34s %s (%s)\n", "agent_sandbox.providers."+provider+":", policy, source)
+	}
 }
 
 // assignPositiveDuration parses value as a strictly-positive Go duration

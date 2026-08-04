@@ -35,8 +35,8 @@ func requireRealCodexPermissionSmoke(t *testing.T) {
 	if os.Getenv("MULTICA_RUN_REAL_AGENT_SMOKE") != "1" {
 		t.Skip("set MULTICA_RUN_REAL_AGENT_SMOKE=1 to run the installed Codex and real Seatbelt")
 	}
-	if os.Getenv("MULTICA_CODEX_PERMISSION_PROFILE") != "1" {
-		t.Skip("set MULTICA_CODEX_PERMISSION_PROFILE=1 to acknowledge the named-profile smoke")
+	if os.Getenv("MULTICA_RUN_CODEX_PERMISSION_PROFILE_INTEGRATION") != "1" {
+		t.Skip("set MULTICA_RUN_CODEX_PERMISSION_PROFILE_INTEGRATION=1 to acknowledge the named-profile smoke")
 	}
 }
 

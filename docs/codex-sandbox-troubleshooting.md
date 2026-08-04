@@ -5,9 +5,14 @@ cross-platform compatibility behavior. A separate macOS development-machine
 path uses a daemon-owned Codex named permission profile to keep local command
 writes bounded while leaving the network open.
 
-The named-profile path is enabled only when the trimmed value of
-`MULTICA_CODEX_PERMISSION_PROFILE` is exactly `1`. Unset and every other value,
-including `true`, keep the default path. There is no equivalent CLI override.
+The named-profile path is selected in the daemon's local profile config:
+
+```bash
+multica config set agent_sandbox.providers.codex codex-permission-profile
+```
+
+Clearing that key, or selecting `legacy`, restores the default path. There is
+no flag or environment override for this setting.
 
 ## Symptom fingerprint
 
@@ -105,7 +110,7 @@ missing capability, or conflicting config layer while redacting credentials
 and unrelated sensitive paths. Upgrade that user-selected Codex installation
 and retry the probe; Multica does not install a replacement, switch
 executables, or reduce the requested security posture automatically. Keep the
-opt-in disabled on a machine that cannot pass the gate.
+named-profile selection disabled on a machine that cannot pass the gate.
 
 Do not treat generated TOML or a successful version check as sufficient proof.
 The current executable's behavior is authoritative.

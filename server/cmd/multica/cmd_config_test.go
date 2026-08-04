@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -268,7 +270,7 @@ func TestApplyConfigSetPollIntervalZeroDoesNotOverwrite(t *testing.T) {
 }
 
 // TestApplyConfigSetEmptyStringClearsTypedKeys — parity with the existing
-// "set server_url ''" clearing behavior. For int and duration keys, ""
+// "set server_url ”" clearing behavior. For int and duration keys, ""
 // resets to the zero value rather than surfacing an Atoi/ParseDuration
 // error the user didn't ask for.
 func TestApplyConfigSetEmptyStringClearsTypedKeys(t *testing.T) {
@@ -303,5 +305,143 @@ func TestPollIntervalRoundTripThroughDuration(t *testing.T) {
 	}
 	if want := time.Minute + 30*time.Second; got != want {
 		t.Fatalf("parsed = %v, want %v", got, want)
+	}
+}
+
+func TestAgentSandboxConfigSetShowAndClear(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	cmd := newConfigTestCmd()
+	_ = cmd.Flags().Set("profile", "sandbox")
+	if err := cli.SaveCLIConfigForProfile(cli.CLIConfig{ServerURL: "https://api.example.test"}, "sandbox"); err != nil {
+		t.Fatal(err)
+	}
+
+	stderr := captureStderr(t)
+	defer stderr.restore()
+	if err := runConfigSet(cmd, []string{"agent_sandbox.default", "anthropic-srt"}); err != nil {
+		t.Fatalf("set default: %v", err)
+	}
+	if err := runConfigSet(cmd, []string{"agent_sandbox.providers.codex", "codex-permission-profile"}); err != nil {
+		t.Fatalf("set codex override: %v", err)
+	}
+	_ = stderr.read()
+
+	cfg, err := cli.LoadCLIConfigForProfile("sandbox")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ServerURL != "https://api.example.test" {
+		t.Fatalf("unrelated server_url = %q, want preserved value", cfg.ServerURL)
+	}
+	if cfg.AgentSandbox == nil || cfg.AgentSandbox.Default != cli.SandboxAnthropicSRT || cfg.AgentSandbox.Providers["codex"] != cli.SandboxCodexPermissionProfile {
+		t.Fatalf("agent sandbox config = %#v", cfg.AgentSandbox)
+	}
+
+	out, err := captureStdout(t, func() error { return runConfigShow(cmd, nil) })
+	if err != nil {
+		t.Fatalf("show: %v", err)
+	}
+	for _, want := range []string{
+		"agent_sandbox.default:",
+		"anthropic-srt (default)",
+		"agent_sandbox.providers.codex:",
+		"codex-permission-profile (override)",
+		"agent_sandbox.providers.claude:",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("config show missing %q:\n%s", want, out)
+		}
+	}
+
+	if err := runConfigSet(cmd, []string{"agent_sandbox.providers.codex", ""}); err != nil {
+		t.Fatalf("clear codex override: %v", err)
+	}
+	if err := runConfigSet(cmd, []string{"agent_sandbox.default", ""}); err != nil {
+		t.Fatalf("clear default: %v", err)
+	}
+	_ = stderr.read()
+	cfg, err = cli.LoadCLIConfigForProfile("sandbox")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AgentSandbox != nil {
+		t.Fatalf("AgentSandbox = %#v, want omitted after clearing final setting", cfg.AgentSandbox)
+	}
+}
+
+func TestAgentSandboxConfigSetRejectsWithoutMutation(t *testing.T) {
+	tests := []struct {
+		name  string
+		key   string
+		value string
+		want  string
+	}{
+		{name: "invalid value", key: "agent_sandbox.default", value: "full-access", want: "invalid agent sandbox policy"},
+		{name: "unknown provider", key: "agent_sandbox.providers.opencode", value: "legacy", want: "unsupported"},
+		{name: "clear unknown provider", key: "agent_sandbox.providers.opencode", value: "", want: "unsupported"},
+		{name: "named profile non-codex", key: "agent_sandbox.providers.claude", value: "codex-permission-profile", want: "only valid"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := cli.CLIConfig{AgentSandbox: &cli.AgentSandboxConfig{Default: cli.SandboxLegacy}}
+			err := applyConfigSet(&cfg, tt.key, tt.value)
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("applyConfigSet error = %v, want containing %q", err, tt.want)
+			}
+			if cfg.AgentSandbox == nil || cfg.AgentSandbox.Default != cli.SandboxLegacy || len(cfg.AgentSandbox.Providers) != 0 {
+				t.Fatalf("rejected setting mutated config: %#v", cfg.AgentSandbox)
+			}
+		})
+	}
+}
+
+func TestAgentSandboxConfigSetRejectsBeforeSave(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	cmd := newConfigTestCmd()
+	_ = cmd.Flags().Set("profile", "sandbox")
+	seed := cli.CLIConfig{
+		ServerURL:    "https://api.example.test",
+		AgentSandbox: &cli.AgentSandboxConfig{Default: cli.SandboxLegacy},
+	}
+	if err := cli.SaveCLIConfigForProfile(seed, "sandbox"); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(home, ".multica", "profiles", "sandbox", "config.json")
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = runConfigSet(cmd, []string{"agent_sandbox.providers.claude", "codex-permission-profile"})
+	if err == nil || !strings.Contains(err.Error(), "only valid") {
+		t.Fatalf("runConfigSet error = %v, want invalid provider/policy pair", err)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(before) {
+		t.Fatalf("config file changed after rejected set:\nbefore: %s\nafter: %s", before, after)
+	}
+}
+
+func TestAgentSandboxDefaultAllowsCodexOnlyPolicy(t *testing.T) {
+	cfg := cli.CLIConfig{}
+	if err := applyConfigSet(&cfg, "agent_sandbox.default", "codex-permission-profile"); err != nil {
+		t.Fatalf("set default: %v", err)
+	}
+	if cfg.AgentSandbox == nil || cfg.AgentSandbox.Default != cli.SandboxCodexPermissionProfile {
+		t.Fatalf("AgentSandbox = %#v, want codex-only default persisted", cfg.AgentSandbox)
+	}
+}
+
+func TestAgentSandboxConfigShowReportsImplicitLegacy(t *testing.T) {
+	var out strings.Builder
+	writeAgentSandboxConfig(&out, nil)
+	text := out.String()
+	if !strings.Contains(text, "agent_sandbox.default:") || !strings.Contains(text, "legacy (implicit)") {
+		t.Fatalf("implicit config output:\n%s", text)
 	}
 }

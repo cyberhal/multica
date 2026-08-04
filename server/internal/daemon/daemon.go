@@ -4667,6 +4667,18 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	if task.WorkspaceID == "" {
 		return TaskResult{}, fmt.Errorf("refusing to spawn agent: task has no workspace_id (task_id=%s)", task.ID)
 	}
+	sandboxSelection, err := d.cfg.SandboxPolicies.resolve(provider, runtime.GOOS)
+	if err != nil {
+		return TaskResult{}, fmt.Errorf("resolve agent sandbox policy: %w", err)
+	}
+	taskLog.Info("agent sandbox policy resolved",
+		"provider", provider,
+		"policy", sandboxSelection.Policy,
+		"source", sandboxSelection.Source,
+	)
+	if sandboxSelection.Policy == SandboxAnthropicSRT {
+		return TaskResult{}, fmt.Errorf("agent sandbox policy %q is selected for provider %q, but its runtime integration is not yet available", sandboxSelection.Policy, provider)
+	}
 
 	prepareTimeout := d.effectiveTaskPrepareTimeout()
 	prepareCtx, cancelPrepare := context.WithTimeoutCause(ctx, prepareTimeout, errTaskPrepareTimeout)
@@ -4724,11 +4736,6 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	if !ok {
 		return TaskResult{}, fmt.Errorf("no agent configured for provider %q", provider)
 	}
-	codexPermissionProfileEnabled := provider == "codex" && d.cfg.CodexPermissionProfileEnabled
-	if codexPermissionProfileEnabled && runtime.GOOS != "darwin" {
-		return TaskResult{}, fmt.Errorf("Codex named permission profile path is only supported on macOS (host=%s)", runtime.GOOS)
-	}
-
 	stopPrepareLease := d.startTaskPrepareLeaseExtender(prepareCtx, task, taskLog)
 	defer stopPrepareLease()
 
@@ -4939,7 +4946,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 			HermesSourceMustExist:         hermesSourceMustExist,
 			HermesEnv:                     hermesEnv,
 			CodexCustomArgs:               codexSandboxArgs,
-			CodexPermissionProfileEnabled: codexPermissionProfileEnabled,
+			CodexPermissionProfileEnabled: sandboxSelection.Policy == SandboxCodexPermissionProfile,
 			TaskTempDir:                   taskTempDir,
 			Task:                          taskCtx,
 		})
@@ -4965,7 +4972,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 			HermesSourceMustExist:         hermesSourceMustExist,
 			HermesEnv:                     hermesEnv,
 			CodexCustomArgs:               codexSandboxArgs,
-			CodexPermissionProfileEnabled: codexPermissionProfileEnabled,
+			CodexPermissionProfileEnabled: sandboxSelection.Policy == SandboxCodexPermissionProfile,
 			TaskTempDir:                   taskTempDir,
 			Task:                          taskCtx,
 		}
@@ -4983,7 +4990,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		d.markActiveEnvRoot(env.RootDir)
 		defer d.unmarkActiveEnvRoot(env.RootDir)
 	}
-	if codexPermissionProfileEnabled {
+	if sandboxSelection.Policy == SandboxCodexPermissionProfile {
 		taskTempDir = env.TaskTempDir
 		if taskTempDir == "" {
 			return TaskResult{}, errors.New("Codex named permission profile preparation returned no exact task temp directory")
@@ -5022,7 +5029,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		})
 		return startPreparedTaskErr
 	}
-	if !codexPermissionProfileEnabled {
+	if sandboxSelection.Policy != SandboxCodexPermissionProfile {
 		if err := startPreparedTask(); err != nil {
 			return TaskResult{}, err
 		}
@@ -5145,7 +5152,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	// non-blocklisted XDG keys; HOME itself stays blocklisted. Empty TaskHome
 	// (macOS/Windows, non-sandboxed providers) leaves the real HOME untouched
 	// (MUL-4856).
-	if env.TaskHome != "" && !codexPermissionProfileEnabled {
+	if env.TaskHome != "" && sandboxSelection.Policy != SandboxCodexPermissionProfile {
 		for k, v := range execenv.TaskHomeEnv(env.TaskHome) {
 			agentEnv[k] = v
 		}
@@ -5189,7 +5196,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	var codexPermissionPolicy *agent.CodexPermissionPolicy
 	backendExecutablePath := entry.Path
 	var codexExecutableSHA256 string
-	if codexPermissionProfileEnabled {
+	if sandboxSelection.Policy == SandboxCodexPermissionProfile {
 		managedTaskEnv, err := execenv.CodexPermissionProfileTaskEnv(env.TaskHome, taskTempDir)
 		if err != nil {
 			return TaskResult{}, fmt.Errorf("configure Codex permission-profile task environment: %w", err)
@@ -5388,7 +5395,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		ClaudeSettingsPath:    env.ClaudeSettingsPath,
 		CodexPermissionPolicy: codexPermissionPolicy,
 	}
-	if codexPermissionProfileEnabled {
+	if sandboxSelection.Policy == SandboxCodexPermissionProfile {
 		execOpts.OnCodexPermissionPolicyVerified = startPreparedTask
 	}
 	// Some providers do not reliably load the per-task runtime config files we

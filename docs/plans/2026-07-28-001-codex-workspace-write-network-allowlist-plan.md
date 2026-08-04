@@ -12,13 +12,13 @@ execution: code
 
 > 本文定义 Multica 在一台开发用 macOS 主机上运行 Codex agent 时的首阶段权限边界。目标是停止用 `danger-full-access` 换取可用性，改用 Codex named permission profile 限制本地命令写入，同时保留完全开放的网络和无人值守 Auto-review。Host 级 egress 控制是后续独立增强，不属于本阶段。
 
-> **后续 selection 计划：** 本文仍是 Codex named permission profile 的实现与安全契约；daemon-local 开关、其他 provider 的外层 sandbox、以及 Codex 在 named profile 与 Anthropic SRT 之间的互斥选择，已由 [`specs/anthropic-sandbox-runtime/`](../../specs/anthropic-sandbox-runtime/README.md) 接管。该 spec 尚未实现前，本文记录的现状仍有效；实现后以新 typed selection 取代本文的旧 boolean/env 入口，不把 named profile 嵌套进 SRT。
+> **后续 selection 契约：** 本文仍是 Codex named permission profile 的实现与安全契约；守护进程本地开关、其他 provider 的外层 sandbox、以及 Codex 在 named profile 与 Anthropic SRT 之间的互斥选择，由 [`specs/anthropic-sandbox-runtime/`](../../specs/anthropic-sandbox-runtime/README.md) 接管。新的类型化 selection 已取代本文最初的 boolean/env 入口，不把 named profile 嵌套进 SRT。
 
 ## Goal Capsule
 
 - **Objective:** 在用户显式开启的本机实验路径中，Codex 本地命令只能写 task workspace、task-local HOME 和该 task 的精确临时目录；网络可访问公网、loopback 和 private/LAN 目标。
 - **Primary consumer:** 实现该方案的 agent。
-- **Deployment:** 只用于用户自己的开发机；通过默认关闭的本地环境开关启用，不改变其他 macOS runtime 的默认行为。
+- **Deployment:** 只用于用户自己的开发机；通过默认关闭的守护进程本地类型化配置启用，不改变其他 macOS 运行时的默认行为。
 - **Codex lifecycle:** 继续使用用户安装的 Codex CLI；能力由运行时 probe 和真实 macOS smoke 决定，不由一个未经验证的版本常量猜测。
 - **Approval posture:** 所有进入新路径的 task 强制使用 Codex Auto-review（“Approve for me”）及 Codex 内置 reviewer policy。用户配置和 agent 参数不能恢复人工 reviewer、auto-accept 或自定义 reviewer policy。
 - **Compatibility posture:** 保留 workspace 外广泛读取能力；保留用户/agent MCP、apps 和其他 Codex host-side integrations，但明确将它们排除在本计划的本地命令写入保证之外。
@@ -77,7 +77,7 @@ execution: code
 - **G7 — Same effective policy.** `thread/start`、`thread/resume` 和 `turn/start` 都显式选择同一个 daemon-owned profile、granular approval policy 和 reviewer。紧邻当前唯一 turn 的 start/resume 响应必须证明 policy 生效；`turn/start` 必须由同一个不可变 typed policy 生成并拒绝 legacy owner。当前协议不提供 turn response policy provenance，不能把该缺失误判为已回显。
 - **G8 — Managed policy wins.** shared Codex config、project config、profile files、daemon args、runtime fixed args 和 agent `custom_args` 都不能覆盖上述 namespace。
 - **G9 — Fail closed.** 不支持、无法探测、配置冲突、TOML 生成失败、proxy 启动失败、响应不一致或负向 smoke 失败都阻止 task 启动。
-- **G10 — Local opt-in only.** 新路径由默认关闭的 `MULTICA_CODEX_PERMISSION_PROFILE=1` 启用。开关关闭时保持现有行为；开关开启后没有 legacy/full-access fallback。
+- **G10 — Local opt-in only.** 新路径由守护进程本地的 `agent_sandbox.providers.codex = "codex-permission-profile"` 选择。配置缺失时保持既有行为；选择后没有 legacy/full-access fallback。
 
 ### 3.2 Explicitly outside the guarantee
 

@@ -3,7 +3,6 @@ package daemon
 import (
 	"context"
 	"fmt"
-	"log/slog"
 	"net/url"
 	"os"
 	"os/exec"
@@ -109,16 +108,14 @@ type Config struct {
 	AgentTimeout                   time.Duration
 	CodexSemanticInactivityTimeout time.Duration
 	CodexHandshakeTimeout          time.Duration
-	// CodexPermissionProfileEnabled gates the named-profile path so hosts that
-	// do not explicitly opt in retain their existing Codex behavior.
-	CodexPermissionProfileEnabled bool
-	OpenCodeIdleWatchdog          time.Duration // OpenCode-specific no-message window; 0 falls back to AgentIdleWatchdog and values above it cannot extend the global bound
-	AgentIdleWatchdog             time.Duration // force-stop a run when the backend goes silent this long with an empty queue (0 = disabled)
-	AgentToolWatchdog             time.Duration // force-stop a run when a single tool call stays in flight (silent) this long (0 = disabled); backstop for hung tools now that there is no wall-clock cap
-	ClaudeArgs                    []string
-	CodexArgs                     []string
-	CodebuddyArgs                 []string
-	QwenArgs                      []string
+	SandboxPolicies                SandboxPolicySet
+	OpenCodeIdleWatchdog           time.Duration // OpenCode-specific no-message window; 0 falls back to AgentIdleWatchdog and values above it cannot extend the global bound
+	AgentIdleWatchdog              time.Duration // force-stop a run when the backend goes silent this long with an empty queue (0 = disabled)
+	AgentToolWatchdog              time.Duration // force-stop a run when a single tool call stays in flight (silent) this long (0 = disabled); backstop for hung tools now that there is no wall-clock cap
+	ClaudeArgs                     []string
+	CodexArgs                      []string
+	CodebuddyArgs                  []string
+	QwenArgs                       []string
 
 	// ProfileCommandOverrides maps a custom runtime profile_id -> the absolute
 	// executable path to use for that profile on THIS machine (MUL-3284).
@@ -170,6 +167,19 @@ func LoadConfig(overrides Overrides) (Config, error) {
 		return Config{}, err
 	}
 
+	cliCfg, err := cli.LoadCLIConfigForProfile(overrides.Profile)
+	if err != nil {
+		return Config{}, fmt.Errorf("load CLI config: %w", err)
+	}
+	agentSandboxConfig := cli.AgentSandboxConfig{}
+	if cliCfg.AgentSandbox != nil {
+		agentSandboxConfig = *cliCfg.AgentSandbox
+	}
+	sandboxPolicies, err := NewSandboxPolicySet(agentSandboxConfig)
+	if err != nil {
+		return Config{}, fmt.Errorf("load agent sandbox config: %w", err)
+	}
+
 	// Apply backend overrides from the CLI config file (issue #3875).
 	//
 	// CLIConfig.Backends.OpenClaw lets users record "which OpenClaw on this
@@ -190,29 +200,20 @@ func LoadConfig(overrides Overrides) (Config, error) {
 	// consumer (probe, buildEnv, child processes) on the existing code path
 	// without inventing a new plumbing channel.
 	//
-	// Errors loading CLIConfig are non-fatal: a missing or malformed config
-	// file should not prevent daemon startup, since the daemon can still run
-	// purely from env-var configuration. We log a warning and proceed with
-	// no overrides.
 	var profileCommandOverrides map[string]string
-	if cliCfg, err := cli.LoadCLIConfigForProfile(overrides.Profile); err != nil {
-		slog.Warn("could not load CLI config for backend overrides; proceeding without",
-			"profile", overrides.Profile, "err", err)
-	} else {
-		if oc := openclawOverrideFrom(cliCfg); oc != nil {
-			applyOpenclawOverride(oc)
-		}
-		// Per-machine custom-runtime command path overrides (MUL-3284).
-		// Copy into our own map so later mutation of the loaded config can't
-		// alias daemon state, and so an empty map normalizes to nil.
-		if len(cliCfg.ProfileCommandOverrides) > 0 {
-			profileCommandOverrides = make(map[string]string, len(cliCfg.ProfileCommandOverrides))
-			for id, path := range cliCfg.ProfileCommandOverrides {
-				if id == "" || strings.TrimSpace(path) == "" {
-					continue
-				}
-				profileCommandOverrides[id] = path
+	if oc := openclawOverrideFrom(cliCfg); oc != nil {
+		applyOpenclawOverride(oc)
+	}
+	// Per-machine custom-runtime command path overrides (MUL-3284).
+	// Copy into our own map so later mutation of the loaded config can't
+	// alias daemon state, and so an empty map normalizes to nil.
+	if len(cliCfg.ProfileCommandOverrides) > 0 {
+		profileCommandOverrides = make(map[string]string, len(cliCfg.ProfileCommandOverrides))
+		for id, path := range cliCfg.ProfileCommandOverrides {
+			if id == "" || strings.TrimSpace(path) == "" {
+				continue
 			}
+			profileCommandOverrides[id] = path
 		}
 	}
 
@@ -289,8 +290,6 @@ func LoadConfig(overrides Overrides) (Config, error) {
 	if overrides.CodexHandshakeTimeout > 0 {
 		codexHandshakeTimeout = overrides.CodexHandshakeTimeout
 	}
-	codexPermissionProfileEnabled := strings.TrimSpace(os.Getenv("MULTICA_CODEX_PERMISSION_PROFILE")) == "1"
-
 	// MULTICA_AGENT_IDLE_WATCHDOG=0 disables the per-task idle watchdog. We
 	// route 0 through durationFromEnv so the operator can opt out without
 	// patching the binary; any positive duration overrides DefaultAgentIdleWatchdog.
@@ -468,7 +467,7 @@ func LoadConfig(overrides Overrides) (Config, error) {
 		AgentTimeout:                   agentTimeout,
 		CodexSemanticInactivityTimeout: codexSemanticInactivityTimeout,
 		CodexHandshakeTimeout:          codexHandshakeTimeout,
-		CodexPermissionProfileEnabled:  codexPermissionProfileEnabled,
+		SandboxPolicies:                sandboxPolicies,
 		OpenCodeIdleWatchdog:           openCodeIdleWatchdog,
 		AgentIdleWatchdog:              agentIdleWatchdog,
 		AgentToolWatchdog:              agentToolWatchdog,

@@ -111,6 +111,10 @@ type CLIConfig struct {
 	// env, this field, DefaultAutoUpdateCheckInterval.
 	AutoUpdateCheckInterval string `json:"auto_update_check_interval,omitempty"`
 
+	// AgentSandbox is the daemon-local, per-provider OS sandbox selection.
+	// It has no flag or environment override; absent preserves legacy behavior.
+	AgentSandbox *AgentSandboxConfig `json:"agent_sandbox,omitempty"`
+
 	// Backends contains per-backend overrides for users who want to point
 	// the daemon at non-default tool installations (e.g. an OpenClaw bundled
 	// inside another desktop app, or multiple isolated profiles on the same

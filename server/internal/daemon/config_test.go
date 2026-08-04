@@ -477,53 +477,64 @@ func TestLoadConfig_CodexHandshakeTimeout(t *testing.T) {
 	}
 }
 
-func TestLoadConfig_CodexPermissionProfileOptIn(t *testing.T) {
-	values := []struct {
-		name  string
-		set   bool
-		value string
-		want  bool
-	}{
-		{name: "unset", set: false, want: false},
-		{name: "empty", set: true, value: "", want: false},
-		{name: "zero", set: true, value: "0", want: false},
-		{name: "true", set: true, value: "true", want: false},
-		{name: "uppercase true", set: true, value: "TRUE", want: false},
-		{name: "leading zero", set: true, value: "01", want: false},
-		{name: "one", set: true, value: "1", want: true},
-		{name: "trimmed one", set: true, value: " \t1\n", want: true},
+func TestLoadConfig_AgentSandboxSelection(t *testing.T) {
+	stageFakeAgent(t)
+	writeCLIConfigForProfile(t, "", cli.CLIConfig{AgentSandbox: &cli.AgentSandboxConfig{
+		Default: cli.SandboxLegacy,
+		Providers: map[string]cli.SandboxPolicy{
+			"codex": cli.SandboxCodexPermissionProfile,
+		},
+	}})
+
+	cfg, err := LoadConfig(Overrides{
+		ServerURL:      "http://localhost:8080",
+		WorkspacesRoot: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
 	}
+	got, err := cfg.SandboxPolicies.Resolve("codex", "darwin")
+	if err != nil {
+		t.Fatalf("Resolve codex sandbox: %v", err)
+	}
+	if got != SandboxCodexPermissionProfile {
+		t.Fatalf("codex sandbox = %q, want %q", got, SandboxCodexPermissionProfile)
+	}
+}
 
-	for _, tc := range values {
-		t.Run(tc.name, func(t *testing.T) {
-			stageFakeAgent(t)
-			if !tc.set {
-				old, wasSet := os.LookupEnv("MULTICA_CODEX_PERMISSION_PROFILE")
-				if err := os.Unsetenv("MULTICA_CODEX_PERMISSION_PROFILE"); err != nil {
-					t.Fatalf("unset MULTICA_CODEX_PERMISSION_PROFILE: %v", err)
-				}
-				t.Cleanup(func() {
-					if wasSet {
-						_ = os.Setenv("MULTICA_CODEX_PERMISSION_PROFILE", old)
-						return
-					}
-					_ = os.Unsetenv("MULTICA_CODEX_PERMISSION_PROFILE")
-				})
-			} else {
-				t.Setenv("MULTICA_CODEX_PERMISSION_PROFILE", tc.value)
-			}
+func TestLoadConfig_OldCodexPermissionProfileEnvHasNoEffect(t *testing.T) {
+	stageFakeAgent(t)
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("MULTICA_CODEX_PERMISSION_PROFILE", "1")
 
-			cfg, err := LoadConfig(Overrides{
-				ServerURL:      "http://localhost:8080",
-				WorkspacesRoot: t.TempDir(),
-			})
-			if err != nil {
-				t.Fatalf("LoadConfig: %v", err)
-			}
-			if cfg.CodexPermissionProfileEnabled != tc.want {
-				t.Fatalf("CodexPermissionProfileEnabled = %v, want %v for %q", cfg.CodexPermissionProfileEnabled, tc.want, tc.value)
-			}
-		})
+	cfg, err := LoadConfig(Overrides{
+		ServerURL:      "http://localhost:8080",
+		WorkspacesRoot: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	got, err := cfg.SandboxPolicies.Resolve("codex", "darwin")
+	if err != nil {
+		t.Fatalf("Resolve codex sandbox: %v", err)
+	}
+	if got != SandboxLegacy {
+		t.Fatalf("old env selected %q, want %q", got, SandboxLegacy)
+	}
+}
+
+func TestLoadConfig_InvalidAgentSandboxConfigFails(t *testing.T) {
+	stageFakeAgent(t)
+	writeCLIConfigForProfile(t, "", cli.CLIConfig{AgentSandbox: &cli.AgentSandboxConfig{
+		Providers: map[string]cli.SandboxPolicy{"opencode": cli.SandboxLegacy},
+	}})
+
+	_, err := LoadConfig(Overrides{
+		ServerURL:      "http://localhost:8080",
+		WorkspacesRoot: t.TempDir(),
+	})
+	if err == nil || !strings.Contains(err.Error(), "provider override \"opencode\" is unsupported") {
+		t.Fatalf("LoadConfig error = %v, want invalid sandbox config", err)
 	}
 }
 
@@ -1202,12 +1213,7 @@ func TestLoadConfig_BackendOverrides_BackwardCompat_NoConfigFile(t *testing.T) {
 	}
 }
 
-// TestLoadConfig_BackendOverrides_MalformedConfigFileNonFatal verifies the
-// fail-soft contract documented inline in LoadConfig: a corrupt config.json
-// must not prevent daemon startup. This matters for diskcorruption /
-// partial-write recovery — the daemon should log and proceed using
-// env-var-only configuration.
-func TestLoadConfig_BackendOverrides_MalformedConfigFileNonFatal(t *testing.T) {
+func TestLoadConfig_MalformedConfigFileFails(t *testing.T) {
 	stageFakeAgent(t)
 	homeDir := t.TempDir()
 	t.Setenv("HOME", homeDir)
@@ -1225,12 +1231,9 @@ func TestLoadConfig_BackendOverrides_MalformedConfigFileNonFatal(t *testing.T) {
 		ServerURL:      "http://localhost:8080",
 		WorkspacesRoot: t.TempDir(),
 	})
-	if err != nil {
-		t.Fatalf("LoadConfig should not fail on malformed config.json: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "parse CLI config") {
+		t.Fatalf("LoadConfig error = %v, want malformed config failure", err)
 	}
-	// Should also have logged a slog Warn — we don't assert on the log
-	// output here (avoids brittle string matching), but the build does
-	// make sure log/slog stays imported.
 }
 
 // agentKeys is a tiny helper to make agent-map missing-key error messages
