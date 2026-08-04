@@ -216,7 +216,7 @@ type Result struct {
 // Config configures a Backend instance.
 type Config struct {
 	ExecutablePath          string            // path to CLI binary (claude, codebuddy, codex, copilot, opencode, openclaw, hermes, pi, cursor, kimi, kiro-cli, agy, qodercli, traecli, grok, qwen)
-	CLIVersion              string            // detected version paired with ExecutablePath; observation only, never used to choose behavior
+	CLIVersion              string            // detected version paired with ExecutablePath; provider capability gates may pin an explicitly selected contract
 	CodexExecutableSHA256   string            // daemon-probed identity required by the managed Codex permission-profile path; empty on legacy paths
 	CodexExecutableRealPath string            // resolved executable paired with CodexExecutableSHA256; empty on legacy paths
 	Env                     map[string]string // extra environment variables
@@ -227,6 +227,7 @@ type Config struct {
 	CodexVersion            string
 	RuntimeProcessLauncher  RuntimeProcessLauncherSelection
 	GrokRuntimePolicy       GrokRuntimePolicy
+	KimiSRTRuntimePolicy    *KimiSRTRuntimePolicy
 }
 
 // New creates a Backend for the given agent type.
@@ -332,6 +333,9 @@ func New(agentType string, cfg Config) (Backend, error) {
 	case "cursor":
 		return &cursorBackend{cfg: cfg}, nil
 	case "kimi":
+		if err := validateKimiSRTConfig(cfg); err != nil {
+			return nil, err
+		}
 		return &kimiBackend{cfg: cfg}, nil
 	case "kiro":
 		return &kiroBackend{cfg: cfg}, nil

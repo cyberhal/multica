@@ -1,6 +1,6 @@
 # Slice 07 — Kimi Code SRT adapter
 
-**Status:** pending
+**Status:** implemented on slice branch; awaiting independent review and integration
 
 **Depends on:** Slices 01–04
 
@@ -76,3 +76,44 @@ No discretion is delegated over state variable ownership, use of fake yolo flags
 ## Feedback that changes this slice
 
 Supporting multiple Kimi state generations in the first release or changing unknown permission requests from fail-closed to auto-grant requires an explicit contract change and reslicing.
+
+## Implementation checkpoint — 2026-08-04
+
+- Pinned package contract: `@moonshot-ai/kimi-code@0.29.2`, upstream tag commit `8a45f10eddbb35c317047e82e567cdb59a220b4f`. Other versions fail before backend construction.
+- `PrepareKimiTaskState` points exactly one `KIMI_CODE_HOME` at the issue state root when present and the task state root otherwise. It seeds only `config.toml` and `credentials/` with bounded writable-if-missing copies; session, log and cache output starts inside that same local root.
+- The 0.29.2 source declares all Kimi-specific runtime data beneath `KIMI_CODE_HOME`; its ACP adapter emits the canonical `approve_once` / `approve_always` / `reject` option set, reports `agentInfo = Kimi Code CLI / 0.29.2`, and its local OS/process backends use ordinary Node child-process spawn rather than an additional mandatory OS sandbox.
+- The SRT policy binds the detected version, canonical state root and explicitly selected non-direct launcher. Initialize identity/capability drift fails before `session/new` or `session/resume`, and selected-launcher preparation errors have no direct fallback.
+- SRT Kimi uses only `kimi acp`; custom args are rejected because the pinned ACP command exposes only daemon-incompatible `--login`, not an unrestricted/permission/sandbox control. No `--yolo` family flag is synthesized.
+- The SRT-specific ACP selector grants only the exact canonical 0.29.2 shape using `approve_once`. An unexpected shape selects the exact canonical one-action `reject` when offered, otherwise returns a JSON-RPC error; both paths complete without an interactive wait. Legacy Kimi retains the shared historical selector and custom-arg behavior.
+- The default fake ACP fixture covers initialize, fresh session, resume, state write, canonical and unknown permission requests, a descendant sentinel, selected-launcher capture and pre-prompt capability failure. It never resolves or executes an ambient Kimi binary.
+- Local Kimi executable probe: skipped (`command -v kimi` exited 1). Installing or authenticating Kimi was explicitly out of scope; the authenticated dual-platform smoke remains Slice 09 work behind its real-agent gate.
+
+Verification evidence:
+
+```text
+go test ./internal/daemon/execenv ./pkg/agent -run 'Kimi.*SRT|KimiTaskState|KimiCodeHome|Kimi029Permission|RequestPermission' -count=1
+  PASS
+go test ./pkg/agent ./internal/daemon/execenv ./internal/daemon -count=1
+  PASS
+go test -race ./pkg/agent ./internal/daemon/execenv ./internal/daemon -run 'Kimi.*SRT|KimiTaskState|KimiCodeHome|Kimi029Permission|RequestPermission|LayerCustomEnvLegacyVersusManaged' -count=1
+  PASS
+go vet ./pkg/agent ./internal/daemon/execenv ./internal/daemon
+  PASS
+GOOS=linux/windows GOARCH=amd64 CGO_ENABLED=0 go test -c for pkg/agent, internal/daemon/execenv and internal/daemon
+  PASS
+```
+
+Review record:
+
+```yaml
+review:
+  pass_id: srt-07-kimi-adapter
+  risk: high
+  lane: subagent
+  effort_class: critical
+  session_id: null
+  initial_verdict: not-run
+  recheck_count: 0
+```
+
+The integrating agent owns the independent high-risk review and updates this row with its verdict/recheck.

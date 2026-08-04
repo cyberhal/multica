@@ -30,6 +30,9 @@ type kimiBackend struct {
 }
 
 func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptions) (session *Session, retErr error) {
+	if b.cfg.KimiSRTRuntimePolicy != nil && len(opts.CustomArgs) != 0 {
+		return nil, fmt.Errorf("Kimi Code SRT does not accept custom_args for the pinned 0.29.2 acp command")
+	}
 	execPath := b.cfg.ExecutablePath
 	if execPath == "" {
 		execPath = "kimi"
@@ -166,6 +169,9 @@ func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 			}
 		},
 	}
+	if b.cfg.KimiSRTRuntimePolicy != nil {
+		c.permissionSelector = selectKimi029PermissionOption
+	}
 
 	// Start reading stdout in background.
 	readerDone := make(chan struct{})
@@ -213,6 +219,12 @@ func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 		})
 		if err != nil {
 			finalStatus, finalError = classifyACPSetupFailure("kimi", timeout, runCtx.Err(), err, fmt.Sprintf("kimi initialize failed: %v", err))
+			sendResult(Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()})
+			return
+		}
+		if err := b.cfg.KimiSRTRuntimePolicy.verifyInitialize(initResult); err != nil {
+			finalStatus = "failed"
+			finalError = fmt.Sprintf("kimi SRT capability verification failed: %v", err)
 			sendResult(Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()})
 			return
 		}

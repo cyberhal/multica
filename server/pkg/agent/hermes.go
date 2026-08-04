@@ -706,6 +706,10 @@ type hermesClient struct {
 	// acceptNotification can drop ACP session updates before dispatching to
 	// handlers that mutate client state such as usage or pending tool calls.
 	acceptNotification func(updateType string) bool
+	// permissionSelector is provider-specific only when an explicitly pinned
+	// protocol contract requires stricter option recognition. Nil preserves the
+	// historical shared ACP selector.
+	permissionSelector acpPermissionSelector
 
 	// pendingTools buffers the args for tool calls whose input streams in
 	// across multiple ACP tool_call_update messages (kimi does this —
@@ -854,7 +858,11 @@ func (c *hermesClient) handleAgentRequest(raw map[string]json.RawMessage) {
 	var resp map[string]any
 	switch method {
 	case "session/request_permission":
-		optionID, grant, ok := selectACPPermissionOption(raw["params"])
+		selector := c.permissionSelector
+		if selector == nil {
+			selector = selectACPPermissionOption
+		}
+		optionID, grant, ok := selector(raw["params"])
 		if ok {
 			// Select an offered option — either a safe grant (approve) or,
 			// when no safe grant exists, an offered reject_once (deny THIS
@@ -926,6 +934,8 @@ type acpPermissionOption struct {
 	OptionID string `json:"optionId"`
 	Kind     string `json:"kind"`
 }
+
+type acpPermissionSelector func(json.RawMessage) (optionID string, grant bool, ok bool)
 
 // ACP v1 PermissionOptionKind values. Only the two allow kinds grant;
 // any other or unknown kind is treated as non-granting so a future or

@@ -156,7 +156,8 @@ func TaskSandboxEnv(paths sandbox.TaskPaths) map[string]string {
 func IsManagedTaskEnvironmentKey(key string) bool {
 	switch strings.ToUpper(strings.TrimSpace(key)) {
 	case "HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
-		"XDG_RUNTIME_DIR", "NPM_CONFIG_CACHE", "TMPDIR", "TMP", "TEMP", "CLAUDE_CODE_TMPDIR":
+		"XDG_RUNTIME_DIR", "NPM_CONFIG_CACHE", "TMPDIR", "TMP", "TEMP", "CLAUDE_CODE_TMPDIR",
+		"KIMI_CODE_HOME":
 		return true
 	default:
 		return false

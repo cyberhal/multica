@@ -258,6 +258,7 @@ func TestLayerCustomEnvLegacyVersusManagedTaskEnvironment(t *testing.T) {
 		"XDG_RUNTIME_DIR": "/managed/temp",
 		"TMPDIR":          "/managed/temp", "TMP": "/managed/temp", "TEMP": "/managed/temp",
 		"CLAUDE_CODE_TMPDIR": "/managed/temp",
+		"KIMI_CODE_HOME":     "/managed/kimi",
 	}
 	custom := map[string]string{
 		"ANTHROPIC_API_KEY":  "kept",
@@ -271,6 +272,7 @@ func TestLayerCustomEnvLegacyVersusManagedTaskEnvironment(t *testing.T) {
 		"NPM_CONFIG_CACHE":   "/legacy/npm-alias",
 		"xdg_config_home":    "/legacy/config-alias",
 		"Claude_Code_TmpDir": "/legacy/claude-temp-alias",
+		"kimi_code_home":     "/legacy/kimi-alias",
 	}
 	legacy := map[string]string{}
 	layerCustomEnvAndHermesHome(legacy, custom, "", nil)
@@ -287,7 +289,7 @@ func TestLayerCustomEnvLegacyVersusManagedTaskEnvironment(t *testing.T) {
 			t.Fatalf("managed %s = %q, want %q", key, got, want)
 		}
 	}
-	for _, alias := range []string{"NPM_CONFIG_CACHE", "xdg_config_home", "Claude_Code_TmpDir"} {
+	for _, alias := range []string{"NPM_CONFIG_CACHE", "xdg_config_home", "Claude_Code_TmpDir", "kimi_code_home"} {
 		if _, ok := agentEnv[alias]; ok {
 			t.Fatalf("managed environment retained case alias %q", alias)
 		}
