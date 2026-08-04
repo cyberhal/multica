@@ -1,16 +1,18 @@
 # Slice 01 — SRT boundary conformance
 
-**Status:** blocked on macOS process-tree semantics
+**Status:** complete — macOS marker-scrub residual explicitly accepted
 
 The real macOS and Linux filesystem, network, dependency, capability-loss,
 concurrency, and inherited-descendant lifecycle matrices pass. Linux retains
 detached descendants inside SRT's PID namespace. macOS SRT/Seatbelt has no
 equivalent kernel task handle: the current daemon-owned process marker cleans
 ordinary reparented descendants, but a process can deliberately remove an
-environment marker before detaching. That does not satisfy the locked
-"complete process tree" contract. Provider slices remain locked until the
-product contract accepts that residual, macOS is removed from the initial SRT
-platform set, or a stronger macOS containment primitive is selected.
+environment marker before detaching. That is not a kernel-level "complete
+process tree" guarantee. On 2026-08-04 the user explicitly accepted deliberate
+marker scrub plus double-fork as a very low-probability task-lifecycle failure.
+Provider slices are therefore unlocked, while operator documentation must
+preserve this residual instead of claiming Linux-equivalent containment on
+macOS.
 
 **Depends on:** Slice 00
 

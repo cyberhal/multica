@@ -35,6 +35,8 @@ An adversarial macOS child can call `setsid`, immediately exit its parent, and r
 - Default unit tests, race tests, Linux/Windows tagged cross-compiles, and Slice 00 regressions passed.
 - Repository-wide `make test` still fails in the pre-existing `server/internal/daemon/execenv` Codex multi-agent expectation tests on this branch; Slice 01 does not touch that package. This remains visible evidence to clear before final feature closeout rather than being attributed to the SRT boundary diff.
 
-## Explicitly unresolved after Slice 01 implementation
+## User decision after Slice 01
 
-The current macOS process marker closes the observed provider/subagent spawn pattern but is not a kernel containment primitive. Treating it as completion would silently weaken the accepted contract. The next decision must be one of: accept and document inherited-marker lifecycle semantics on macOS, make SRT Linux-only initially, or authorize a new macOS containment design/slice.
+| Choice | Evidence and rejected alternative | Audit assessment | Confidence | Consequence for later slices |
+| --- | --- | --- | --- | --- |
+| Accept deliberate macOS marker scrub plus double-fork as a very low-probability task-lifecycle failure. | Real tests prove normal, TERM/KILL, inherited-marker reparenting and detached descendants; Seatbelt lacks a Linux PID-namespace-equivalent task handle, so an adversarial child can erase the only post-reparent identity. The user explicitly accepted this residual instead of making SRT Linux-only or adding a new macOS containment primitive. | Explicit product-risk decision; no longer an implementation blocker. | High | macOS remains supported, but docs and final verification must state that cleanup is marker-based and not a kernel-level complete-tree guarantee. |

@@ -12,23 +12,43 @@ status: implementing
 
 你正在实现 Multica 的 Anthropic Sandbox Runtime（SRT）执行策略。先完整阅读本 README、当前 pickup slice，以及根目录 `CLAUDE.md`；使用 `implement-spec` 按 slice 推进，不要从聊天记录补设计。
 
-- **状态（2026-08-04）：** Slice 00 已完成；Slice 01 的双平台 real-SRT matrix 已通过，但 macOS complete-tree 契约因可被主动 scrub 的 process marker 仍处于 kill-gate blocker，provider 接入未解锁。
+- **状态（2026-08-04）：** Slices 00–01 已完成。用户已接受 macOS 主动 scrub marker 后 double-fork 属极少概率 task-lifecycle failure 的 residual；双平台 provider 接入已解锁。Slices 02–04 是当前并行 wave。
 - **已完成提交：** Slice 00 implementation `4360d2c6c`（`feat(sandbox): add anthropic srt process bridge`）；Slice 01 implementation `e1ace5948`（`feat(sandbox): prove srt boundary conformance`）。
 - **分支 / base：** `local/multica-dev`，base 为 `origin/main` merge-base `545afea827dea2939d6395ca3002691ef36c1f18`；implementation 起点 HEAD 为 `2e5f2dfcfbccfcb6be69dd10c47f442f1b67a0e2`。
 - **未提交状态：** `apps/web/next-env.d.ts` 是用户已有修改，与本 feature 无关；不得改写、暂存或清理它。
-- **下一 pickup：** 先处理 [Slice 01 — SRT boundary conformance](slices/01-srt-boundary-conformance.md) 的 macOS lifecycle product decision：接受 inherited-marker residual、首发改为 Linux-only，或新增更强的 macOS containment slice。没有选择前不得开始 Slices 05–09。
+- **下一 pickup：** 并行完成 [Slice 02 — daemon-local selection](slices/02-daemon-sandbox-selection.md)、[Slice 03 — runtime process launcher](slices/03-runtime-process-launcher.md) 和 [Slice 04 — task sandbox paths](slices/04-task-sandbox-paths.md)，集成后再并行推进 Slices 05–08。
 - **已锁定：** macOS + Linux；仅 Codex、Claude Code、Kimi Code、Grok Build CLI；显式 opt-in；daemon-local config；SRT 包住 runtime leader 及全部 descendants；全读、限定写、proxy-mediated open network；失败不降级；Codex named permission profile 与 SRT 平行且互斥；依赖由用户安装。
-- **当前证据：** Slice 00 production resolver/bridge 已落地；Slice 01 的 exact TaskPaths/policy、wrapper/target env separation、macOS/Linux filesystem、实际 worktree `.git` pointer/external gitdir、network/loopback、concurrent proxy、normal/cancel/TERM/KILL/detached lifecycle、missing dependency、hostile target PATH 与 Linux bwrap capability preflight cells 均绿。macOS reparent cleanup 依赖环境 marker，因此还不是 locked kernel-level complete-tree guarantee；真实四-provider smoke 尚未开始。
+- **当前证据：** Slice 00 production resolver/bridge 已落地；Slice 01 的 exact TaskPaths/policy、wrapper/target env separation、macOS/Linux filesystem、实际 worktree `.git` pointer/external gitdir、network/loopback、concurrent proxy、normal/cancel/TERM/KILL/detached lifecycle、missing dependency、hostile target PATH 与 Linux bwrap capability preflight cells 均绿。macOS reparent cleanup 依赖环境 marker，不是 kernel-level complete-tree guarantee；该 residual 已显式接受，真实四-provider smoke 尚未开始。
 - **仓库级验证注记：** 当前分支的 `make test` 仍在既有 `server/internal/daemon/execenv` Codex multi-agent expectation tests 失败；Slice 01 未修改该 package。该红项保留到 feature final closeout 清理，不把它误记为本 slice 的 boundary regression。
 - **警告：** SRT 是 `0.0.x` research preview；`srt --version` 不能证明 package 版本；Linux user namespace/AppArmor、SRT 默认额外写路径、loopback 分流和 PID namespace cleanup 都是前两个 slice 的 kill gates。
-- **blocker：** macOS Seatbelt/SRT 没有 Linux PID namespace 等价物。当前 marker mitigation 的主动 scrub escape 需要产品级平台/风险决定；不得用测试绿、direct launch、legacy sandbox、named profile 或容器 fallback 掩盖该差异。
+- **已接受 residual：** macOS Seatbelt/SRT 没有 Linux PID namespace 等价物。继承 marker 的普通与 detached descendants 可清理；主动 scrub marker 后 double-fork 可能在 parent turn 结束后残留。用户将其视为极少概率 task failure 并接受，文档与最终 smoke 不得把它表述为内核级 complete-tree guarantee。
 
-Review ledger：Slice 00 为 High risk，独立 subagent 首审 `not-clean`，两轮定向 recheck 后 verdict `clean`；修复了 actual-target readiness、取消后的 fail-closed reap、normal background cleanup、package identity ordering、ControlDir replacement、diagnostic redaction 与缺失矩阵。实现选择与 residual gate 见 [choices ledger](choices.md)。
+Review ledger：
+
+```yaml
+review:
+  - pass_id: srt-00-installation-bridge
+    risk: high
+    lane: subagent
+    effort_class: critical
+    session_id: null
+    initial_verdict: findings
+    recheck_count: 1
+  - pass_id: srt-01-boundary-conformance
+    risk: high
+    lane: subagent
+    effort_class: critical
+    session_id: null
+    initial_verdict: findings
+    recheck_count: 1
+```
+
+Slice 00 修复了 actual-target readiness、取消后的 fail-closed reap、normal background cleanup、package identity ordering、ControlDir replacement、diagnostic redaction 与缺失矩阵；Slice 01 最终 verdict 为 `clean-except-known-blocker`，该 blocker 随用户 residual-risk 决策关闭。实现选择见 [choices ledger](choices.md)。
 
 全局 TODO：
 
 - [x] [00](slices/00-srt-installation-and-bridge-contract.md)：确定安装解析和 Node bridge transport。
-- [ ] [01](slices/01-srt-boundary-conformance.md)：用真实 SRT 证明 filesystem、network、loopback 与 process-tree contract。
+- [x] [01](slices/01-srt-boundary-conformance.md)：用真实 SRT 证明 filesystem、network、loopback 与已接受的 macOS lifecycle residual。
 - [ ] [02](slices/02-daemon-sandbox-selection.md)：落 daemon-local typed policy selection，移除旧 bool/env owner。
 - [ ] [03](slices/03-runtime-process-launcher.md)：让四个 backend 共用一个 typed runtime process launcher。
 - [ ] [04](slices/04-task-sandbox-paths.md)：统一 task HOME/temp/control/state roots 与 env ownership。
