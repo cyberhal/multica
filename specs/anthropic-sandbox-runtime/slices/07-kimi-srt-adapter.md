@@ -81,7 +81,8 @@ Supporting multiple Kimi state generations in the first release or changing unkn
 
 - Pinned package contract: official npm artifact `@moonshot-ai/kimi-code@0.29.2` (`sha512-NmID/2+rCbZXvnQIBZxZlLzeUjETjb1BPzfkUoVs6AhQv9xuGKLzQvcUJB+yksRZnWE+ikLMWyIn75rVfMMP4w==`), exact bin mapping `kimi -> dist/main.mjs`, and 18,283,537-byte entrypoint with SHA-256 `2ee6e2f15d68bffdce532d1c8e50f8d40e0230090b3a0dd1dbcdb7c29bf532db`. The bounded probe resolves the real canonical executable, caps manifest input at 64 KiB, and checks the pinned content digest without executing Kimi. A caller version string or contract fixture cannot construct the capability.
 - `PrepareKimiTaskState` points exactly one `KIMI_CODE_HOME` at the issue state root when present and the task state root otherwise. It seeds only `config.toml` and `credentials/` with bounded writable-if-missing copies; session, log and cache output starts inside that same local root.
-- A missing or unspecified shared Kimi home is a valid clean first run and produces only the managed environment/root. If a configured shared home exists, a symlink, non-directory, unsafe path or inspection/copy error still fails closed.
+- `ResolveKimiSharedHome` is the daemon-callable source owner for the pinned 0.29.2 rule: a non-empty daemon-process `KIMI_CODE_HOME` wins, otherwise the verified default is `<user home>/.kimi-code`. It returns an opaque value consumed by `PrepareKimiTaskState`, so agent `custom_env` cannot supply the source path.
+- A resolved shared Kimi home that does not exist is a valid clean first run and produces only the managed environment/root. If it exists, a symlink, non-directory, source/writable-root overlap, ownership/path violation or inspection/copy error still fails closed.
 - The 0.29.2 source declares all Kimi-specific runtime data beneath `KIMI_CODE_HOME`; its ACP adapter emits the canonical `approve_once` / `approve_always` / `reject` option set, reports `agentInfo = Kimi Code CLI / 0.29.2`, and its local OS/process backends use ordinary Node child-process spawn rather than an additional mandatory OS sandbox.
 - The SRT policy binds the probed canonical executable, official content digest, exact package identity, manifest digest and canonical state root. Backend construction and every launch revalidate the identity; the pinned canonical path, not a later PATH lookup, is sent to the launcher.
 - Kimi accepts an SRT policy only with the shared `ExternalSandboxRuntimeProcessLauncher` marker. Legacy Kimi rejects a marked external launcher, while SRT rejects direct, arbitrary non-direct and false-marker launchers; neither direction infers policy from a concrete launcher type.
@@ -94,7 +95,7 @@ Supporting multiple Kimi state generations in the first release or changing unkn
 Verification evidence:
 
 ```text
-go test ./internal/daemon/execenv ./pkg/agent -run 'Kimi.*SRT|KimiTaskState|KimiCodeHome|Kimi029Permission|RequestPermission' -count=1
+go test ./internal/daemon/execenv ./pkg/agent -run 'Kimi.*SRT|KimiTaskState|ResolveKimiSharedHome|KimiCodeHome|Kimi029Permission|RequestPermission' -count=1
   PASS
 go test ./pkg/agent ./internal/daemon/execenv ./internal/daemon -count=1
   PASS

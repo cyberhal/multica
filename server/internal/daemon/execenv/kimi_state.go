@@ -11,6 +11,7 @@ import (
 
 const (
 	kimiCodeStateEnv         = "KIMI_CODE_HOME"
+	kimiCodeDefaultHomeDir   = ".kimi-code"
 	kimiCodeSupportedVersion = "0.29.2"
 )
 
@@ -22,12 +23,54 @@ type KimiTaskState struct {
 	Env  map[string]string
 }
 
+// KimiSharedHome is the daemon-resolved, read-only source for Kimi state.
+// Its opaque shape prevents an agent custom_env map from becoming a source
+// path owner.
+type KimiSharedHome struct {
+	path  string
+	valid bool
+}
+
+// Path returns the clean absolute source path. The path may not exist yet for
+// a first-time Kimi user.
+func (h KimiSharedHome) Path() string { return h.path }
+
+// ResolveKimiSharedHome follows the pinned 0.29.2 provider contract using
+// only the daemon process environment: non-empty KIMI_CODE_HOME wins,
+// otherwise the default is <real user home>/.kimi-code. Agent custom_env is
+// deliberately not an input.
+func ResolveKimiSharedHome() (KimiSharedHome, error) {
+	return resolveKimiSharedHome(os.LookupEnv, os.UserHomeDir)
+}
+
+func resolveKimiSharedHome(lookupEnv func(string) (string, bool), userHome func() (string, error)) (KimiSharedHome, error) {
+	if override, present := lookupEnv(kimiCodeStateEnv); present && override != "" {
+		return newKimiSharedHome(override, kimiCodeStateEnv)
+	}
+	home, err := userHome()
+	if err != nil {
+		return KimiSharedHome{}, fmt.Errorf("resolve Kimi Code user home: %w", err)
+	}
+	return newKimiSharedHome(filepath.Join(home, kimiCodeDefaultHomeDir), "Kimi Code default home")
+}
+
+func newKimiSharedHome(path, label string) (KimiSharedHome, error) {
+	if strings.TrimSpace(path) == "" || !filepath.IsAbs(path) {
+		return KimiSharedHome{}, fmt.Errorf("%s must be an absolute path", label)
+	}
+	clean := filepath.Clean(path)
+	if filepath.Dir(clean) == clean {
+		return KimiSharedHome{}, fmt.Errorf("%s must not be a filesystem root", label)
+	}
+	return KimiSharedHome{path: clean, valid: true}, nil
+}
+
 // KimiTaskStateInput is the complete input to Kimi state preparation.
 // SharedHome is read-only source state; all copied files are published beneath
 // the canonical state root selected from Paths.
 type KimiTaskStateInput struct {
 	Paths      sandbox.TaskPaths
-	SharedHome string
+	SharedHome KimiSharedHome
 	CLIVersion string
 }
 
@@ -45,6 +88,9 @@ func PrepareKimiTaskState(input KimiTaskStateInput) (KimiTaskState, error) {
 	}
 	if strings.TrimSpace(home) == "" {
 		return KimiTaskState{}, fmt.Errorf("prepare Kimi task state: state root is empty")
+	}
+	if !input.SharedHome.valid {
+		return KimiTaskState{}, fmt.Errorf("prepare Kimi task state: shared home was not constructed by ResolveKimiSharedHome")
 	}
 
 	// Kimi Code 0.29 reads provider/model configuration from config.toml and
@@ -66,7 +112,7 @@ func PrepareKimiTaskState(input KimiTaskStateInput) (KimiTaskState, error) {
 			optional:            true,
 		},
 	}}
-	if err := seedKimiRuntimeStateIfPresent(input.SharedHome, home, manifest); err != nil {
+	if err := seedKimiRuntimeStateIfPresent(input.SharedHome, home, input.Paths.WritableRoots(), manifest); err != nil {
 		return KimiTaskState{}, fmt.Errorf("prepare Kimi Code 0.29.2 state: %w", err)
 	}
 
@@ -87,14 +133,11 @@ func validateKimiCodeStateVersion(raw string) error {
 // shared Kimi home has never been created. Any configured source that does
 // exist still goes through the common fail-closed ownership, symlink, type and
 // bounded-copy validation.
-func seedKimiRuntimeStateIfPresent(sharedHome, destinationHome string, manifest stateSeedManifest) error {
-	if strings.TrimSpace(sharedHome) == "" {
-		return nil
+func seedKimiRuntimeStateIfPresent(sharedHome KimiSharedHome, destinationHome string, writableRoots []string, manifest stateSeedManifest) error {
+	if !sharedHome.valid {
+		return fmt.Errorf("Kimi Code shared home was not constructed by ResolveKimiSharedHome")
 	}
-	if !filepath.IsAbs(sharedHome) {
-		return fmt.Errorf("Kimi Code shared home must be absolute when configured")
-	}
-	info, err := os.Lstat(filepath.Clean(sharedHome))
+	info, err := os.Lstat(sharedHome.path)
 	if os.IsNotExist(err) {
 		return nil
 	}
@@ -107,5 +150,18 @@ func seedKimiRuntimeStateIfPresent(sharedHome, destinationHome string, manifest 
 	if !info.IsDir() {
 		return fmt.Errorf("Kimi Code shared home is not a directory")
 	}
-	return seedRuntimeState(sharedHome, destinationHome, manifest)
+	canonical, err := canonicalOwnedDirectory("shared Kimi Code home", sharedHome.path)
+	if err != nil {
+		return err
+	}
+	for _, writable := range writableRoots {
+		overlap, err := existingDirectoriesOverlap(canonical, writable)
+		if err != nil {
+			return fmt.Errorf("compare shared Kimi Code home to SRT writable root: %w", err)
+		}
+		if overlap {
+			return fmt.Errorf("shared Kimi Code home must be outside every SRT writable root")
+		}
+	}
+	return seedRuntimeState(canonical, destinationHome, manifest)
 }
