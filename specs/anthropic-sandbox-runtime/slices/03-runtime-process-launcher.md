@@ -1,6 +1,6 @@
 # Slice 03 — Runtime process launcher seam
 
-**Status:** implemented; directed acceptance fixes complete
+**Status:** accepted and integrated
 
 **Depends on:** Slice 00 process vocabulary; can proceed in parallel with Slices 01, 02 and 04
 

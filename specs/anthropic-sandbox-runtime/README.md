@@ -12,14 +12,14 @@ status: implementing
 
 你正在实现 Multica 的 Anthropic Sandbox Runtime（SRT）执行策略。先完整阅读本 README、当前 pickup slice，以及根目录 `CLAUDE.md`；使用 `implement-spec` 按 slice 推进，不要从聊天记录补设计。
 
-- **状态（2026-08-04）：** Slices 00–01 已完成。用户已接受 macOS 主动 scrub marker 后 double-fork 属极少概率 task-lifecycle failure 的 residual；双平台 provider 接入已解锁。Slices 02–04 是当前并行 wave。
-- **已完成提交：** Slice 00 implementation `4360d2c6c`（`feat(sandbox): add anthropic srt process bridge`）；Slice 01 implementation `e1ace5948`（`feat(sandbox): prove srt boundary conformance`）。
+- **状态（2026-08-04）：** Slices 00–04 已完成并集成。用户已接受 macOS 主动 scrub marker 后 double-fork 属极少概率 task-lifecycle failure 的 residual；四个 provider adapter 已解锁，Slices 05–08 是下一并行 wave。
+- **已完成提交：** SRT bridge/boundary 为 `4360d2c6c`、`e1ace5948`；shared selection/launcher/path foundation 为 `380d6410a..259571b6d`。
 - **分支 / base：** `local/multica-dev`，base 为 `origin/main` merge-base `545afea827dea2939d6395ca3002691ef36c1f18`；implementation 起点 HEAD 为 `2e5f2dfcfbccfcb6be69dd10c47f442f1b67a0e2`。
 - **未提交状态：** `apps/web/next-env.d.ts` 是用户已有修改，与本 feature 无关；不得改写、暂存或清理它。
-- **下一 pickup：** 并行完成 [Slice 02 — daemon-local selection](slices/02-daemon-sandbox-selection.md)、[Slice 03 — runtime process launcher](slices/03-runtime-process-launcher.md) 和 [Slice 04 — task sandbox paths](slices/04-task-sandbox-paths.md)，集成后再并行推进 Slices 05–08。
+- **下一 pickup：** 从当前 HEAD 分离实现 [Slice 05 — Codex](slices/05-codex-srt-adapter.md)、[Slice 06 — Claude](slices/06-claude-srt-adapter.md)、[Slice 07 — Kimi](slices/07-kimi-srt-adapter.md) 和 [Slice 08 — Grok](slices/08-grok-srt-adapter.md)，逐个独立复审后再进入 Slice 09 daemon orchestration。
 - **已锁定：** macOS + Linux；仅 Codex、Claude Code、Kimi Code、Grok Build CLI；显式 opt-in；daemon-local config；SRT 包住 runtime leader 及全部 descendants；全读、限定写、proxy-mediated open network；失败不降级；Codex named permission profile 与 SRT 平行且互斥；依赖由用户安装。
-- **当前证据：** Slice 00 production resolver/bridge 已落地；Slice 01 的 exact TaskPaths/policy、wrapper/target env separation、macOS/Linux filesystem、实际 worktree `.git` pointer/external gitdir、network/loopback、concurrent proxy、normal/cancel/TERM/KILL/detached lifecycle、missing dependency、hostile target PATH 与 Linux bwrap capability preflight cells 均绿。macOS reparent cleanup 依赖环境 marker，不是 kernel-level complete-tree guarantee；该 residual 已显式接受，真实四-provider smoke 尚未开始。
-- **仓库级验证注记：** 当前分支的 `make test` 仍在既有 `server/internal/daemon/execenv` Codex multi-agent expectation tests 失败；Slice 01 未修改该 package。该红项保留到 feature final closeout 清理，不把它误记为本 slice 的 boundary regression。
+- **当前证据：** production resolver/bridge 与真实 macOS/Linux boundary matrix 已落地；daemon selection、四-provider process launcher 和 canonical task paths/state seed 已集成。共享层 targeted race、完整 agent、daemon/CLI、vet 与 macOS/Linux/Windows compile 均绿。macOS reparent cleanup 依赖环境 marker，不是 kernel-level complete-tree guarantee；该 residual 已显式接受，真实四-provider smoke 尚未开始。
+- **仓库级验证注记：** 完整 `pkg/agent` 需要允许既有 Pi fixture 在 `~/.multica/pi-sessions` 创建临时文件；在该测试既有权限下通过。Repository-wide `make test` / `make check` 留到 feature final closeout，不用局部 package 结果冒充全仓 verdict。
 - **警告：** SRT 是 `0.0.x` research preview；`srt --version` 不能证明 package 版本；Linux user namespace/AppArmor、SRT 默认额外写路径、loopback 分流和 PID namespace cleanup 都是前两个 slice 的 kill gates。
 - **已接受 residual：** macOS Seatbelt/SRT 没有 Linux PID namespace 等价物。继承 marker 的普通与 detached descendants 可清理；主动 scrub marker 后 double-fork 可能在 parent turn 结束后残留。用户将其视为极少概率 task failure 并接受，文档与最终 smoke 不得把它表述为内核级 complete-tree guarantee。
 
@@ -41,17 +41,38 @@ review:
     session_id: null
     initial_verdict: findings
     recheck_count: 1
+  - pass_id: srt-02-daemon-selection
+    risk: medium
+    lane: subagent
+    effort_class: standard
+    session_id: null
+    initial_verdict: findings
+    recheck_count: 1
+  - pass_id: srt-03-runtime-launcher
+    risk: high
+    lane: subagent
+    effort_class: critical
+    session_id: null
+    initial_verdict: findings
+    recheck_count: 3
+  - pass_id: srt-04-task-paths
+    risk: high
+    lane: subagent
+    effort_class: critical
+    session_id: null
+    initial_verdict: findings
+    recheck_count: 3
 ```
 
-Slice 00 修复了 actual-target readiness、取消后的 fail-closed reap、normal background cleanup、package identity ordering、ControlDir replacement、diagnostic redaction 与缺失矩阵；Slice 01 最终 verdict 为 `clean-except-known-blocker`，该 blocker 随用户 residual-risk 决策关闭。实现选择见 [choices ledger](choices.md)。
+Slices 00–01 建立 bridge 与真实边界；Slices 02–04 建立一次性 typed selection、统一 process-tree owner 与不可重定向的 task path/state seed。所有 shared-foundation review findings 均已复核关闭；Slice 01 的 macOS blocker 随用户 residual-risk 决策关闭。实现选择见 [choices ledger](choices.md)。
 
 全局 TODO：
 
 - [x] [00](slices/00-srt-installation-and-bridge-contract.md)：确定安装解析和 Node bridge transport。
 - [x] [01](slices/01-srt-boundary-conformance.md)：用真实 SRT 证明 filesystem、network、loopback 与已接受的 macOS lifecycle residual。
-- [ ] [02](slices/02-daemon-sandbox-selection.md)：落 daemon-local typed policy selection，移除旧 bool/env owner。
-- [ ] [03](slices/03-runtime-process-launcher.md)：让四个 backend 共用一个 typed runtime process launcher。
-- [ ] [04](slices/04-task-sandbox-paths.md)：统一 task HOME/temp/control/state roots 与 env ownership。
+- [x] [02](slices/02-daemon-sandbox-selection.md)：落 daemon-local typed policy selection，移除旧 bool/env owner。
+- [x] [03](slices/03-runtime-process-launcher.md)：让四个 backend 共用一个 typed runtime process launcher。
+- [x] [04](slices/04-task-sandbox-paths.md)：统一 task HOME/temp/control/state roots 与 env ownership。
 - [ ] [05](slices/05-codex-srt-adapter.md)：接入 Codex，保持 named profile 为互斥平行路径。
 - [ ] [06](slices/06-claude-srt-adapter.md)：接入 Claude Code。
 - [ ] [07](slices/07-kimi-srt-adapter.md)：接入 Kimi Code。

@@ -1,6 +1,6 @@
 # Slice 04 — Task sandbox paths
 
-**Status:** implementation complete; review follow-up pending parent integration
+**Status:** accepted and integrated
 
 **Depends on:** Slice 00 path/control requirements; can proceed in parallel with Slices 01–03
 
@@ -88,7 +88,7 @@ Provider-specific credential filenames and state env names are deliberately **no
 - `execenv` materializes deterministic sibling task roots, keeps `ControlDir` outside the writable projection, supports an exact external `local_directory` cwd, refreshes task-local data on reuse and preserves only issue state keyed by normalized profile plus workspace/agent/issue/provider identity. Preflight completes before destructive refresh.
 - Task HOME/XDG/npm/temp ownership is provider-neutral. Managed policies layer those exact task values after custom env, including `XDG_RUNTIME_DIR` and `CLAUDE_CODE_TMPDIR`, and remove case-insensitive aliases before launch; absent managed-policy selection, legacy XDG/npm/provider-temp overrides retain their prior behavior.
 - The shared state-seeding engine accepts only package-private compile-time manifests, enforces entry/node/depth/per-file/total-byte bounds on source and existing destination trees, and supports fixed writable-if-missing, writable-replace and read-only-replace behavior without shared-home symlinks. On macOS/Linux, source and destination traversal, staging, permission changes, removal and no-replace publication are fd-relative and no-follow. Publication reopens the declared root-to-parent text path before and after rename and compares every pinned inode; staging and published trees retain a complete inode/type/owner/link snapshot, so path swaps, symlink substitution and external hard links fail closed. Cleanup unlinks injected symlink or special children themselves without following them, and cleanup failures are joined into the task error rather than hidden. Platforms without the secure directory implementation reject every directory manifest, including writable-if-missing state that already exists.
-- Focused and race suites passed on macOS and the Linux NUC; Windows compile boundaries passed. A deterministic ancestor-swap regression confirms that external symlink targets retain their content and mode. Parent integration owns the final independent review.
+- Focused and race suites passed on macOS and the Linux NUC; Windows compile boundaries passed. Deterministic namespace-swap and injected-node regressions confirm fail-closed publication and cleanup without following external targets. The final independent review returned clean.
 
 ## Must stay green
 

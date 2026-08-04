@@ -40,3 +40,26 @@ An adversarial macOS child can call `setsid`, immediately exit its parent, and r
 | Choice | Evidence and rejected alternative | Audit assessment | Confidence | Consequence for later slices |
 | --- | --- | --- | --- | --- |
 | Accept deliberate macOS marker scrub plus double-fork as a very low-probability task-lifecycle failure. | Real tests prove normal, TERM/KILL, inherited-marker reparenting and detached descendants; Seatbelt lacks a Linux PID-namespace-equivalent task handle, so an adversarial child can erase the only post-reparent identity. The user explicitly accepted this residual instead of making SRT Linux-only or adding a new macOS containment primitive. | Explicit product-risk decision; no longer an implementation blocker. | High | macOS remains supported, but docs and final verification must state that cleanup is marker-based and not a kernel-level complete-tree guarantee. |
+
+## Slice 02 — Daemon selection
+
+| Choice | Evidence and rejected alternative | Audit assessment | Confidence | Consequence for later slices |
+| --- | --- | --- | --- | --- |
+| Resolve the daemon-local policy once before repo or runtime preparation, and make the resolved value carry its selection source. | Re-reading config downstream would let a task observe more than one policy owner. Treating an invalid default as absent would silently weaken an explicit operator decision. | Sound single-owner boundary. | High | Provider construction receives one immutable policy snapshot and may not infer or override it. |
+| Preserve unknown local-config fields recursively while validating the known sandbox enum strictly. | Local config is shared with newer/older fields. A typed rewrite that retained only represented fields caused unrelated data loss during review. | Necessary compatibility without adding a second selection owner. | High | Config set/clear remains safe across mixed-version local tooling. |
+
+## Slice 03 — Runtime process launcher
+
+| Choice | Evidence and rejected alternative | Audit assessment | Confidence | Consequence for later slices |
+| --- | --- | --- | --- | --- |
+| Publish a provider result only after launcher cleanup is observed, and let cleanup failure override provisional success/timeout/cancel states. | Returning before `Finish` made a task appear complete while descendants or helpers could remain. Retry markers are unsafe unless the prior runtime is positively gone. | Necessary fail-closed lifecycle rule. | High | Every SRT adapter inherits the same result/cleanup ordering and cannot add provider-local process signaling. |
+| Reserve a stable Unix process-group identity with a TERM-ignoring marker; use a suspended, kill-on-close Job Object on Windows. | Reaping a Unix leader before the final scrub exposed numeric PGID reuse. On Windows, starting before Job assignment allowed descendants to escape; leader-only kill was not positive tree cleanup. | Sound for the supported direct-launch platforms, subject to the accepted Unix scrub residual. | High | SRT and direct launch share one process seam; provider slices only choose typed termination policy. |
+| Classify task-context expiry consistently during ACP setup, not only during prompt execution. | Launcher readiness adds bounded startup work, making a task deadline observable during initialize/auth/session setup. Generic protocol failure misreported that state even when cleanup succeeded. | Correct result semantics; independent from cleanup fail-closed. | High | Kimi and Grok provider adapters must preserve this setup classification when adding SRT-specific probes. |
+
+## Slice 04 — Task paths and state seeding
+
+| Choice | Evidence and rejected alternative | Audit assessment | Confidence | Consequence for later slices |
+| --- | --- | --- | --- | --- |
+| Re-resolve the declared destination namespace and compare every root-to-parent inode before and after state publication. | An fd-pinned parent prevents escape but can still be renamed away, causing a successful write to a path the provider will never read. Pure lexical validation cannot detect that semantic drift. | Necessary path-identity guarantee. | High | Provider state preparation either publishes at the exact declared path or fails before runtime launch. |
+| Bind the complete staged/published tree by path, inode, owner, type and link count; clean injected nodes without following them and surface cleanup errors. | Root-only checks allowed hard-link or child injection races. Rejecting an injected symlink without unlinking it left poisoned state behind. | Sound bounded same-owner cleanup model. | High | Provider seed manifests remain small, compile-time and fail closed; shared runtime homes are never made writable. |
+| Apply managed environment values as a final, case-insensitive owner layer only for a selected managed policy. | A global reservation changed legacy launches, while case variants could leave two effective cache/state owners whose order depended on map iteration. | Sound compatibility and ownership split. | High | SRT and named-profile paths can pin HOME/temp/state; legacy custom environment behavior remains unchanged. |
