@@ -96,6 +96,10 @@ type ExecOptions struct {
 	// through Claude Code's --settings flag. It currently carries restrictive
 	// runtime-skill overrides only; other providers ignore it.
 	ClaudeSettingsPath string
+	// ClaudeMCPConfigPath is the daemon-owned immutable destination used for a
+	// managed Claude MCP snapshot under the external-SRT policy. Legacy Claude
+	// runs leave it empty and retain their temporary-file behavior.
+	ClaudeMCPConfigPath string
 }
 
 // runContext derives the execution context for an agent subprocess from the
@@ -216,7 +220,7 @@ type Result struct {
 // Config configures a Backend instance.
 type Config struct {
 	ExecutablePath          string            // path to CLI binary (claude, codebuddy, codex, copilot, opencode, openclaw, hermes, pi, cursor, kimi, kiro-cli, agy, qodercli, traecli, grok, qwen)
-	CLIVersion              string            // detected version paired with ExecutablePath; provider capability gates may pin an explicitly selected contract
+	CLIVersion              string            // detected version paired with ExecutablePath; selected policies may compare it to an explicit capability probe but never infer support from this string alone
 	CodexExecutableSHA256   string            // daemon-probed identity required by the managed Codex permission-profile path; empty on legacy paths
 	CodexExecutableRealPath string            // resolved executable paired with CodexExecutableSHA256; empty on legacy paths
 	Env                     map[string]string // extra environment variables
@@ -228,6 +232,9 @@ type Config struct {
 	RuntimeProcessLauncher  RuntimeProcessLauncherSelection
 	GrokRuntimePolicy       GrokRuntimePolicy
 	KimiSRTRuntimePolicy    *KimiSRTRuntimePolicy
+	// ClaudeSRTPolicy is present only when Anthropic SRT is the selected outer
+	// process boundary. Its constructor pins the supported CLI capability.
+	ClaudeSRTPolicy *ClaudeSRTPolicy
 }
 
 // New creates a Backend for the given agent type.

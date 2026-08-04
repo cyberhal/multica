@@ -13,6 +13,8 @@ import (
 
 type directRuntimeProcessLauncher struct{}
 
+func (directRuntimeProcessLauncher) directRuntimeProcessLauncher() {}
+
 // NewDirectRuntimeProcessLauncher returns the compatibility launcher used by
 // callers that have not selected a sandbox runtime.
 func NewDirectRuntimeProcessLauncher() RuntimeProcessLauncher {

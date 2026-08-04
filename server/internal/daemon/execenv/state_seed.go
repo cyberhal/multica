@@ -140,7 +140,7 @@ func validateStateSeedManifest(manifest stateSeedManifest) error {
 
 func seedRuntimeStateEntry(sourceRoot string, destination *stateSeedDestination, entry stateSeedEntry, budget, destinationBudget *stateSeedBudget) error {
 	if err := validateStateSeedAncestors(sourceRoot, entry.sourceRelative, false); err != nil {
-		if entry.optional && os.IsNotExist(err) {
+		if entry.optional && errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
 		return err

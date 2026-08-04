@@ -257,22 +257,28 @@ func TestLayerCustomEnvLegacyVersusManagedTaskEnvironment(t *testing.T) {
 		"XDG_STATE_HOME": "/managed/home/.local/state", "npm_config_cache": "/managed/home/.npm",
 		"XDG_RUNTIME_DIR": "/managed/temp",
 		"TMPDIR":          "/managed/temp", "TMP": "/managed/temp", "TEMP": "/managed/temp",
-		"CLAUDE_CODE_TMPDIR": "/managed/temp",
-		"KIMI_CODE_HOME":     "/managed/kimi",
+		"CLAUDE_CODE_TMPDIR":        "/managed/temp",
+		"CLAUDE_CONFIG_DIR":         "/managed/claude-state",
+		"IS_SANDBOX":                "1",
+		"CLAUDE_CODE_FORCE_SANDBOX": "0",
+		"KIMI_CODE_HOME":            "/managed/kimi",
 	}
 	custom := map[string]string{
-		"ANTHROPIC_API_KEY":  "kept",
-		"XDG_CACHE_HOME":     "/legacy/cache",
-		"XDG_CONFIG_HOME":    "/legacy/config",
-		"XDG_DATA_HOME":      "/legacy/data",
-		"XDG_STATE_HOME":     "/legacy/state",
-		"XDG_RUNTIME_DIR":    "/legacy/runtime",
-		"npm_config_cache":   "/legacy/npm",
-		"CLAUDE_CODE_TMPDIR": "/legacy/claude-temp",
-		"NPM_CONFIG_CACHE":   "/legacy/npm-alias",
-		"xdg_config_home":    "/legacy/config-alias",
-		"Claude_Code_TmpDir": "/legacy/claude-temp-alias",
-		"kimi_code_home":     "/legacy/kimi-alias",
+		"ANTHROPIC_API_KEY":         "kept",
+		"XDG_CACHE_HOME":            "/legacy/cache",
+		"XDG_CONFIG_HOME":           "/legacy/config",
+		"XDG_DATA_HOME":             "/legacy/data",
+		"XDG_STATE_HOME":            "/legacy/state",
+		"XDG_RUNTIME_DIR":           "/legacy/runtime",
+		"npm_config_cache":          "/legacy/npm",
+		"CLAUDE_CODE_TMPDIR":        "/legacy/claude-temp",
+		"NPM_CONFIG_CACHE":          "/legacy/npm-alias",
+		"xdg_config_home":           "/legacy/config-alias",
+		"Claude_Code_TmpDir":        "/legacy/claude-temp-alias",
+		"claude_config_dir":         "/legacy/claude-state",
+		"is_sandbox":                "0",
+		"Claude_Code_Force_Sandbox": "1",
+		"kimi_code_home":            "/legacy/kimi-alias",
 	}
 	legacy := map[string]string{}
 	layerCustomEnvAndHermesHome(legacy, custom, "", nil)
@@ -289,7 +295,10 @@ func TestLayerCustomEnvLegacyVersusManagedTaskEnvironment(t *testing.T) {
 			t.Fatalf("managed %s = %q, want %q", key, got, want)
 		}
 	}
-	for _, alias := range []string{"NPM_CONFIG_CACHE", "xdg_config_home", "Claude_Code_TmpDir", "kimi_code_home"} {
+	for _, alias := range []string{
+		"NPM_CONFIG_CACHE", "xdg_config_home", "Claude_Code_TmpDir",
+		"claude_config_dir", "is_sandbox", "Claude_Code_Force_Sandbox", "kimi_code_home",
+	} {
 		if _, ok := agentEnv[alias]; ok {
 			t.Fatalf("managed environment retained case alias %q", alias)
 		}

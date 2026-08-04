@@ -157,7 +157,7 @@ func IsManagedTaskEnvironmentKey(key string) bool {
 	switch strings.ToUpper(strings.TrimSpace(key)) {
 	case "HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
 		"XDG_RUNTIME_DIR", "NPM_CONFIG_CACHE", "TMPDIR", "TMP", "TEMP", "CLAUDE_CODE_TMPDIR",
-		"KIMI_CODE_HOME":
+		"KIMI_CODE_HOME", "CLAUDE_CONFIG_DIR", "IS_SANDBOX", "CLAUDE_CODE_FORCE_SANDBOX":
 		return true
 	default:
 		return false

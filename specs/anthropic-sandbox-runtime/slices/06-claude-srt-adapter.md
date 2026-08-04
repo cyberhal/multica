@@ -1,6 +1,6 @@
 # Slice 06 — Claude Code SRT adapter
 
-**Status:** pending
+**Status:** implemented; independent high-risk review pending integration
 
 **Depends on:** Slices 01–04
 
@@ -68,6 +68,14 @@ A fake Claude CLI emits stream-json, spawns a grandchild/MCP fixture, writes and
 ## Provisional review tier
 
 **High.** Concrete risk: Claude has broad mutable state, daemon-owned settings/MCP files and specialized process-group termination. An incomplete redirect breaks auth/resume; a broad shared-home grant breaks task isolation.
+
+## Implementation record
+
+- `execenv.PrepareClaudeTaskState` consumes canonical `sandbox.TaskPaths`, prefers the issue-persistent state root when present, and seeds only `.claude/.credentials.json` plus `.claude.json` as bounded writable-if-missing copies. Shared sources are never linked or modified; task HOME/XDG/temp, `CLAUDE_CONFIG_DIR`, `IS_SANDBOX=1` and `CLAUDE_CODE_FORCE_SANDBOX=0` are returned as one managed environment layer.
+- The daemon-owned settings document and optional managed MCP snapshot occupy separate mode-`0400` files in `ControlDir`. Selected launches add exactly one `--permission-mode bypassPermissions`, one `--settings`, an empty `--setting-sources`, and, when applicable, one strict `--mcp-config`; the backend validates the settings JSON still explicitly disables Claude's native sandbox before launch.
+- `ProbeClaudeSRTCapability` admits only the verified Claude Code `2.1.212` generation. It verifies bypass/settings/source/MCP/background controls without account access or prompt submission, hashes the resolved executable before and after the probe, and rejects executable drift before launch.
+- SRT mode rejects fixed or custom permission, settings, MCP, native-sandbox, top-level background/remote-control/tmux/worktree arguments rather than silently filtering them. It also requires a selected non-direct launcher. Legacy mode retains the existing argv, settings inheritance and temporary MCP behavior.
+- Fake-CLI tests cover capability drift, exact argv/env ownership, immutable MCP publication, state copy/refresh isolation, selected-launcher success with a descendant write, competing arguments and all pre-prompt failure paths. The focused slice gate, complete affected-package suites, complete Claude regression suite, focused race gate, vet, and Linux/Windows cross-compiles passed. The credential-requiring real Claude task smoke remains correctly assigned to Slice 09.
 
 ## Decisions delegated to the implementer
 

@@ -31,13 +31,24 @@ func cleanRuntimeSkillKey(key string) (string, bool) {
 
 func prepareClaudeSkillSettings(envRoot string, disabled []RuntimeSkillRefForEnv, workspaceSkills []SkillContextForEnv) (string, error) {
 	path := filepath.Join(envRoot, claudeRuntimeSkillSettingsFile)
-	if len(disabled) == 0 {
+	payload, managed := claudeSkillSettingsPayload(disabled, workspaceSkills)
+	if !managed {
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			return "", err
 		}
 		return "", nil
 	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		return "", err
+	}
+	return path, nil
+}
 
+func claudeSkillSettingsPayload(disabled []RuntimeSkillRefForEnv, workspaceSkills []SkillContextForEnv) (map[string]any, bool) {
 	overrides := make(map[string]string)
 	deny := make([]string, 0, len(disabled)*2)
 	seenDeny := make(map[string]struct{}, len(disabled)*2)
@@ -72,10 +83,7 @@ func prepareClaudeSkillSettings(envRoot string, disabled []RuntimeSkillRefForEnv
 		addDeny("Skill(" + invocationName + " *)")
 	}
 	if len(overrides) == 0 && len(deny) == 0 {
-		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-			return "", err
-		}
-		return "", nil
+		return nil, false
 	}
 	payload := map[string]any{
 		"skillOverrides": overrides,
@@ -83,14 +91,7 @@ func prepareClaudeSkillSettings(envRoot string, disabled []RuntimeSkillRefForEnv
 			"deny": deny,
 		},
 	}
-	data, err := json.Marshal(payload)
-	if err != nil {
-		return "", err
-	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		return "", err
-	}
-	return path, nil
+	return payload, true
 }
 
 func ensureCodexDisabledSkillsConfig(configPath, codexHome string, disabled []RuntimeSkillRefForEnv, workspaceSkills []SkillContextForEnv) error {

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -36,18 +37,33 @@ type claudeBackend struct {
 
 func (b *claudeBackend) Execute(ctx context.Context, prompt string, opts ExecOptions) (session *Session, retErr error) {
 	execPath := b.cfg.ExecutablePath
-	if execPath == "" {
-		execPath = "claude"
-	}
-	resolvedExecPath, err := exec.LookPath(execPath)
-	if err != nil {
-		return nil, fmt.Errorf("claude executable not found at %q: %w", execPath, err)
+	var resolvedExecPath string
+	var err error
+	if b.cfg.ClaudeSRTPolicy != nil {
+		resolvedExecPath, err = b.cfg.ClaudeSRTPolicy.validate(b.cfg, opts)
+		if err != nil {
+			return nil, err
+		}
+		execPath = resolvedExecPath
+	} else {
+		if execPath == "" {
+			execPath = "claude"
+		}
+		resolvedExecPath, err = exec.LookPath(execPath)
+		if err != nil {
+			return nil, fmt.Errorf("claude executable not found at %q: %w", execPath, err)
+		}
 	}
 
 	timeout := opts.Timeout
 	runCtx, cancel := runContext(ctx, timeout)
 
 	args := buildClaudeArgs(opts, b.cfg.Logger)
+	if b.cfg.ClaudeSRTPolicy != nil {
+		// Load only the daemon-owned --settings document. This prevents project
+		// or local settings from re-enabling Claude's native OS sandbox.
+		args = append(args, "--setting-sources", "")
+	}
 
 	// If the caller provided an MCP config, write it to a temp file and pass
 	// --mcp-config <path> so the agent uses a controlled set of MCP servers
@@ -55,13 +71,21 @@ func (b *claudeBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 	var mcpConfigPath string
 	var mcpFileCleanup func() // non-nil while this function owns the temp file
 	if hasManagedMcpConfig(opts.McpConfig) {
-		path, err := writeMcpConfigToTemp(opts.McpConfig)
-		if err != nil {
-			cancel()
-			return nil, err
+		if b.cfg.ClaudeSRTPolicy != nil {
+			if err := writeClaudeMCPConfigAt(opts.McpConfig, opts.ClaudeMCPConfigPath); err != nil {
+				cancel()
+				return nil, err
+			}
+			mcpConfigPath = opts.ClaudeMCPConfigPath
+		} else {
+			path, err := writeMcpConfigToTemp(opts.McpConfig)
+			if err != nil {
+				cancel()
+				return nil, err
+			}
+			mcpConfigPath = path
+			mcpFileCleanup = func() { cleanupMcpConfigTemp(mcpConfigPath) }
 		}
-		mcpConfigPath = path
-		mcpFileCleanup = func() { cleanupMcpConfigTemp(mcpConfigPath) }
 		args = append(args, "--mcp-config", mcpConfigPath)
 	}
 	// Clean up the temp file if we return before the goroutine takes ownership.
@@ -1029,6 +1053,27 @@ func writeMcpConfigToTemp(raw json.RawMessage) (string, error) {
 		return "", fmt.Errorf("write mcp config temp file: %w", err)
 	}
 	return path, nil
+}
+
+func writeClaudeMCPConfigAt(raw json.RawMessage, path string) error {
+	var document map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &document); err != nil {
+		return fmt.Errorf("parse managed Claude MCP config: %w", err)
+	}
+	data, err := hardenBrowserMcpConfig(raw, filepath.Dir(path))
+	if err != nil {
+		return fmt.Errorf("harden managed Claude MCP config: %w", err)
+	}
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o400)
+	if err != nil {
+		return fmt.Errorf("create managed Claude MCP config: %w", err)
+	}
+	_, writeErr := file.Write(data)
+	closeErr := file.Close()
+	if err := errors.Join(writeErr, closeErr); err != nil {
+		return fmt.Errorf("write managed Claude MCP config: %w", err)
+	}
+	return nil
 }
 
 func cleanupMcpConfigTemp(path string) {

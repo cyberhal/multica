@@ -256,6 +256,7 @@ daemon SandboxPolicySet ── resolves once per task
 - **F11 — The supported package has no exports map.** 实装的 `0.0.67` package 用 `type=module`、`main=./dist/index.js` 和 `dist/index.js` 具名导出暴露 library API，但 `package.json` 没有 `exports` 字段；resolver 验证真实 module contract，不能要求不存在的 exports map。
 - **F12 — POSIX proxy env is part of the wrapped command.** `wrapWithSandboxArgv` 在 macOS/Linux 将 proxy/TMPDIR/`NO_PROXY` 烘进 shell command，而不是只放在返回的 `env`；host-loopback split 因此必须在最内层、同一 audited quoting path 中覆盖 `NO_PROXY`。同时 SRT mux socket 位于 `CLAUDE_CODE_TMPDIR`，macOS 的 Unix socket path limit 要求 daemon 创建短路径 task temp，不能直接复用深层 worktree temp。
 - **F13 — Linux conformance host is capable.** NUC 是 x86_64 Arch Linux，Node、bwrap、socat、rg、unprivileged user/PID/network namespaces 与 seccomp capability probes 已绿，且无 AppArmor userns 限制。Slice 01 使用 exact `0.0.67` package 的临时副本完成真实矩阵；`/private/tmp/claude` 通过一次性外层 user/mount namespace 物化，避免用 `ENOENT` 冒充 deny 成功，未修改宿主 root filesystem。
+- **F14 — Claude Code 2.1.212 has the required external-boundary controls.** 实装 generation 暴露 `CLAUDE_CONFIG_DIR`、`--permission-mode bypassPermissions`、`--settings`、`--setting-sources`、`--mcp-config`、`--strict-mcp-config` 与 top-level `--bg/--background`。`CLAUDE_CONFIG_DIR` 接管 `.claude.json` 和 Claude mutable state；SRT adapter 另以 daemon-owned settings 的 `sandbox.enabled=false` 和 `CLAUDE_CODE_FORCE_SANDBOX=0` 关闭 runtime-native OS sandbox，同时保留普通 tool/subagent 能力。默认测试以 fake CLI pin 此 capability contract；credential-requiring real smoke 留在 Slice 09。
 
 ## 6. Slice graph
 

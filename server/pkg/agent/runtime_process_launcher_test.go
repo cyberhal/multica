@@ -31,6 +31,30 @@ func TestSelectRuntimeProcessLauncherRejectsNil(t *testing.T) {
 	}
 }
 
+func TestSelectExternalSandboxRuntimeProcessLauncherIsExplicit(t *testing.T) {
+	if _, err := SelectExternalSandboxRuntimeProcessLauncher(nil); err == nil || !strings.Contains(err.Error(), "nil") {
+		t.Fatalf("nil external-sandbox selection error = %v", err)
+	}
+	if _, err := SelectExternalSandboxRuntimeProcessLauncher(NewDirectRuntimeProcessLauncher()); err == nil || !strings.Contains(err.Error(), "direct") {
+		t.Fatalf("direct external-sandbox selection error = %v", err)
+	}
+	launcher := &captureRuntimeProcessLauncher{}
+	selection, err := SelectExternalSandboxRuntimeProcessLauncher(launcher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !selection.externalSandboxSelected() || selection.resolve() != launcher {
+		t.Fatalf("external-sandbox selection = %#v, want explicit selected launcher", selection)
+	}
+	generic, err := SelectRuntimeProcessLauncher(launcher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if generic.externalSandboxSelected() {
+		t.Fatal("generic selected launcher was promoted to an external sandbox")
+	}
+}
+
 func TestDirectRuntimeProcessLauncherStdioAndFinish(t *testing.T) {
 	launcher := NewDirectRuntimeProcessLauncher()
 	process, err := launcher.Prepare(context.Background(), RuntimeProcessSpec{
