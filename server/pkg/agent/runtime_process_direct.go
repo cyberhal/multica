@@ -124,11 +124,11 @@ func (p *directRuntimeProcess) Start(ctx context.Context) error {
 		p.mu.Unlock()
 		return errors.New("direct process Start called more than once")
 	}
+	p.startCalled = true
 	if err := ctx.Err(); err != nil {
 		p.mu.Unlock()
 		return err
 	}
-	p.startCalled = true
 	p.mu.Unlock()
 	if err := p.owner.Start(ctx, p.cmd); err != nil {
 		return fmt.Errorf("start direct process: %w", err)

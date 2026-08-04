@@ -101,13 +101,46 @@ func (o *windowsDirectProcessOwner) Start(ctx context.Context, cmd *exec.Cmd) er
 }
 
 func (o *windowsDirectProcessOwner) failStartedProcess(cmd *exec.Cmd, cause error) error {
+	const cleanupTimeout = 5 * time.Second
+	const reapTimeout = cleanupTimeout + time.Second
+	cleanupDone := make(chan error, 1)
+	go func() {
+		cleanupDone <- o.Cleanup(cleanupTimeout)
+	}()
+
+	// Job termination is already in flight before this leader-only fallback.
+	// The fallback still matters when failure happened before Job assignment.
 	killErr := cmd.Process.Kill()
-	waitErr := cmd.Wait()
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- cmd.Wait()
+	}()
+
+	deadline := time.NewTimer(reapTimeout)
+	defer deadline.Stop()
+	var cleanupErr, waitErr error
+	for cleanupDone != nil || waitDone != nil {
+		select {
+		case cleanupErr = <-cleanupDone:
+			cleanupDone = nil
+		case waitErr = <-waitDone:
+			waitDone = nil
+		case <-deadline.C:
+			var timeoutErr error
+			if cleanupDone != nil {
+				timeoutErr = errors.Join(timeoutErr, fmt.Errorf("clean failed runtime Job Object within %s", reapTimeout))
+			}
+			if waitDone != nil {
+				timeoutErr = errors.Join(timeoutErr, fmt.Errorf("reap failed runtime leader within %s", reapTimeout))
+			}
+			return errors.Join(cause, killErr, cleanupErr, waitErr, timeoutErr)
+		}
+	}
 	var exitErr *exec.ExitError
 	if errors.As(waitErr, &exitErr) {
 		waitErr = nil
 	}
-	return errors.Join(cause, killErr, waitErr, o.Cleanup(0))
+	return errors.Join(cause, killErr, cleanupErr, waitErr)
 }
 
 func resumeWindowsProcessThreads(pid uint32) error {

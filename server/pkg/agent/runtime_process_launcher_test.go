@@ -90,6 +90,34 @@ func TestDirectRuntimeProcessLauncherStdioAndFinish(t *testing.T) {
 	}
 }
 
+func TestDirectRuntimeProcessCancelledStartConsumesCall(t *testing.T) {
+	launcher := NewDirectRuntimeProcessLauncher()
+	process, err := launcher.Prepare(context.Background(), RuntimeProcessSpec{
+		Executable: "must-not-start",
+		Termination: TerminationPolicy{
+			Mode:      TerminationImmediateTreeKill,
+			WaitDelay: time.Second,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := process.Start(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("first Start() error = %v, want context.Canceled", err)
+	}
+	if err := process.Start(context.Background()); err == nil || !strings.Contains(err.Error(), "more than once") {
+		t.Fatalf("second Start() error = %v, want once-only rejection", err)
+	}
+	if err := process.SetStderr(io.Discard); err == nil || !strings.Contains(err.Error(), "before Start") {
+		t.Fatalf("SetStderr() after consumed Start error = %v", err)
+	}
+	if err := process.Finish(); err != nil {
+		t.Fatalf("Finish() after cancelled Start = %v", err)
+	}
+}
+
 func TestProviderRuntimeLaunchSpecsUseSelectedLauncher(t *testing.T) {
 	executableName, resolvedExecutable := installCaptureExecutable(t)
 	startErr := errors.New("capture start stopped launch")

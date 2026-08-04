@@ -122,3 +122,10 @@ coverage for lifecycle/provider identity paths, `go vet` for agent and SRT,
 the complete SRT package, and a Windows amd64 test-binary cross-compile on
 macOS. The same focused, complete agent+SRT, and race paths passed on the NUC
 Linux host, including the real marker-led normal-exit descendant regression.
+
+A final error-path recheck tightened two state-machine guarantees. Calling
+`Start` consumes its once-only right before inspecting a cancelled context, so
+a cancelled first call can never be retried into a real launch. A Windows
+post-`CreateProcess` setup failure now starts Job Object cleanup before the
+leader-only kill fallback and bounds `cmd.Wait`; Job cleanup, kill, reap and
+timeout errors are joined rather than allowing an unbounded failed-start hang.
