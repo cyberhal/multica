@@ -129,3 +129,11 @@ a cancelled first call can never be retried into a real launch. A Windows
 post-`CreateProcess` setup failure now starts Job Object cleanup before the
 leader-only kill fallback and bounds `cmd.Wait`; Job cleanup, kill, reap and
 timeout errors are joined rather than allowing an unbounded failed-start hang.
+
+Integrated race coverage also exposed that Grok could exhaust the task context
+during ACP initialize and report a generic protocol failure before reaching
+`session/prompt`. Grok and the structurally identical Kimi setup requests now
+map task deadline/cancellation to `timeout`/`aborted` at initialize,
+authentication, session create/load/resume and model selection. Non-context
+protocol failures remain `failed`, and launcher cleanup failure still upgrades
+any provisional status to `failed` before the result is published.

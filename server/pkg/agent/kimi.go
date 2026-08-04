@@ -212,8 +212,7 @@ func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 			"clientCapabilities": map[string]any{},
 		})
 		if err != nil {
-			finalStatus = "failed"
-			finalError = fmt.Sprintf("kimi initialize failed: %v", err)
+			finalStatus, finalError = classifyACPSetupFailure("kimi", timeout, runCtx.Err(), err, fmt.Sprintf("kimi initialize failed: %v", err))
 			sendResult(Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()})
 			return
 		}
@@ -241,8 +240,7 @@ func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 				"mcpServers": mcpServers,
 			})
 			if err != nil {
-				finalStatus = "failed"
-				finalError = fmt.Sprintf("kimi session/resume failed: %v", err)
+				finalStatus, finalError = classifyACPSetupFailure("kimi", timeout, runCtx.Err(), err, fmt.Sprintf("kimi session/resume failed: %v", err))
 				sendResult(Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()})
 				return
 			}
@@ -261,8 +259,7 @@ func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 				"mcpServers": mcpServers,
 			})
 			if err != nil {
-				finalStatus = "failed"
-				finalError = fmt.Sprintf("kimi session/new failed: %v", err)
+				finalStatus, finalError = classifyACPSetupFailure("kimi", timeout, runCtx.Err(), err, fmt.Sprintf("kimi session/new failed: %v", err))
 				sendResult(Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()})
 				return
 			}
@@ -294,8 +291,7 @@ func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 				"modelId":   opts.Model,
 			}); err != nil {
 				b.cfg.Logger.Warn("kimi set_session_model failed", "error", err, "requested_model", opts.Model)
-				finalStatus = "failed"
-				finalError = fmt.Sprintf("kimi could not switch to model %q: %v", opts.Model, err)
+				finalStatus, finalError = classifyACPSetupFailure("kimi", timeout, runCtx.Err(), err, fmt.Sprintf("kimi could not switch to model %q: %v", opts.Model, err))
 				if opts.ResumeSessionID != "" && isACPSessionNotFound(err) {
 					// On a resumed session with a model override, the dead
 					// session surfaces here instead of at session/prompt.

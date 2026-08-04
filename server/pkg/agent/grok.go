@@ -300,8 +300,7 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 			"clientCapabilities": map[string]any{},
 		})
 		if err != nil {
-			finalStatus = "failed"
-			finalError = fmt.Sprintf("grok initialize failed: %v", err)
+			finalStatus, finalError = classifyACPSetupFailure("grok", timeout, runCtx.Err(), err, fmt.Sprintf("grok initialize failed: %v", err))
 			sendResult(Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()})
 			return
 		}
@@ -317,8 +316,7 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 		// Ref: https://docs.x.ai/build/cli/headless-scripting
 		methodID, err := selectGrokAuthMethod(extractACPAuthMethods(initResult), envHasNonEmpty(childEnv, "XAI_API_KEY"))
 		if err != nil {
-			finalStatus = "failed"
-			finalError = fmt.Sprintf("grok authentication setup failed: %v", err)
+			finalStatus, finalError = classifyACPSetupFailure("grok", timeout, runCtx.Err(), err, fmt.Sprintf("grok authentication setup failed: %v", err))
 			sendResult(Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()})
 			return
 		}
@@ -326,8 +324,7 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 			"methodId": methodID,
 			"_meta":    map[string]any{"headless": true},
 		}); err != nil {
-			finalStatus = "failed"
-			finalError = fmt.Sprintf("grok authenticate (%s) failed: %v", methodID, err)
+			finalStatus, finalError = classifyACPSetupFailure("grok", timeout, runCtx.Err(), err, fmt.Sprintf("grok authenticate (%s) failed: %v", methodID, err))
 			sendResult(Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()})
 			return
 		}
@@ -349,8 +346,7 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 				"mcpServers": mcpServers,
 			})
 			if err != nil {
-				finalStatus = "failed"
-				finalError = fmt.Sprintf("grok session/load failed: %v", err)
+				finalStatus, finalError = classifyACPSetupFailure("grok", timeout, runCtx.Err(), err, fmt.Sprintf("grok session/load failed: %v", err))
 				sendResult(Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()})
 				return
 			}
@@ -372,8 +368,7 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 				"mcpServers": mcpServers,
 			})
 			if err != nil {
-				finalStatus = "failed"
-				finalError = fmt.Sprintf("grok session/new failed: %v", err)
+				finalStatus, finalError = classifyACPSetupFailure("grok", timeout, runCtx.Err(), err, fmt.Sprintf("grok session/new failed: %v", err))
 				sendResult(Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()})
 				return
 			}
@@ -400,8 +395,7 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 				"modelId":   opts.Model,
 			}); err != nil {
 				b.cfg.Logger.Warn("grok set_session_model failed", "error", err, "requested_model", opts.Model)
-				finalStatus = "failed"
-				finalError = fmt.Sprintf("grok could not switch to model %q: %v", opts.Model, err)
+				finalStatus, finalError = classifyACPSetupFailure("grok", timeout, runCtx.Err(), err, fmt.Sprintf("grok could not switch to model %q: %v", opts.Model, err))
 				if opts.ResumeSessionID != "" && isACPSessionNotFound(err) {
 					b.cfg.Logger.Warn("resumed session not found at set_model time; clearing session id so the daemon retries fresh",
 						"backend", "grok",
