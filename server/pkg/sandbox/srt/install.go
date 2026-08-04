@@ -531,10 +531,12 @@ const loaded = await import(moduleURL);
 const manager = loaded.SandboxManager;
 const required = ["initialize", "wrapWithSandboxArgv", "checkDependencies", "cleanupAfterCommand", "reset"];
 if (!manager || required.some((name) => typeof manager[name] !== "function")) {
-  throw new Error("dist/index.js does not export the required SandboxManager API");
+  process.stdout.write(JSON.stringify({probeError: "missing-sandbox-manager-api"}));
+  process.exit(0);
 }
 if (!loaded.SandboxRuntimeConfigSchema || typeof loaded.SandboxRuntimeConfigSchema.parse !== "function") {
-  throw new Error("dist/index.js does not export SandboxRuntimeConfigSchema.parse");
+  process.stdout.write(JSON.stringify({probeError: "missing-config-schema-api"}));
+  process.exit(0);
 }
 const dependencies = await manager.checkDependencies();
 process.stdout.write(JSON.stringify({errors: dependencies?.errors ?? [], warnings: dependencies?.warnings ?? []}));
@@ -542,39 +544,45 @@ process.stdout.write(JSON.stringify({errors: dependencies?.errors ?? [], warning
 
 func probeModule(ctx context.Context, nodePath, moduleURL, pathEnv string) error {
 	cmd := exec.CommandContext(ctx, nodePath, "--input-type=module", "--eval", moduleProbe, moduleURL)
-	cmd.Env = sanitizeProbeEnvironment(os.Environ(), pathEnv)
-	stdout, stderr, err := boundedOutput(cmd, probeOutputLimit)
+	cmd.Env = sanitizeProbeEnvironment(pathEnv)
+	stdout, _, err := boundedOutput(cmd, probeOutputLimit)
 	if err != nil {
-		message := strings.TrimSpace(string(stderr))
-		if message == "" {
-			return fmt.Errorf("import/checkDependencies probe failed: %w", err)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("import/checkDependencies probe timed out or was canceled: %w", ctxErr)
 		}
-		return fmt.Errorf("import/checkDependencies probe failed: %w: %s", err, message)
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return errors.New("import/checkDependencies probe exited unsuccessfully")
+		}
+		return errors.New("import/checkDependencies probe could not start")
 	}
 	var result struct {
-		Errors   []string `json:"errors"`
-		Warnings []string `json:"warnings"`
+		ProbeError string   `json:"probeError"`
+		Errors     []string `json:"errors"`
+		Warnings   []string `json:"warnings"`
 	}
 	if err := json.Unmarshal(stdout, &result); err != nil {
-		return fmt.Errorf("module probe returned invalid JSON: %w", err)
+		return errors.New("module probe returned invalid JSON")
+	}
+	switch result.ProbeError {
+	case "":
+	case "missing-sandbox-manager-api":
+		return errors.New("dist/index.js does not export the required SandboxManager API")
+	case "missing-config-schema-api":
+		return errors.New("dist/index.js does not export SandboxRuntimeConfigSchema.parse")
+	default:
+		return errors.New("module probe returned an unknown failure class")
 	}
 	if len(result.Errors) > 0 {
-		return fmt.Errorf("SRT dependency check failed: %s", strings.Join(result.Errors, "; "))
+		return fmt.Errorf("SRT dependency check failed (%d reported errors)", len(result.Errors))
 	}
 	return nil
 }
 
-func sanitizeProbeEnvironment(env []string, pathEnv string) []string {
-	clean := make([]string, 0, len(env)+1)
-	for _, entry := range env {
-		name, _, ok := strings.Cut(entry, "=")
-		if !ok || name == "SRT_DEBUG" || name == "PATH" {
-			continue
-		}
-		clean = append(clean, entry)
-	}
-	clean = append(clean, "PATH="+pathEnv)
-	return clean
+func sanitizeProbeEnvironment(pathEnv string) []string {
+	// The package probe only needs executable discovery. Do not expose daemon
+	// credentials, proxy settings, home paths, or task metadata to imported JS.
+	return []string{"PATH=" + pathEnv}
 }
 
 func boundedOutput(cmd *exec.Cmd, limit int64) (stdout, stderr []byte, err error) {

@@ -2471,23 +2471,42 @@ func acpTruncateError(msg string) string {
 // because session/prompt still ends with stopReason=end_turn — see
 // GitHub multica#1952.
 func promoteACPResultOnProviderError(finalStatus, finalError, finalOutput string, sniffer *acpProviderErrorSniffer) (string, string) {
+	return promoteACPResultOnProviderErrorWithDisclosure(finalStatus, finalError, finalOutput, sniffer, true)
+}
+
+// promoteACPResultOnProviderErrorSuppressed preserves the same failure
+// classification while replacing provider-controlled detail with a stable
+// message. External-sandbox children may echo secrets or prompt content on
+// stderr, so their raw diagnostics must remain process-local.
+func promoteACPResultOnProviderErrorSuppressed(finalStatus, finalError, finalOutput string, sniffer *acpProviderErrorSniffer) (string, string) {
+	return promoteACPResultOnProviderErrorWithDisclosure(finalStatus, finalError, finalOutput, sniffer, false)
+}
+
+func promoteACPResultOnProviderErrorWithDisclosure(finalStatus, finalError, finalOutput string, sniffer *acpProviderErrorSniffer, disclose bool) (string, string) {
 	if finalStatus != "completed" {
 		return finalStatus, finalError
 	}
 	if msg := sniffer.terminalMessage(); msg != "" {
-		return "failed", msg
+		return "failed", acpProviderErrorDiagnostic(sniffer.provider, msg, disclose)
 	}
 	if acpAgentOutputTerminalRe.MatchString(finalOutput) {
 		msg := sniffer.message()
 		if msg == "" {
 			msg = sniffer.provider + " provider error: " + acpAgentOutputTerminalRe.FindString(finalOutput)
 		}
-		return "failed", msg
+		return "failed", acpProviderErrorDiagnostic(sniffer.provider, msg, disclose)
 	}
 	if finalOutput == "" {
 		if msg := sniffer.message(); msg != "" {
-			return "failed", msg
+			return "failed", acpProviderErrorDiagnostic(sniffer.provider, msg, disclose)
 		}
 	}
 	return finalStatus, finalError
+}
+
+func acpProviderErrorDiagnostic(provider, detail string, disclose bool) string {
+	if disclose {
+		return detail
+	}
+	return provider + " provider error: details suppressed by external sandbox policy"
 }

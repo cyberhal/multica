@@ -137,7 +137,8 @@ func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 		}
 	}
 
-	stderrSink := io.MultiWriter(newLogWriter(b.cfg.Logger, "[kimi:stderr] "), providerErr)
+	externalSandbox := b.cfg.KimiSRTRuntimePolicy != nil
+	stderrSink := newACPProviderStderrSink(b.cfg.Logger, "[kimi:stderr] ", providerErr, externalSandbox)
 	stderrDone := make(chan struct{})
 	go func() {
 		defer close(stderrDone)
@@ -432,7 +433,11 @@ func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 		// "completed". It reads the full text stream, not the
 		// deliverable, so a give-up turn that lands before a tool call
 		// stays visible.
-		finalStatus, finalError = promoteACPResultOnProviderError(finalStatus, finalError, providerErrorOutput, providerErr)
+		if externalSandbox {
+			finalStatus, finalError = promoteACPResultOnProviderErrorSuppressed(finalStatus, finalError, providerErrorOutput, providerErr)
+		} else {
+			finalStatus, finalError = promoteACPResultOnProviderError(finalStatus, finalError, providerErrorOutput, providerErr)
+		}
 
 		c.usageMu.Lock()
 		u := c.usage

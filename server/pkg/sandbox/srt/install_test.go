@@ -236,6 +236,90 @@ export const SandboxRuntimeConfigSchema = {parse: (value) => value};
 	}
 }
 
+func TestModuleProbeEnvironmentAndFailuresDoNotDiscloseDaemonState(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Anthropic SRT is intentionally unsupported on Windows")
+	}
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("repository test environment does not provide Node.js")
+	}
+
+	const (
+		secretName  = "MULTICA_SRT_PROBE_CANARY"
+		secretValue = "tok_probe_canary"
+		queryCanary = "query_probe_canary"
+		pathCanary  = "/arbitrary/private/probe-canary.txt"
+	)
+	t.Setenv(secretName, secretValue)
+	probePath := t.TempDir()
+
+	writeModule := func(t *testing.T, body string) string {
+		t.Helper()
+		modulePath := filepath.Join(t.TempDir(), "index.mjs")
+		if err := os.WriteFile(modulePath, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return (&url.URL{Scheme: "file", Path: filepath.ToSlash(modulePath)}).String()
+	}
+
+	t.Run("strict environment allowlist", func(t *testing.T) {
+		moduleURL := writeModule(t, `
+export const SandboxManager = {
+  initialize: async () => {},
+  wrapWithSandboxArgv: async () => ({argv: [], env: {}}),
+  checkDependencies: () => process.env.MULTICA_SRT_PROBE_CANARY
+    ? {errors: ['daemon environment leaked'], warnings: []}
+    : {errors: [], warnings: []},
+  cleanupAfterCommand: () => {},
+  reset: async () => {},
+};
+export const SandboxRuntimeConfigSchema = {parse: (value) => value};
+`)
+		if err := probeModule(context.Background(), nodePath, moduleURL, probePath); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	for _, test := range []struct {
+		name string
+		body string
+	}{
+		{
+			name: "stderr",
+			body: `
+process.stderr.write('prompt=do-not-disclose token=` + secretValue + ` https://example.test/api?secret=` + queryCanary + ` ` + pathCanary + `');
+throw new Error('probe failed');
+`,
+		},
+		{
+			name: "dependency detail",
+			body: `
+export const SandboxManager = {
+  initialize: async () => {},
+  wrapWithSandboxArgv: async () => ({argv: [], env: {}}),
+  checkDependencies: () => ({errors: ['prompt=do-not-disclose token=` + secretValue + ` https://example.test/api?secret=` + queryCanary + ` ` + pathCanary + `'], warnings: []}),
+  cleanupAfterCommand: () => {},
+  reset: async () => {},
+};
+export const SandboxRuntimeConfigSchema = {parse: (value) => value};
+`,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			err := probeModule(context.Background(), nodePath, writeModule(t, test.body), probePath)
+			if err == nil {
+				t.Fatal("probeModule() unexpectedly succeeded")
+			}
+			for _, disclosed := range []string{"do-not-disclose", secretValue, queryCanary, pathCanary} {
+				if strings.Contains(err.Error(), disclosed) {
+					t.Errorf("probe error disclosed %q: %q", disclosed, err)
+				}
+			}
+		})
+	}
+}
+
 func TestInstallationRevalidateRejectsNodeIdentityDrift(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Anthropic SRT is intentionally unsupported on Windows")

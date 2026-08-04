@@ -228,7 +228,8 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 		}
 	}
 
-	stderrSink := io.MultiWriter(newLogWriter(b.cfg.Logger, "[grok:stderr] "), providerErr)
+	externalSandbox := b.cfg.GrokRuntimePolicy.externalSRT()
+	stderrSink := newACPProviderStderrSink(b.cfg.Logger, "[grok:stderr] ", providerErr, externalSandbox)
 	stderrDone := make(chan struct{})
 	go func() {
 		defer close(stderrDone)
@@ -555,7 +556,11 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 		// terminal upstream-LLM failure (auth / rate-limit / HTTP 4xx). It reads
 		// the full text stream, not the deliverable, so a give-up turn that
 		// lands before a tool call stays visible.
-		finalStatus, finalError = promoteACPResultOnProviderError(finalStatus, finalError, providerErrorOutput, providerErr)
+		if externalSandbox {
+			finalStatus, finalError = promoteACPResultOnProviderErrorSuppressed(finalStatus, finalError, providerErrorOutput, providerErr)
+		} else {
+			finalStatus, finalError = promoteACPResultOnProviderError(finalStatus, finalError, providerErrorOutput, providerErr)
+		}
 
 		c.usageMu.Lock()
 		u := c.usage

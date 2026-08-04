@@ -2,6 +2,7 @@ package agent
 
 import (
 	"io"
+	"log/slog"
 	"regexp"
 	"strings"
 	"sync"
@@ -24,8 +25,9 @@ var (
 
 // sanitizeAgentDiagnostic removes terminal control characters, common secret
 // shapes, and local home-directory details before a child-process diagnostic is
-// persisted in Result.Error. stderr is still forwarded to the local daemon log;
-// this helper protects the task row and user-visible failure comment.
+// persisted in Result.Error. Legacy runtimes still forward stderr to the local
+// daemon log. External-sandbox runtimes suppress it at the writer boundary too,
+// because the child may echo prompts, credentials, URLs, or arbitrary paths.
 func sanitizeAgentDiagnostic(value string) string {
 	value = strings.Map(func(r rune) rune {
 		if r < 0x20 && r != '\n' && r != '\t' {
@@ -63,6 +65,17 @@ func newStderrTail(inner io.Writer, max int) *stderrTail {
 		max = agentStderrTailBytes
 	}
 	return &stderrTail{inner: inner, max: max}
+}
+
+// newRuntimeStderrTail captures stderr for in-memory protocol classification.
+// External-sandbox runtimes deliberately discard the forwarded copy so an
+// untrusted CLI diagnostic cannot cross into daemon logs.
+func newRuntimeStderrTail(logger *slog.Logger, prefix string, externalSandbox bool, max int) *stderrTail {
+	inner := io.Writer(io.Discard)
+	if !externalSandbox {
+		inner = newLogWriter(logger, prefix)
+	}
+	return newStderrTail(inner, max)
 }
 
 func (s *stderrTail) Write(p []byte) (int, error) {
@@ -106,4 +119,26 @@ func withAgentStderr(msg, label, tail string) string {
 		return msg
 	}
 	return msg + "; " + label + " stderr: " + tail
+}
+
+// withRuntimeStderr preserves legacy diagnostic detail, while external
+// sandboxes expose only the fact that stderr existed. The captured bytes remain
+// available in memory to provider-specific recovery and classification logic.
+func withRuntimeStderr(msg, label string, stderr *stderrTail, externalSandbox bool) string {
+	if externalSandbox {
+		if stderr.TotalBytes() == 0 {
+			return msg
+		}
+		return msg + "; " + label + " stderr details suppressed by external sandbox policy"
+	}
+	return withAgentStderr(msg, label, stderr.Tail())
+}
+
+// newACPProviderStderrSink retains stderr for terminal-error classification but
+// suppresses the daemon-log copy when the runtime is externally sandboxed.
+func newACPProviderStderrSink(logger *slog.Logger, prefix string, classifier io.Writer, externalSandbox bool) io.Writer {
+	if externalSandbox {
+		return classifier
+	}
+	return io.MultiWriter(newLogWriter(logger, prefix), classifier)
 }

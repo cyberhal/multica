@@ -168,12 +168,11 @@ func (b *claudeBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 	}
 	var closeStdinOnce sync.Once
 	closeStdin := func() { closeStdinOnce.Do(func() { _ = stdin.Close() }) }
-	// Capture stderr into both the daemon log (as before) and a bounded tail
-	// buffer so we can include the last few KB in Result.Error when claude
-	// exits unexpectedly. Without the tail, an exit-code-only failure looks
-	// like "claude exited with error: exit status 3" — which is useless for
-	// root-causing V8 aborts, Bun panics, or any other CLI-side crash.
-	stderrBuf := newStderrTail(newLogWriter(b.cfg.Logger, "[claude:stderr] "), agentStderrTailBytes)
+	// Keep a bounded stderr tail for resume and failure classification. External
+	// SRT runs never forward the raw bytes to daemon logs or Result.Error because
+	// a child diagnostic may echo prompts, credentials, URLs, or arbitrary paths.
+	externalSandbox := b.cfg.ClaudeSRTPolicy != nil
+	stderrBuf := newRuntimeStderrTail(b.cfg.Logger, "[claude:stderr] ", externalSandbox, agentStderrTailBytes)
 	if err := process.SetStderr(stderrBuf); err != nil {
 		cancel()
 		return nil, fmt.Errorf("claude stderr: %w", err)
@@ -383,7 +382,7 @@ func (b *claudeBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 		// task's error field, which is the only place users see it.
 		stderrTail := stderrBuf.Tail()
 		if finalError != "" {
-			finalError = withAgentStderr(finalError, "claude", stderrTail)
+			finalError = withRuntimeStderr(finalError, "claude", stderrBuf, externalSandbox)
 		}
 		logStreamProtocolObservation(b.cfg.Logger, streamProtocolObservation{
 			provider:                   "claude",
