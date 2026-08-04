@@ -12,13 +12,13 @@ status: implementing
 
 你正在实现 Multica 的 Anthropic Sandbox Runtime（SRT）执行策略。先完整阅读本 README、当前 pickup slice，以及根目录 `CLAUDE.md`；使用 `implement-spec` 按 slice 推进，不要从聊天记录补设计。
 
-- **状态（2026-08-04）：** Slices 00–04 与四个 provider adapters 已集成。Codex、Kimi 及 daemon foundation 定向复审 clean；Claude 与 Grok 的原 reviewer 定向复审进行中。用户已接受 macOS 主动 scrub marker 后 double-fork 属极少概率 task-lifecycle failure 的 residual。
+- **状态（2026-08-04）：** Slices 00–08 已集成并由原 reviewer 定向复审 clean。Slice 09 daemon orchestration 已实现：单次 snapshot、最终 managed env、SRT readiness/StartTask 边界、issue-state activity guard 与 task-local cleanup 的 focused/full/race/vet 均通过；macOS/NUC 平台 smoke 尚待执行。用户已接受 macOS 主动 scrub marker 后 double-fork 属极少概率 task-lifecycle failure 的 residual。
 - **已完成提交：** SRT bridge/boundary 为 `4360d2c6c`、`e1ace5948`；shared selection/launcher/path foundation 为 `380d6410a..259571b6d`；provider 实现及 review 修复正在 `local/srt-daemon` 集成。
 - **分支 / base：** provider integration 位于 `local/srt-daemon`；共享 foundation 位于 `local/multica-dev`。
 - **未提交状态：** `apps/web/next-env.d.ts` 是用户已有修改，与本 feature 无关；不得改写、暂存或清理它。
-- **下一 pickup：** 完成 [Slice 05 — Codex](slices/05-codex-srt-adapter.md)、[Slice 06 — Claude](slices/06-claude-srt-adapter.md)、[Slice 07 — Kimi](slices/07-kimi-srt-adapter.md) 与 [Slice 08 — Grok](slices/08-grok-srt-adapter.md) 的原 reviewer 定向复审；全部通过后进入 Slice 09 daemon orchestration。
+- **下一 pickup：** 对提交 `f542a7840` 做 Slice 09 独立定向复审；修复 findings 后运行 daemon-produced macOS 与 NUC/Linux SRT smoke，再进入 Slice 10 文档和终审。
 - **已锁定：** macOS + Linux；仅 Codex、Claude Code、Kimi Code、Grok Build CLI；显式 opt-in；daemon-local config；SRT 包住 runtime leader 及全部 descendants；全读、限定写、proxy-mediated open network；失败不降级；Codex named permission profile 与 SRT 平行且互斥；依赖由用户安装。
-- **当前证据：** production resolver/bridge 与真实 macOS/Linux boundary matrix 已落地；daemon selection、四-provider process launcher、canonical task paths/state seed 与 Codex/Kimi/Grok adapters 已实现。Codex external-SRT resume replay 与 reviewer gate 已修复；Kimi 以官方 npm 0.29.2 entrypoint digest 建立不执行 provider 的真实 identity probe，并提供 daemon-only shared-home resolver（process `KIMI_CODE_HOME` > `~/.kimi-code`，不接收 agent `custom_env`）；focused/full affected packages、race、vet 与显式 skip 的 tagged real-package smoke 均绿。macOS reparent cleanup 依赖环境 marker，不是 kernel-level complete-tree guarantee；该 residual 已显式接受，真实四-provider authenticated smoke 尚未开始。
+- **当前证据：** production resolver/bridge 与真实 macOS/Linux boundary matrix 已落地；daemon selection、四-provider process launcher、canonical task paths/state seed 与全部四个 adapters 已实现。Daemon 对 Codex 只在 thread response 证明 `never + user + dangerFullAccess` 后调用 `StartTask`；对 Claude 只在同一 SRT launcher 完成 no-prompt effective-policy probe、真实 runtime `Start` ready 后、prompt 写入前调用 `StartTask`。Snapshot resolver/launcher 各只调用一次，SRT Codex resume/rollout 使用 snapshot state home，task HOME/temp/control/state 清理而 issue state 保留，SRT 正常日志不含完整 launch paths/env/args/token。affected daemon 全量、focused race、provider focused race 与 vet 均绿。macOS reparent cleanup residual 已显式接受，真实四-provider authenticated smoke 尚未开始。
 - **仓库级验证注记：** 完整 `pkg/agent` 需要允许既有 Pi fixture 在 `~/.multica/pi-sessions` 创建临时文件；在该测试既有权限下通过。Repository-wide `make test` / `make check` 留到 feature final closeout，不用局部 package 结果冒充全仓 verdict。
 - **警告：** SRT 是 `0.0.x` research preview；`srt --version` 不能证明 package 版本；Linux user namespace/AppArmor、SRT 默认额外写路径、loopback 分流和 PID namespace cleanup 都是前两个 slice 的 kill gates。
 - **已接受 residual：** macOS Seatbelt/SRT 没有 Linux PID namespace 等价物。继承 marker 的普通与 detached descendants 可清理；主动 scrub marker 后 double-fork 可能在 parent turn 结束后残留。用户将其视为极少概率 task failure 并接受，文档与最终 smoke 不得把它表述为内核级 complete-tree guarantee。
@@ -75,7 +75,7 @@ review:
     effort_class: critical
     session_id: null
     initial_verdict: findings
-    recheck_count: 0
+    recheck_count: 3
   - pass_id: srt-07-kimi-adapter
     risk: high
     lane: codex
@@ -89,7 +89,7 @@ review:
     effort_class: critical
     session_id: null
     initial_verdict: findings
-    recheck_count: 0
+    recheck_count: 1
 ```
 
 Slices 00–01 建立 bridge 与真实边界；Slices 02–04 建立一次性 typed selection、统一 process-tree owner 与不可重定向的 task path/state seed。所有 shared-foundation review findings 均已复核关闭；Slice 01 的 macOS blocker 随用户 residual-risk 决策关闭。Slice 05 的两个 initial findings 已修复、尚待同一 reviewer recheck。实现选择见 [choices ledger](choices.md)。
@@ -102,10 +102,10 @@ Slices 00–01 建立 bridge 与真实边界；Slices 02–04 建立一次性 ty
 - [x] [03](slices/03-runtime-process-launcher.md)：让四个 backend 共用一个 typed runtime process launcher。
 - [x] [04](slices/04-task-sandbox-paths.md)：统一 task HOME/temp/control/state roots 与 env ownership。
 - [x] [05](slices/05-codex-srt-adapter.md)：接入 Codex，保持 named profile 为互斥平行路径。
-- [ ] [06](slices/06-claude-srt-adapter.md)：实现已完成并修复首轮 findings；等待独立 recheck 后集成。
+- [x] [06](slices/06-claude-srt-adapter.md)：接入 Claude Code，完成有效权限探针、task-state 与 final-spawn identity 定向复审。
 - [x] [07](slices/07-kimi-srt-adapter.md)：接入 Kimi Code。
-- [ ] [08](slices/08-grok-srt-adapter.md)：实现及首轮 finding 修复完成；等待独立 recheck。
-- [ ] [09](slices/09-daemon-orchestration-and-platform-smokes.md)：贯通 daemon，完成四-provider 与双平台 smoke。
+- [x] [08](slices/08-grok-srt-adapter.md)：接入 Grok Build CLI。
+- [ ] [09](slices/09-daemon-orchestration-and-platform-smokes.md)：daemon 编排已完成；等待独立复审与 macOS/NUC smoke。
 - [ ] [10](slices/10-operator-docs-and-final-review.md)：README 依赖/配置文档、最终全量 review 与收尾。
 
 每次实现 pass 后更新上面的 compact status；每完成 2–3 个 slice，或遇到 red pass、rebase、resume、context compaction、feature-area 改动时，立即刷新整个 handoff。若实现暴露一个 slice 同时改变多个未知量，先在本目录 reslice，再继续写代码。

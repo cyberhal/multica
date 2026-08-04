@@ -1,8 +1,8 @@
 # Slice 08 — Grok Build CLI SRT adapter
 
-**Status:** implementation complete; independent high-risk review findings fixed; directed recheck pending
+**Status:** complete; independent high-risk review and directed recheck CLEAN
 
-The directed recheck found that the provider hash was not yet carried through the final target spawn and that initialize rejection lacked a Backend-level ordering/cleanup regression. The integration fix now requires the shared final-spawn identity capability, passes the pinned Grok digest in `RuntimeProcessSpec`, and proves a mismatched initialize generation stops before authentication/session/prompt while launcher cleanup completes.
+The directed review found that the provider hash was not yet carried through the final target spawn and that initialize rejection lacked a Backend-level ordering/cleanup regression. The integration fix now requires the shared final-spawn identity capability, passes the pinned Grok digest in `RuntimeProcessSpec`, and proves a mismatched initialize generation stops before authentication/session/prompt while launcher cleanup completes. The original reviewer rechecked this fix CLEAN.
 
 **Depends on:** Slices 01–04
 

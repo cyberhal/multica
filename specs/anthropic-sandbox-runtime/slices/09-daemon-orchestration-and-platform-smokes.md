@@ -1,6 +1,6 @@
 # Slice 09 — Daemon orchestration and platform smokes
 
-**Status:** pending
+**Status:** implementing — daemon orchestration committed as `f542a7840`; independent review and platform smokes pending
 
 **Depends on:** Slices 02–08
 
@@ -57,6 +57,15 @@ MULTICA_RUN_SRT_INTEGRATION=1 go test -tags=srtintegration ./... -run TestSRT -c
 ```
 
 Separately gated, credential-requiring real-runtime smokes run one no-op/tool/state/resume task for each installed Codex/Claude/Kimi/Grok. They never run by default and must clearly report skipped vs passed.
+
+## Implementation checkpoint — 2026-08-04
+
+- `runTask` resolves the typed sandbox policy once, materializes canonical `TaskPaths`, marks the optional issue-state root active, and gives `CleanupTaskSandboxPaths` sole ownership of task-local teardown.
+- `prepareAnthropicSRTLaunchSnapshot` materializes provider state before resolving one installation and constructing one compiled policy/launcher selection. Its final environment is cloned after custom env, then overwritten case-insensitively by task HOME/temp/provider state and proxied daemon URLs.
+- Codex uses `OnCodexRuntimePolicyVerified` because runtime readiness alone does not prove its effective `never + user + dangerFullAccess` thread policy. Claude/Kimi/Grok use `OnRuntimeReady`, which runs after process readiness and before any Multica stdin bytes; callback failure retains process ownership and fails closed through `Finish`.
+- SRT Codex resume gating, execute/drain rollout checks and terminal session persistence all use the snapshot's task/issue `CODEX_HOME`, never the legacy execenv projection.
+- Daemon tests cover resolver/launcher single invocation, no fallback on launcher failure, managed-environment ownership, Codex proof-before-StartTask, Claude probe-before-main/readiness-before-prompt, task-local cleanup, issue-state preservation and normal-log path/token redaction.
+- Validation passed: daemon full package, focused daemon race, focused provider race, `go vet ./internal/daemon ./pkg/agent`, and `git diff --check`. One affected-suite failure under an artificially replaced `HOME` was isolated to the pre-existing Cursor diagnostic-redaction fixture; it passes repeatedly with the real HOME and is unrelated to this slice.
 
 ## Verification gates
 

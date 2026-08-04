@@ -1,6 +1,6 @@
 # Slice 06 — Claude Code SRT adapter
 
-**Status:** implemented; independent high-risk review findings addressed, recheck pending integration
+**Status:** complete; independent high-risk review and directed rechecks CLEAN
 
 **Depends on:** Slices 01–04
 
