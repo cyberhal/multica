@@ -13,6 +13,7 @@ status: implementing
 你正在实现 Multica 的 Anthropic Sandbox Runtime（SRT）执行策略。先完整阅读本 README、当前 pickup slice，以及根目录 `CLAUDE.md`；使用 `implement-spec` 按 slice 推进，不要从聊天记录补设计。
 
 - **状态（2026-08-04）：** Slice 00 已完成并通过 high-risk independent review；installation identity、Node bridge transport、readiness、signal ACK 与 fake runtime lifecycle contract 已冻结。
+- **已完成提交：** Slice 00 implementation `4360d2c6c`（`feat(sandbox): add anthropic srt process bridge`）。
 - **分支 / base：** `local/multica-dev`，base 为 `origin/main` merge-base `545afea827dea2939d6395ca3002691ef36c1f18`；implementation 起点 HEAD 为 `2e5f2dfcfbccfcb6be69dd10c47f442f1b67a0e2`。
 - **未提交状态：** `apps/web/next-env.d.ts` 是用户已有修改，与本 feature 无关；不得改写、暂存或清理它。
 - **下一 pickup：** [Slice 01 — SRT boundary conformance](slices/01-srt-boundary-conformance.md)。先在真实 macOS/Linux SRT 上证明 filesystem、network、loopback 与完整 process-tree boundary；provider 接入仍被 kill gate 锁住。
