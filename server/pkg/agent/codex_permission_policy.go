@@ -3,6 +3,7 @@ package agent
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -18,6 +19,9 @@ const (
 	codexManagedProfilePrefix = "multica-task-"
 	codexManagedReviewer      = "auto_review"
 	codexManagedProfileParent = ":workspace"
+	codexExternalApproval     = "never"
+	codexExternalSandboxMode  = "danger-full-access"
+	codexExternalSandboxType  = "dangerFullAccess"
 )
 
 var codexManagedProfileIDRe = regexp.MustCompile(`^multica-task-[A-Za-z0-9_-]+$`)
@@ -132,6 +136,19 @@ func applyCodexManagedThreadPolicy(params map[string]any, policy *CodexPermissio
 	params["runtimeWorkspaceRoots"] = []string{policy.workspaceRoot}
 }
 
+func applyCodexRuntimeThreadPolicy(params map[string]any, policy CodexRuntimePolicy) {
+	switch {
+	case policy.isPermissionProfile():
+		applyCodexManagedThreadPolicy(params, policy.permissionPolicy)
+	case policy.isExternalSRT():
+		delete(params, "permissions")
+		delete(params, "approvalsReviewer")
+		delete(params, "runtimeWorkspaceRoots")
+		params["approvalPolicy"] = codexExternalApproval
+		params["sandbox"] = codexExternalSandboxMode
+	}
+}
+
 func applyCodexManagedTurnPolicy(params map[string]any, policy *CodexPermissionPolicy) error {
 	if policy == nil {
 		return nil
@@ -160,6 +177,91 @@ func validateCodexManagedTurnPolicy(params map[string]any, policy *CodexPermissi
 		return fmt.Errorf("codex managed permission turn workspace roots mismatch")
 	}
 	return nil
+}
+
+func applyCodexRuntimeTurnPolicy(params map[string]any, policy CodexRuntimePolicy) error {
+	switch {
+	case policy.isPermissionProfile():
+		return applyCodexManagedTurnPolicy(params, policy.permissionPolicy)
+	case policy.isExternalSRT():
+		delete(params, "permissions")
+		delete(params, "approvalsReviewer")
+		delete(params, "runtimeWorkspaceRoots")
+		params["approvalPolicy"] = codexExternalApproval
+		params["sandboxPolicy"] = map[string]any{"type": codexExternalSandboxType}
+		return validateCodexRuntimeTurnPolicy(params, policy)
+	default:
+		return nil
+	}
+}
+
+func validateCodexRuntimeTurnPolicy(params map[string]any, policy CodexRuntimePolicy) error {
+	if policy.isPermissionProfile() {
+		return validateCodexManagedTurnPolicy(params, policy.permissionPolicy)
+	}
+	if !policy.isExternalSRT() {
+		return nil
+	}
+	if params["approvalPolicy"] != codexExternalApproval {
+		return errors.New("Codex external-SRT turn approval policy mismatch")
+	}
+	if !reflect.DeepEqual(params["sandboxPolicy"], map[string]any{"type": codexExternalSandboxType}) {
+		return errors.New("Codex external-SRT turn sandbox policy mismatch")
+	}
+	for _, key := range []string{"permissions", "approvalsReviewer", "runtimeWorkspaceRoots"} {
+		if _, exists := params[key]; exists {
+			return fmt.Errorf("Codex external-SRT turn contains named-profile field %s", key)
+		}
+	}
+	return nil
+}
+
+func validateCodexRuntimeThreadResponse(result json.RawMessage, policy CodexRuntimePolicy) (string, error) {
+	if policy.isPermissionProfile() {
+		return validateCodexManagedThreadResponse(result, policy.permissionPolicy)
+	}
+	if !policy.isExternalSRT() {
+		return extractThreadID(result), nil
+	}
+	return validateCodexExternalThreadResponse(result)
+}
+
+func validateCodexExternalThreadResponse(result json.RawMessage) (string, error) {
+	var response struct {
+		ActivePermissionProfile json.RawMessage `json:"activePermissionProfile"`
+		ApprovalPolicy          json.RawMessage `json:"approvalPolicy"`
+		ApprovalsReviewer       string          `json:"approvalsReviewer"`
+		Permissions             json.RawMessage `json:"permissions"`
+		RuntimeWorkspaceRoots   []string        `json:"runtimeWorkspaceRoots"`
+		Sandbox                 json.RawMessage `json:"sandbox"`
+		Thread                  struct {
+			ID string `json:"id"`
+		} `json:"thread"`
+	}
+	if err := json.Unmarshal(result, &response); err != nil {
+		return "", fmt.Errorf("decode external-SRT Codex thread response: %w", err)
+	}
+	if response.Thread.ID == "" {
+		return "", errors.New("external-SRT Codex thread response has no thread id")
+	}
+	var approval string
+	if len(response.ApprovalPolicy) == 0 || json.Unmarshal(response.ApprovalPolicy, &approval) != nil || approval != codexExternalApproval {
+		return "", errors.New("external-SRT Codex thread response approval policy mismatch")
+	}
+	var sandbox struct {
+		Type string `json:"type"`
+	}
+	if len(response.Sandbox) == 0 || decodeCodexStrictJSON(response.Sandbox, &sandbox) != nil || sandbox.Type != codexExternalSandboxType {
+		return "", errors.New("external-SRT Codex thread response dangerFullAccess projection mismatch")
+	}
+	if !rawCodexJSONAbsentOrNull(response.ActivePermissionProfile) || !rawCodexJSONAbsentOrNull(response.Permissions) || len(response.RuntimeWorkspaceRoots) != 0 || response.ApprovalsReviewer != "" && response.ApprovalsReviewer != "user" {
+		return "", errors.New("external-SRT Codex thread response contains a competing permission owner")
+	}
+	return response.Thread.ID, nil
+}
+
+func rawCodexJSONAbsentOrNull(value json.RawMessage) bool {
+	return len(value) == 0 || strings.TrimSpace(string(value)) == "null"
 }
 
 func validateCodexManagedThreadResponse(result json.RawMessage, policy *CodexPermissionPolicy) (string, error) {
@@ -280,7 +382,7 @@ func rejectCodexManagedSecurityArgs(args []string) error {
 		case "-p", "--profile", "--config-profile", "-s", "--sandbox", "--dangerously-bypass-approvals-and-sandbox",
 			"--dangerously-bypass-hook-trust", "--dangerously-skip-permissions", "--full-auto", "--yolo", "--add-dir", "-a", "--ask-for-approval", "--permission-profile",
 			"--permissions", "-C", "--cd":
-			return fmt.Errorf("codex managed permission policy rejects security argument %q", flag)
+			return fmt.Errorf("codex managed runtime policy rejects security argument %q", flag)
 		case "--enable", "--disable":
 			value, consumed, err := codexArgValue(args, i, inline, hasInline)
 			if err != nil {
@@ -291,7 +393,7 @@ func rejectCodexManagedSecurityArgs(args []string) error {
 			}
 			feature := strings.ReplaceAll(strings.TrimSpace(value), "-", "_")
 			if feature == "network_proxy" {
-				return fmt.Errorf("codex managed permission policy rejects network proxy feature override")
+				return fmt.Errorf("codex managed runtime policy rejects network proxy feature override")
 			}
 		case "-c", "--config":
 			value, consumed, err := codexArgValue(args, i, inline, hasInline)
@@ -303,14 +405,14 @@ func rejectCodexManagedSecurityArgs(args []string) error {
 			}
 			security, err := isCodexManagedSecurityConfig(value)
 			if err != nil {
-				return fmt.Errorf("codex managed permission policy cannot prove config override safe: %w", err)
+				return fmt.Errorf("codex managed runtime policy cannot prove config override safe: %w", err)
 			}
 			if security {
-				return fmt.Errorf("codex managed permission policy rejects security config override")
+				return fmt.Errorf("codex managed runtime policy rejects security config override")
 			}
 		default:
 			if strings.HasPrefix(flag, "-p") || strings.HasPrefix(flag, "-s") || strings.HasPrefix(flag, "-a") || strings.HasPrefix(flag, "-C") || strings.HasPrefix(flag, "-c") {
-				return fmt.Errorf("codex managed permission policy rejects compact security/config argument %q", flag)
+				return fmt.Errorf("codex managed runtime policy rejects compact security/config argument %q", flag)
 			}
 		}
 	}
@@ -335,7 +437,7 @@ func codexArgValue(args []string, i int, inline string, hasInline bool) (string,
 		return unshellQuoteArg(inline), false, nil
 	}
 	if i+1 >= len(args) {
-		return "", false, fmt.Errorf("codex managed permission policy rejects flag with missing value")
+		return "", false, fmt.Errorf("codex managed runtime policy rejects flag with missing value")
 	}
 	return unshellQuoteArg(args[i+1]), true, nil
 }

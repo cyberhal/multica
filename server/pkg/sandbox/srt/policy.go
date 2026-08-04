@@ -161,6 +161,10 @@ type policyLauncher struct {
 	paths  tasksandbox.TaskPaths
 }
 
+// IsExternalSandboxRuntimeProcessLauncher identifies this launcher as an
+// external OS-sandbox owner to provider policy constructors.
+func (*policyLauncher) IsExternalSandboxRuntimeProcessLauncher() bool { return true }
+
 func (l *policyLauncher) Prepare(ctx context.Context, spec agent.RuntimeProcessSpec) (agent.RuntimeProcess, error) {
 	dir, err := filepath.EvalSymlinks(spec.Dir)
 	if err != nil {

@@ -60,7 +60,7 @@ type CodexSecurityConfigConflictError struct {
 }
 
 func (e *CodexSecurityConfigConflictError) Error() string {
-	return fmt.Sprintf("codex permission profile: %s security conflict at %s (%s)", e.Layer, e.Path, e.Namespace)
+	return fmt.Sprintf("codex managed runtime: %s security conflict at %s (%s)", e.Layer, e.Path, e.Namespace)
 }
 
 // CodexPermissionProfileID returns a daemon-owned profile id derived only from
@@ -620,6 +620,11 @@ func stripSharedCodexSkillRegistry(cfg map[string]any) {
 func applyCodexManagedRuntimeSettings(cfg map[string]any, input CodexPermissionProfileConfigInput) error {
 	features := ensureMap(cfg, "features")
 	features["network_proxy"] = true
+	return applyCodexManagedStateSettings(cfg, input.CodexHome, input.ShellEnvironmentIncludeOnly, input.DisabledRuntimeSkills, input.WorkspaceSkills)
+}
+
+func applyCodexManagedStateSettings(cfg map[string]any, codexHome string, shellEnvironmentIncludeOnly []string, disabledRuntimeSkills []RuntimeSkillRefForEnv, workspaceSkills []SkillContextForEnv) error {
+	features := ensureMap(cfg, "features")
 	if !codexMultiAgentEnabled() {
 		features["multi_agent"] = false
 	}
@@ -630,7 +635,7 @@ func applyCodexManagedRuntimeSettings(cfg map[string]any, input CodexPermissionP
 		memories["use_memories"] = false
 	}
 
-	includeOnly := append([]string(nil), input.ShellEnvironmentIncludeOnly...)
+	includeOnly := append([]string(nil), shellEnvironmentIncludeOnly...)
 	sort.Slice(includeOnly, func(i, j int) bool { return strings.ToUpper(includeOnly[i]) < strings.ToUpper(includeOnly[j]) })
 	cfg[shellEnvironmentPolicyKey] = map[string]any{
 		"inherit":                 "all",
@@ -638,7 +643,7 @@ func applyCodexManagedRuntimeSettings(cfg map[string]any, input CodexPermissionP
 		"include_only":            includeOnly,
 	}
 
-	paths, err := codexDisabledSkillPaths(input.CodexHome, input.DisabledRuntimeSkills, input.WorkspaceSkills)
+	paths, err := codexDisabledSkillPaths(codexHome, disabledRuntimeSkills, workspaceSkills)
 	if err != nil {
 		return fmt.Errorf("derive managed Codex skill config: %w", err)
 	}

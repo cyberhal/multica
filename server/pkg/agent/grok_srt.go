@@ -51,8 +51,8 @@ func (policy GrokRuntimePolicy) validate(launcher RuntimeProcessLauncherSelectio
 	case grokRuntimeLegacy:
 		return nil
 	case grokRuntimeExternalSRT:
-		if !launcher.selectedNonDirect() {
-			return errors.New("Grok SRT requires an explicitly selected non-direct runtime process launcher")
+		if !launcher.isExternalSandbox() {
+			return errors.New("Grok SRT requires an explicitly selected external-sandbox runtime process launcher")
 		}
 		return nil
 	default:

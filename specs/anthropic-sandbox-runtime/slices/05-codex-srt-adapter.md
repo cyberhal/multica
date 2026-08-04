@@ -1,6 +1,6 @@
 # Slice 05 — Codex SRT adapter
 
-**Status:** pending
+**Status:** implemented; awaiting independent high-risk review
 
 **Depends on:** Slices 01–04
 
@@ -76,6 +76,14 @@ A fake app-server transcript exercises initialize, fresh start, history-backed r
 - Exact task/issue state subdirectory names allocated through Slice 04.
 
 No discretion is delegated over protocol policy values, response proof, mutual exclusion, shared-home write prohibition or fallback.
+
+## Implementation record
+
+- `CodexRuntimePolicy` is a closed private-enum value with legacy, named-profile and external-SRT constructors. The external variant captures one launcher that carries the external-sandbox marker together with one canonical `CODEX_HOME`; named and legacy policies reject a configured external launcher.
+- The installed Codex app-server schema was generated locally to confirm the exact protocol projection: start/resume use `approvalPolicy = "never"` and `sandbox = "danger-full-access"`; turn uses `approvalPolicy = "never"` and `sandboxPolicy = {"type":"dangerFullAccess"}`. Start/resume responses must prove the same values before the verification callback or `turn/start`.
+- The external policy launches the actual `codex app-server` leader through its captured launcher. Managed argument filtering, copied-config sanitization and project-config preflight reject competing approval, sandbox, profile, writable-root and native-network owners. Resume falls back only for the existing typed missing-rollout discriminator.
+- `execenv` places `CODEX_HOME` at the exact issue state root when issue continuity exists, otherwise the task state root. It seeds a compile-time bounded manifest from the read-only shared home, republishes sanitized `config.toml`, preserves task-local auth/model refreshes, replaces shared skills with workspace versions on collision, and never copies the unvalidated legacy `config.json`.
+- Focused agent/execenv/daemon tests, agent and execenv race tests, targeted vet, complete agent/execenv/daemon suites, and Linux/Windows amd64 test cross-compiles passed. The full agent suite required an unsandboxed rerun only because its existing Pi fixture writes `~/.multica/pi-sessions`; no real agent task was submitted. Independent high-risk review remains the integration owner's next gate.
 
 ## Must stay green
 

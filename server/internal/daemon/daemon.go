@@ -5194,6 +5194,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	}
 	layerCustomEnvAndHermesHome(agentEnv, agentCustomEnv, env.HermesHome, d.logger)
 	var codexPermissionPolicy *agent.CodexPermissionPolicy
+	codexRuntimePolicy := agent.NewCodexLegacyRuntimePolicy()
 	backendExecutablePath := entry.Path
 	var codexExecutableSHA256 string
 	if sandboxSelection.Policy == SandboxCodexPermissionProfile {
@@ -5225,6 +5226,10 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		)
 		if err != nil {
 			return TaskResult{}, fmt.Errorf("construct Codex named permission policy: %w", err)
+		}
+		codexRuntimePolicy, err = agent.NewCodexPermissionProfileRuntimePolicy(codexPermissionPolicy)
+		if err != nil {
+			return TaskResult{}, fmt.Errorf("construct Codex runtime policy: %w", err)
 		}
 		capability, err := agent.ProbeCodexPermissionProfileCapability(prepareCtx, agent.Config{
 			ExecutablePath: entry.Path,
@@ -5385,18 +5390,18 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		// survived to here, the backend must disclose to the user when the live
 		// resume still fails — even across the fresh-session retry below, which
 		// clears ResumeSessionID but not this (MUL-4424).
-		ResumeExpected:        task.PriorSessionID != "",
-		ExtraArgs:             extraArgs,
-		CustomArgs:            customArgs,
-		McpConfig:             mcpConfig,
-		ThinkingLevel:         thinkingLevel,
-		ServiceTier:           serviceTier,
-		OpenclawMode:          openclawMode,
-		ClaudeSettingsPath:    env.ClaudeSettingsPath,
-		CodexPermissionPolicy: codexPermissionPolicy,
+		ResumeExpected:     task.PriorSessionID != "",
+		ExtraArgs:          extraArgs,
+		CustomArgs:         customArgs,
+		McpConfig:          mcpConfig,
+		ThinkingLevel:      thinkingLevel,
+		ServiceTier:        serviceTier,
+		OpenclawMode:       openclawMode,
+		ClaudeSettingsPath: env.ClaudeSettingsPath,
+		CodexRuntimePolicy: codexRuntimePolicy,
 	}
 	if sandboxSelection.Policy == SandboxCodexPermissionProfile {
-		execOpts.OnCodexPermissionPolicyVerified = startPreparedTask
+		execOpts.OnCodexRuntimePolicyVerified = startPreparedTask
 	}
 	// Some providers do not reliably load the per-task runtime config files we
 	// write into the task workdir:

@@ -30,6 +30,15 @@ func newTestCodexPermissionPolicy(t *testing.T) *CodexPermissionPolicy {
 	return policy
 }
 
+func testCodexPermissionRuntimePolicy(t *testing.T, policy *CodexPermissionPolicy) CodexRuntimePolicy {
+	t.Helper()
+	runtimePolicy, err := NewCodexPermissionProfileRuntimePolicy(policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return runtimePolicy
+}
+
 func managedThreadResponse(t *testing.T, policy *CodexPermissionPolicy, mutate func(map[string]any)) json.RawMessage {
 	t.Helper()
 	roots := policy.WritableRoots()
@@ -150,7 +159,7 @@ func TestCodexManagedStartCallbackOnlyAfterProvenance(t *testing.T) {
 			}}})
 			defer wait()
 			called := false
-			_, _, err := c.startOrResumeThread(context.Background(), ExecOptions{Cwd: policy.WorkspaceRoot(), CodexPermissionPolicy: policy, OnCodexPermissionPolicyVerified: func() error { called = true; return nil }}, slog.Default())
+			_, _, err := c.startOrResumeThread(context.Background(), ExecOptions{Cwd: policy.WorkspaceRoot(), CodexRuntimePolicy: testCodexPermissionRuntimePolicy(t, policy), OnCodexRuntimePolicyVerified: func() error { called = true; return nil }}, slog.Default())
 			if tc.mismatch {
 				if err == nil || called {
 					t.Fatalf("mismatch err=%v callback=%v", err, called)
@@ -181,7 +190,7 @@ func TestCodexManagedResumeOnlyFallsBackForMissingThread(t *testing.T) {
 			}
 			wait := drainRPCScript(t, c, fs, script)
 			defer wait()
-			_, _, err := c.startOrResumeThread(context.Background(), ExecOptions{Cwd: policy.WorkspaceRoot(), ResumeSessionID: "old", CodexPermissionPolicy: policy}, slog.Default())
+			_, _, err := c.startOrResumeThread(context.Background(), ExecOptions{Cwd: policy.WorkspaceRoot(), ResumeSessionID: "old", CodexRuntimePolicy: testCodexPermissionRuntimePolicy(t, policy)}, slog.Default())
 			if tc.wantCalls == 1 && err == nil {
 				t.Fatal("security/schema resume error fell back fresh")
 			}
@@ -219,7 +228,7 @@ func TestCodexManagedServerRequestsDecline(t *testing.T) {
 	} {
 		t.Run(tc.method, func(t *testing.T) {
 			c, fs, _ := newTestCodexClient(t)
-			c.permissionPolicy = &CodexPermissionPolicy{}
+			c.runtimePolicy = CodexRuntimePolicy{kind: codexRuntimePolicyPermissionProfile, permissionPolicy: &CodexPermissionPolicy{}}
 			c.handleLine(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":%q,"params":{"permissions":{"network":{"enabled":true}}}}`, tc.method))
 			lines := fs.Lines()
 			if len(lines) != 1 || !strings.Contains(lines[0], tc.want) {
@@ -234,7 +243,7 @@ func TestCodexManagedServerRequestsDecline(t *testing.T) {
 
 func TestCodexManagedReviewNotificationsCompactAndFailClosed(t *testing.T) {
 	var messages []Message
-	c := &codexClient{cfg: Config{Logger: slog.Default()}, permissionPolicy: &CodexPermissionPolicy{}, onMessage: func(m Message) { messages = append(messages, m) }}
+	c := &codexClient{cfg: Config{Logger: slog.Default()}, runtimePolicy: CodexRuntimePolicy{kind: codexRuntimePolicyPermissionProfile, permissionPolicy: &CodexPermissionPolicy{}}, onMessage: func(m Message) { messages = append(messages, m) }}
 	c.handleManagedReviewNotification("item/autoApprovalReview/started", map[string]any{"reviewId": "r1", "review": map[string]any{"status": "inProgress"}})
 	for _, status := range []string{"approved", "denied", "timedOut", "aborted"} {
 		c.handleManagedReviewNotification("item/autoApprovalReview/completed", map[string]any{"reviewId": "r1-" + status, "review": map[string]any{"status": status, "rationale": "token=supersecret " + strings.Repeat("x", 800)}})

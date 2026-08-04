@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -74,6 +75,15 @@ type RuntimeProcess interface {
 // immediately after Prepare succeeds, including when Start later fails.
 type RuntimeProcessLauncher interface {
 	Prepare(ctx context.Context, spec RuntimeProcessSpec) (RuntimeProcess, error)
+}
+
+// ExternalSandboxRuntimeProcessLauncher marks a launcher whose process is
+// prepared behind an already-verified external OS sandbox. The marker keeps
+// security-sensitive provider policies from accepting the direct launcher by
+// accident while leaving RuntimeProcessLauncher usable by legacy providers.
+type ExternalSandboxRuntimeProcessLauncher interface {
+	RuntimeProcessLauncher
+	IsExternalSandboxRuntimeProcessLauncher() bool
 }
 
 // runtimeProcessCleanup makes provider lifecycle failures part of the task
@@ -148,10 +158,20 @@ type RuntimeProcessLauncherSelection struct {
 
 // SelectRuntimeProcessLauncher records an explicit runtime launcher choice.
 func SelectRuntimeProcessLauncher(launcher RuntimeProcessLauncher) (RuntimeProcessLauncherSelection, error) {
-	if launcher == nil {
+	if launcher == nil || isNilRuntimeProcessLauncher(launcher) {
 		return RuntimeProcessLauncherSelection{selected: true}, errors.New("selected runtime process launcher is nil")
 	}
 	return RuntimeProcessLauncherSelection{launcher: launcher, selected: true}, nil
+}
+
+func isNilRuntimeProcessLauncher(launcher RuntimeProcessLauncher) bool {
+	value := reflect.ValueOf(launcher)
+	switch value.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return value.IsNil()
+	default:
+		return false
+	}
 }
 
 func (s RuntimeProcessLauncherSelection) resolve() RuntimeProcessLauncher {
@@ -164,16 +184,9 @@ func (s RuntimeProcessLauncherSelection) resolve() RuntimeProcessLauncher {
 	return NewDirectRuntimeProcessLauncher()
 }
 
-func (s RuntimeProcessLauncherSelection) selectedNonDirect() bool {
-	if !s.selected || s.launcher == nil {
-		return false
-	}
-	switch s.launcher.(type) {
-	case directRuntimeProcessLauncher, *directRuntimeProcessLauncher:
-		return false
-	default:
-		return true
-	}
+func (s RuntimeProcessLauncherSelection) isExternalSandbox() bool {
+	launcher, ok := s.launcher.(ExternalSandboxRuntimeProcessLauncher)
+	return ok && launcher.IsExternalSandboxRuntimeProcessLauncher()
 }
 
 type invalidRuntimeProcessLauncher struct{ err error }

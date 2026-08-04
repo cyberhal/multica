@@ -74,13 +74,13 @@ type ExecOptions struct {
 	// "priority", displayed as Fast). Empty means inherit local Codex config.
 	// Other providers ignore this field.
 	ServiceTier string
-	// CodexPermissionPolicy enables the daemon-owned named-permission-profile
-	// protocol path for Codex. Nil preserves the legacy Codex behavior.
-	CodexPermissionPolicy *CodexPermissionPolicy
-	// OnCodexPermissionPolicyVerified runs after an opt-in thread start/resume
+	// CodexRuntimePolicy selects exactly one Codex runtime security owner. Its
+	// zero value preserves the legacy Codex behavior.
+	CodexRuntimePolicy CodexRuntimePolicy
+	// OnCodexRuntimePolicyVerified runs after a managed thread start/resume
 	// response proves the complete effective policy and before turn/start is
 	// sent. A non-nil error aborts the run without submitting model input.
-	OnCodexPermissionPolicyVerified func() error
+	OnCodexRuntimePolicyVerified func() error
 	// OpenclawMode chooses between local (embedded) and gateway routing for
 	// the openclaw backend. "" or "local" keeps the historical behaviour —
 	// the daemon spawns `openclaw agent --local …` and the agent loop runs

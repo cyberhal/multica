@@ -285,6 +285,10 @@ func firstPrivateIPv4(t *testing.T) string {
 
 func TestCodexPermissionProfileAppServerStartAndResumeSmoke(t *testing.T) {
 	fixture := newRealCodexPermissionFixture(t)
+	runtimePolicy, err := agent.NewCodexPermissionProfileRuntimePolicy(fixture.policy)
+	if err != nil {
+		t.Fatal(err)
+	}
 	backend, err := agent.New("codex", agent.Config{
 		ExecutablePath:          fixture.codexPath,
 		CodexExecutableRealPath: fixture.codexPath,
@@ -306,8 +310,8 @@ func TestCodexPermissionProfileAppServerStartAndResumeSmoke(t *testing.T) {
 			HandshakeTimeout:          20 * time.Second,
 			ResumeSessionID:           resumeID,
 			ResumeExpected:            resumeID != "",
-			CodexPermissionPolicy:     fixture.policy,
-			OnCodexPermissionPolicyVerified: func() error {
+			CodexRuntimePolicy:        runtimePolicy,
+			OnCodexRuntimePolicyVerified: func() error {
 				verified++
 				return nil
 			},

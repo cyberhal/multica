@@ -728,13 +728,11 @@ func isCodexBareTomlKey(s string) bool {
 }
 
 func (b *codexBackend) Execute(ctx context.Context, prompt string, opts ExecOptions) (*Session, error) {
-	if opts.CodexPermissionPolicy != nil {
-		policy, err := opts.CodexPermissionPolicy.snapshot(opts.Cwd)
-		if err != nil {
-			return nil, fmt.Errorf("invalid Codex permission policy: %w", err)
-		}
-		opts.CodexPermissionPolicy = policy
+	policy, err := opts.CodexRuntimePolicy.snapshot(opts.Cwd, b.cfg.Env["CODEX_HOME"], b.cfg.RuntimeProcessLauncher)
+	if err != nil {
+		return nil, err
 	}
+	opts.CodexRuntimePolicy = policy
 	firstSession, err := b.executeOnce(ctx, prompt, opts, 1)
 	if err != nil {
 		return nil, err
@@ -840,7 +838,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 		execPath = "codex"
 	}
 	resolvedExecPath := execPath
-	if opts.CodexPermissionPolicy != nil {
+	if opts.CodexRuntimePolicy.isPermissionProfile() {
 		var err error
 		resolvedExecPath, err = verifyCodexExecutableIdentity(execPath, b.cfg.CodexExecutableRealPath, b.cfg.CodexExecutableSHA256)
 		if err != nil {
@@ -875,7 +873,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 	// inline env-bearing TOML would defeat the redaction. Writing through
 	// config.toml at 0o600 keeps the secret values out of argv and logs.
 	codexHome := strings.TrimSpace(b.cfg.Env["CODEX_HOME"])
-	if opts.CodexPermissionPolicy == nil {
+	if !opts.CodexRuntimePolicy.isManaged() {
 		if codexHome != "" {
 			if err := ensureCodexMcpConfig(filepath.Join(codexHome, "config.toml"), opts.McpConfig, b.cfg.Logger); err != nil {
 				// Fail closed when we can't materialise the managed config.
@@ -905,7 +903,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 		opts.CustomArgs = filterCodexShellEnvConfigOverrides(opts.CustomArgs, b.cfg.Logger)
 	}
 	var codexArgs []string
-	if opts.CodexPermissionPolicy != nil {
+	if opts.CodexRuntimePolicy.isManaged() {
 		var err error
 		codexArgs, err = buildCodexManagedArgs(opts, b.cfg.Logger)
 		if err != nil {
@@ -917,7 +915,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 	}
 	b.cfg.Logger.Info("agent command", "exec", execPath, "args", codexArgs)
 	childEnv := buildEnv(b.cfg.Env)
-	process, err := b.cfg.RuntimeProcessLauncher.resolve().Prepare(runCtx, RuntimeProcessSpec{
+	process, err := opts.CodexRuntimePolicy.launcher(b.cfg.RuntimeProcessLauncher).resolve().Prepare(runCtx, RuntimeProcessSpec{
 		Executable: resolvedExecPath,
 		Args:       codexArgs,
 		Dir:        opts.Cwd,
@@ -998,7 +996,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 
 	c := &codexClient{
 		cfg:                  b.cfg,
-		permissionPolicy:     opts.CodexPermissionPolicy,
+		runtimePolicy:        opts.CodexRuntimePolicy,
 		stdin:                stdin,
 		pending:              make(map[int]*pendingRPC),
 		processDone:          make(chan struct{}),
@@ -1343,7 +1341,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 		// must not drift independently).
 		applyCodexReasoningEffort(turnParams, opts.ThinkingLevel)
 		applyCodexServiceTier(turnParams, opts.ServiceTier)
-		if err := applyCodexManagedTurnPolicy(turnParams, opts.CodexPermissionPolicy); err != nil {
+		if err := applyCodexRuntimeTurnPolicy(turnParams, opts.CodexRuntimePolicy); err != nil {
 			sendResult(Result{Status: "failed", Error: err.Error(), DurationMs: time.Since(startTime).Milliseconds(), SessionID: threadID})
 			return
 		}
@@ -1619,13 +1617,13 @@ func (c *codexClient) startOrResumeThread(ctx context.Context, opts ExecOptions,
 		// resume must honour the live config, not the stored one.
 		applyCodexReasoningEffort(resumeParams, opts.ThinkingLevel)
 		applyCodexServiceTier(resumeParams, opts.ServiceTier)
-		applyCodexManagedThreadPolicy(resumeParams, opts.CodexPermissionPolicy)
+		applyCodexRuntimeThreadPolicy(resumeParams, opts.CodexRuntimePolicy)
 		resumeResult, err := c.request(ctx, "thread/resume", resumeParams)
 		if err == nil {
 			threadID := extractThreadID(resumeResult)
-			if opts.CodexPermissionPolicy != nil {
+			if opts.CodexRuntimePolicy.isManaged() {
 				var validateErr error
-				threadID, validateErr = validateCodexManagedThreadResponse(resumeResult, opts.CodexPermissionPolicy)
+				threadID, validateErr = validateCodexRuntimeThreadResponse(resumeResult, opts.CodexRuntimePolicy)
 				if validateErr != nil {
 					return "", false, fmt.Errorf("codex thread/resume policy validation failed: %w", validateErr)
 				}
@@ -1636,12 +1634,12 @@ func (c *codexClient) startOrResumeThread(ctx context.Context, opts ExecOptions,
 				}
 				return threadID, true, nil
 			}
-			if opts.CodexPermissionPolicy != nil {
+			if opts.CodexRuntimePolicy.isManaged() {
 				return "", false, fmt.Errorf("codex thread/resume returned no thread ID")
 			}
 			logger.Warn("codex thread/resume returned no thread ID; falling back to thread/start", "prior_thread_id", priorThreadID)
 		} else {
-			if opts.CodexPermissionPolicy != nil && !isCodexManagedMissingThreadOrRollout(err, priorThreadID) {
+			if opts.CodexRuntimePolicy.isManaged() && !isCodexManagedMissingThreadOrRollout(err, priorThreadID) {
 				return "", false, fmt.Errorf("codex thread/resume failed: %w", err)
 			}
 			if isCodexTransportError(err) {
@@ -1673,7 +1671,7 @@ func (c *codexClient) startOrResumeThread(ctx context.Context, opts ExecOptions,
 		"experimentalRawEvents":  false,
 		"persistExtendedHistory": true,
 	}
-	applyCodexManagedThreadPolicy(startParams, opts.CodexPermissionPolicy)
+	applyCodexRuntimeThreadPolicy(startParams, opts.CodexRuntimePolicy)
 	applyCodexReasoningEffort(startParams, opts.ThinkingLevel)
 	applyCodexServiceTier(startParams, opts.ServiceTier)
 	c.threadStartSent = true
@@ -1692,8 +1690,8 @@ func (c *codexClient) startOrResumeThread(ctx context.Context, opts ExecOptions,
 		return "", false, fmt.Errorf("codex thread/start failed: %w", err)
 	}
 	threadID := extractThreadID(startResult)
-	if opts.CodexPermissionPolicy != nil {
-		threadID, err = validateCodexManagedThreadResponse(startResult, opts.CodexPermissionPolicy)
+	if opts.CodexRuntimePolicy.isManaged() {
+		threadID, err = validateCodexRuntimeThreadResponse(startResult, opts.CodexRuntimePolicy)
 		if err != nil {
 			return "", false, fmt.Errorf("codex thread/start policy validation failed: %w", err)
 		}
@@ -1720,11 +1718,11 @@ func (c *codexClient) startOrResumeThread(ctx context.Context, opts ExecOptions,
 }
 
 func runCodexPolicyVerifiedCallback(opts ExecOptions) error {
-	if opts.CodexPermissionPolicy == nil || opts.OnCodexPermissionPolicyVerified == nil {
+	if !opts.CodexRuntimePolicy.isManaged() || opts.OnCodexRuntimePolicyVerified == nil {
 		return nil
 	}
-	if err := opts.OnCodexPermissionPolicyVerified(); err != nil {
-		return fmt.Errorf("codex permission policy verification callback failed: %w", err)
+	if err := opts.OnCodexRuntimePolicyVerified(); err != nil {
+		return fmt.Errorf("codex runtime policy verification callback failed: %w", err)
 	}
 	return nil
 }
@@ -1967,7 +1965,7 @@ func describeCodexSemanticActivity(msg Message) string {
 
 type codexClient struct {
 	cfg                Config
-	permissionPolicy   *CodexPermissionPolicy
+	runtimePolicy      CodexRuntimePolicy
 	stdin              interface{ Write([]byte) (int, error) }
 	mu                 sync.Mutex
 	nextID             int
@@ -2380,7 +2378,7 @@ func (c *codexClient) handleServerRequest(raw map[string]json.RawMessage) {
 	var method string
 	_ = json.Unmarshal(raw["method"], &method)
 
-	if c.permissionPolicy != nil {
+	if c.runtimePolicy.isManaged() {
 		switch method {
 		case "item/commandExecution/requestApproval", "execCommandApproval", "item/fileChange/requestApproval", "applyPatchApproval":
 			c.respond(id, map[string]any{"decision": "decline"})
@@ -2477,7 +2475,7 @@ func (c *codexClient) handleNotification(raw map[string]json.RawMessage) {
 		}
 		return
 	}
-	if c.permissionPolicy != nil && (method == "item/autoApprovalReview/started" || method == "item/autoApprovalReview/completed" || method == "guardianWarning") {
+	if c.runtimePolicy.isPermissionProfile() && (method == "item/autoApprovalReview/started" || method == "item/autoApprovalReview/completed" || method == "guardianWarning") {
 		c.notificationProtocol = "raw"
 		c.handleRawNotification(method, params)
 		return
@@ -2595,7 +2593,7 @@ func (c *codexClient) handleRawNotification(method string, params map[string]any
 
 	switch method {
 	case "item/autoApprovalReview/started", "item/autoApprovalReview/completed", "guardianWarning":
-		if c.permissionPolicy != nil {
+		if c.runtimePolicy.isPermissionProfile() {
 			c.handleManagedReviewNotification(method, params)
 		}
 	case "turn/started":
