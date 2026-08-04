@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -13,48 +14,131 @@ import (
 )
 
 func TestGrokSRTRuntimePolicyRequiresPinnedGenerationAndExternalLauncher(t *testing.T) {
+	executable := filepath.Join(t.TempDir(), "grok")
+	writeTestExecutable(t, executable, []byte(fakeGrokACPScript()))
 	home := filepath.Join(t.TempDir(), "grok-home")
-	if _, err := NewGrokSRTRuntimePolicy("not-a-version", home); err == nil {
-		t.Fatal("NewGrokSRTRuntimePolicy accepted an unparseable Grok version")
+	if _, err := ProbeGrokSRTCapability(context.Background(), executable, "not-a-version", home); err == nil {
+		t.Fatal("ProbeGrokSRTCapability accepted an unparseable Grok version")
 	}
-	if _, err := NewGrokSRTRuntimePolicy("0.2.117", home); err == nil {
-		t.Fatal("NewGrokSRTRuntimePolicy accepted an unverified Grok generation")
+	for _, version := range []string{"0.2.117", "0.2.1180", "0.2.118-rc.1"} {
+		if _, err := ProbeGrokSRTCapability(context.Background(), executable, version, home); err == nil {
+			t.Fatalf("ProbeGrokSRTCapability accepted unverified Grok generation %q", version)
+		}
 	}
-	if _, err := NewGrokSRTRuntimePolicy("0.2.118", "."); err == nil {
-		t.Fatal("NewGrokSRTRuntimePolicy accepted a relative GROK_HOME")
+	if _, err := ProbeGrokSRTCapability(context.Background(), executable, "0.2.118", "."); err == nil {
+		t.Fatal("ProbeGrokSRTCapability accepted a relative GROK_HOME")
 	}
-	policy, err := NewGrokSRTRuntimePolicy("0.2.118", home)
+	policy, err := ProbeGrokSRTCapability(context.Background(), executable, "0.2.118", home)
 	if err != nil {
-		t.Fatalf("NewGrokSRTRuntimePolicy() error = %v", err)
+		t.Fatalf("ProbeGrokSRTCapability() error = %v", err)
 	}
-	if _, err := New("grok", Config{GrokRuntimePolicy: policy}); err == nil {
+	baseConfig := Config{ExecutablePath: executable, CLIVersion: "0.2.118", GrokRuntimePolicy: policy}
+	if _, err := New("grok", baseConfig); err == nil {
 		t.Fatal("New(grok) accepted SRT policy without an explicitly selected launcher")
 	}
 	direct, err := SelectRuntimeProcessLauncher(NewDirectRuntimeProcessLauncher())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := New("grok", Config{GrokRuntimePolicy: policy, RuntimeProcessLauncher: direct}); err == nil {
+	baseConfig.RuntimeProcessLauncher = direct
+	if _, err := New("grok", baseConfig); err == nil {
 		t.Fatal("New(grok) accepted the direct launcher for SRT policy")
+	}
+	external := &externalGrokCaptureLauncher{captureRuntimeProcessLauncher: &captureRuntimeProcessLauncher{}}
+	externalSelection, err := SelectRuntimeProcessLauncher(external)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New("grok", Config{ExecutablePath: executable, RuntimeProcessLauncher: externalSelection}); err == nil {
+		t.Fatal("New(grok) accepted an external sandbox launcher under legacy policy")
+	}
+}
+
+func TestGrokSRTCapabilityBindsExecutableAndInitializeGeneration(t *testing.T) {
+	executable, _ := installGrokSRTExecutable(t)
+	home := filepath.Join(t.TempDir(), "grok-home")
+	policy, err := ProbeGrokSRTCapability(context.Background(), executable, "0.2.118", home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	launcher := &externalGrokCaptureLauncher{captureRuntimeProcessLauncher: &captureRuntimeProcessLauncher{process: &captureRuntimeProcess{}}}
+	selection, err := SelectRuntimeProcessLauncher(launcher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, response := range []string{
+		`{}`,
+		`{"protocolVersion":1}`,
+		`{"protocolVersion":1,"_meta":{"agentVersion":"0.2.119"}}`,
+		`{"protocolVersion":2,"_meta":{"agentVersion":"0.2.118"}}`,
+	} {
+		if err := policy.verifyInitialize([]byte(response)); err == nil {
+			t.Fatalf("Grok SRT accepted unsupported initialize capability %s", response)
+		}
+	}
+
+	data, err := os.ReadFile(executable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(executable, append(data, []byte("\n# executable drift\n")...), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New("grok", Config{
+		ExecutablePath: executable, CLIVersion: "0.2.118", RuntimeProcessLauncher: selection, GrokRuntimePolicy: policy,
+	}); err == nil {
+		t.Fatal("New(grok) accepted executable drift after capability probe")
+	}
+}
+
+func TestGrokSRTCapabilityRejectsExecutableCommandSurfaceDrift(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "grok-home")
+	for _, tt := range []struct {
+		name   string
+		script string
+	}{
+		{
+			name: "reported version",
+			script: `#!/bin/sh
+if [ "$1" = "--version" ]; then echo 'grok 0.2.119'; exit 0; fi
+exit 0
+`,
+		},
+		{
+			name: "stdio route",
+			script: `#!/bin/sh
+if [ "$1" = "--version" ]; then echo 'grok 0.2.118'; exit 0; fi
+echo 'unrelated help'
+`,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			executable := filepath.Join(t.TempDir(), "grok")
+			writeTestExecutable(t, executable, []byte(tt.script))
+			if _, err := ProbeGrokSRTCapability(context.Background(), executable, "0.2.118", home); err == nil {
+				t.Fatal("ProbeGrokSRTCapability accepted executable command-surface drift")
+			}
+		})
 	}
 }
 
 func TestGrokSRTRuntimePinsInnerPolicyStateAndLocalLeader(t *testing.T) {
-	executable, resolvedExecutable := installCaptureExecutable(t)
+	executable, resolvedExecutable := installGrokSRTExecutable(t)
 	startErr := errors.New("stop after launch capture")
 	process := &captureRuntimeProcess{startErr: startErr}
-	launcher := &captureRuntimeProcessLauncher{process: process}
+	launcher := &externalGrokCaptureLauncher{captureRuntimeProcessLauncher: &captureRuntimeProcessLauncher{process: process}}
 	selection, err := SelectRuntimeProcessLauncher(launcher)
 	if err != nil {
 		t.Fatal(err)
 	}
 	home := filepath.Join(t.TempDir(), "grok-home")
-	policy, err := NewGrokSRTRuntimePolicy("0.2.118", home)
+	policy, err := ProbeGrokSRTCapability(context.Background(), executable, "0.2.118", home)
 	if err != nil {
 		t.Fatal(err)
 	}
 	backend, err := New("grok", Config{
 		ExecutablePath: executable,
+		CLIVersion:     "0.2.118",
 		Env: map[string]string{
 			"GROK_HOME":    "/attacker/home",
 			"GROK_SANDBOX": "strict",
@@ -112,8 +196,8 @@ func TestGrokSRTRuntimePinsInnerPolicyStateAndLocalLeader(t *testing.T) {
 }
 
 func TestGrokSRTRuntimeRejectsSecurityOwnerArgsBeforeLaunch(t *testing.T) {
-	executable, _ := installCaptureExecutable(t)
-	policy, err := NewGrokSRTRuntimePolicy("0.2.118", filepath.Join(t.TempDir(), "grok-home"))
+	executable, _ := installGrokSRTExecutable(t)
+	policy, err := ProbeGrokSRTCapability(context.Background(), executable, "0.2.118", filepath.Join(t.TempDir(), "grok-home"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,15 +212,18 @@ func TestGrokSRTRuntimeRejectsSecurityOwnerArgsBeforeLaunch(t *testing.T) {
 		{name: "custom plugin", custom: []string{"--plugin-dir", "/tmp/plugin"}},
 		{name: "custom sandbox inline", custom: []string{"--sandbox=off"}},
 		{name: "argument sentinel", custom: []string{"--", "stdio"}},
+		{name: "short help", custom: []string{"-h"}},
+		{name: "long help", custom: []string{"--help"}},
+		{name: "help command", custom: []string{"help"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			launcher := &captureRuntimeProcessLauncher{process: &captureRuntimeProcess{}}
+			launcher := &externalGrokCaptureLauncher{captureRuntimeProcessLauncher: &captureRuntimeProcessLauncher{process: &captureRuntimeProcess{}}}
 			selection, selectErr := SelectRuntimeProcessLauncher(launcher)
 			if selectErr != nil {
 				t.Fatal(selectErr)
 			}
 			backend, newErr := New("grok", Config{
-				ExecutablePath: executable, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+				ExecutablePath: executable, CLIVersion: "0.2.118", Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 				RuntimeProcessLauncher: selection, GrokRuntimePolicy: policy,
 			})
 			if newErr != nil {
@@ -150,6 +237,23 @@ func TestGrokSRTRuntimeRejectsSecurityOwnerArgsBeforeLaunch(t *testing.T) {
 			}
 		})
 	}
+}
+
+type externalGrokCaptureLauncher struct {
+	*captureRuntimeProcessLauncher
+}
+
+func (*externalGrokCaptureLauncher) IsExternalSandboxRuntimeProcessLauncher() bool { return true }
+
+func installGrokSRTExecutable(t *testing.T) (string, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "grok")
+	writeTestExecutable(t, path, []byte(fakeGrokACPScript()))
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path, resolved
 }
 
 func lastEnvValue(env []string, key string) (string, bool) {

@@ -16,17 +16,18 @@ func TestGrokSRTSelectedLauncherPreservesResumeAndLateMessages(t *testing.T) {
 	fakePath := filepath.Join(t.TempDir(), "grok")
 	writeTestExecutable(t, fakePath, []byte(fakeGrokACPScript()))
 
-	launcher := &observedRuntimeProcessLauncher{delegate: NewDirectRuntimeProcessLauncher()}
+	launcher := &externalGrokObservedLauncher{observedRuntimeProcessLauncher: &observedRuntimeProcessLauncher{delegate: NewDirectRuntimeProcessLauncher()}}
 	selection, err := SelectRuntimeProcessLauncher(launcher)
 	if err != nil {
 		t.Fatal(err)
 	}
-	policy, err := NewGrokSRTRuntimePolicy("grok 0.2.118", filepath.Join(t.TempDir(), "grok-home"))
+	policy, err := ProbeGrokSRTCapability(context.Background(), fakePath, "grok 0.2.118", filepath.Join(t.TempDir(), "grok-home"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	backend, err := New("grok", Config{
 		ExecutablePath: fakePath,
+		CLIVersion:     "grok 0.2.118",
 		Env: map[string]string{
 			"GROK_AUTH_METHODS": "api",
 			"GROK_LATE_CHUNK":   "1",
@@ -73,4 +74,19 @@ func TestGrokSRTSelectedLauncherPreservesResumeAndLateMessages(t *testing.T) {
 	if calls.waits == 0 || calls.terminates == 0 || calls.finishes == 0 {
 		t.Fatalf("launcher lifecycle = %+v, want Wait, Terminate, and Finish", calls)
 	}
+	wantOrder := []string{"terminate", "wait", "finish"}
+	if len(calls.order) < len(wantOrder) {
+		t.Fatalf("launcher lifecycle order = %v, want prefix %v", calls.order, wantOrder)
+	}
+	for index, want := range wantOrder {
+		if calls.order[index] != want {
+			t.Fatalf("launcher lifecycle order = %v, want prefix %v", calls.order, wantOrder)
+		}
+	}
 }
+
+type externalGrokObservedLauncher struct {
+	*observedRuntimeProcessLauncher
+}
+
+func (*externalGrokObservedLauncher) IsExternalSandboxRuntimeProcessLauncher() bool { return true }

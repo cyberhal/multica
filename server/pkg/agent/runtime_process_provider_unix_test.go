@@ -220,6 +220,7 @@ type observedLifecycleCalls struct {
 	waits      int
 	terminates int
 	finishes   int
+	order      []string
 }
 
 type observedRuntimeProcess struct {
@@ -234,6 +235,7 @@ type observedRuntimeProcess struct {
 func (p *observedRuntimeProcess) Wait() error {
 	p.mu.Lock()
 	p.calls.waits++
+	p.calls.order = append(p.calls.order, "wait")
 	p.mu.Unlock()
 	return p.RuntimeProcess.Wait()
 }
@@ -241,6 +243,7 @@ func (p *observedRuntimeProcess) Wait() error {
 func (p *observedRuntimeProcess) Terminate(ctx context.Context) error {
 	p.mu.Lock()
 	p.calls.terminates++
+	p.calls.order = append(p.calls.order, "terminate")
 	p.mu.Unlock()
 	return errors.Join(p.RuntimeProcess.Terminate(ctx), p.terminateErr)
 }
@@ -248,6 +251,7 @@ func (p *observedRuntimeProcess) Terminate(ctx context.Context) error {
 func (p *observedRuntimeProcess) Finish() error {
 	p.mu.Lock()
 	p.calls.finishes++
+	p.calls.order = append(p.calls.order, "finish")
 	p.mu.Unlock()
 	return errors.Join(p.RuntimeProcess.Finish(), p.finishErr)
 }
@@ -255,5 +259,7 @@ func (p *observedRuntimeProcess) Finish() error {
 func (p *observedRuntimeProcess) callsSnapshot() observedLifecycleCalls {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.calls
+	snapshot := p.calls
+	snapshot.order = append([]string(nil), p.calls.order...)
+	return snapshot
 }

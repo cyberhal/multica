@@ -109,6 +109,9 @@ func (s *grokMessageStream) close() {
 }
 
 func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptions) (session *Session, retErr error) {
+	if err := b.cfg.GrokRuntimePolicy.validate(b.cfg); err != nil {
+		return nil, err
+	}
 	execPath := b.cfg.ExecutablePath
 	if execPath == "" {
 		execPath = "grok"
@@ -116,6 +119,9 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 	resolvedExecPath, err := exec.LookPath(execPath)
 	if err != nil {
 		return nil, fmt.Errorf("grok executable not found at %q: %w", execPath, err)
+	}
+	if b.cfg.GrokRuntimePolicy.externalSRT() {
+		resolvedExecPath = b.cfg.GrokRuntimePolicy.executablePath
 	}
 
 	// Translate the agent's mcp_config (Claude-style object of objects) into
@@ -318,6 +324,12 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 		})
 		if err != nil {
 			finalStatus, finalError = classifyACPSetupFailure("grok", timeout, runCtx.Err(), err, fmt.Sprintf("grok initialize failed: %v", err))
+			sendResult(Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()})
+			return
+		}
+		if err := b.cfg.GrokRuntimePolicy.verifyInitialize(initResult); err != nil {
+			finalStatus = "failed"
+			finalError = fmt.Sprintf("grok SRT capability verification failed: %v", err)
 			sendResult(Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()})
 			return
 		}

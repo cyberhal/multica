@@ -28,6 +28,16 @@ func TestNewReturnsGrokBackend(t *testing.T) {
 // returning sessionId + models, session/prompt returning stopReason=end_turn.
 func fakeGrokACPScript() string {
 	return `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  printf '%s\n' 'grok 0.2.118 (test-contract)'
+  exit 0
+fi
+case " $* " in
+  *" stdio --help "*)
+    printf '%s\n' 'Usage: grok agent stdio [OPTIONS]'
+    exit 0
+    ;;
+esac
 seen_stdio=
 for arg in "$@"; do
   if [ -n "$GROK_ARGS_FILE" ]; then
@@ -51,16 +61,16 @@ while IFS= read -r line; do
     *'"method":"initialize"'*)
       case "$GROK_AUTH_METHODS" in
         none)
-          printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"authMethods":[],"agentCapabilities":{"loadSession":true,"mcpCapabilities":{"http":true,"sse":true}}}}\n' "$id"
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"authMethods":[],"agentCapabilities":{"loadSession":true,"mcpCapabilities":{"http":true,"sse":true}},"_meta":{"agentVersion":"0.2.118"}}}\n' "$id"
           ;;
         api)
-          printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"authMethods":[{"id":"xai.api_key","name":"API key"}],"agentCapabilities":{"loadSession":true,"mcpCapabilities":{"http":true,"sse":true}}}}\n' "$id"
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"authMethods":[{"id":"xai.api_key","name":"API key"}],"agentCapabilities":{"loadSession":true,"mcpCapabilities":{"http":true,"sse":true}},"_meta":{"agentVersion":"0.2.118"}}}\n' "$id"
           ;;
         unknown)
-          printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"authMethods":[{"id":"future_method","name":"Future"}],"agentCapabilities":{"loadSession":true,"mcpCapabilities":{"http":true,"sse":true}}}}\n' "$id"
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"authMethods":[{"id":"future_method","name":"Future"}],"agentCapabilities":{"loadSession":true,"mcpCapabilities":{"http":true,"sse":true}},"_meta":{"agentVersion":"0.2.118"}}}\n' "$id"
           ;;
         *)
-          printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"authMethods":[{"id":"cached_token","name":"Cached login"},{"id":"xai.api_key","name":"API key"}],"agentCapabilities":{"loadSession":true,"mcpCapabilities":{"http":true,"sse":true}}}}\n' "$id"
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"authMethods":[{"id":"cached_token","name":"Cached login"},{"id":"xai.api_key","name":"API key"}],"agentCapabilities":{"loadSession":true,"mcpCapabilities":{"http":true,"sse":true}},"_meta":{"agentVersion":"0.2.118"}}}\n' "$id"
           ;;
       esac
       ;;

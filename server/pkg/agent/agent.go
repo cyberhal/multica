@@ -342,7 +342,7 @@ func New(agentType string, cfg Config) (Backend, error) {
 	case "traecli":
 		return &traecliBackend{cfg: cfg}, nil
 	case "grok":
-		if err := cfg.GrokRuntimePolicy.validate(cfg.RuntimeProcessLauncher); err != nil {
+		if err := cfg.GrokRuntimePolicy.validate(cfg); err != nil {
 			return nil, err
 		}
 		return &grokBackend{cfg: cfg}, nil

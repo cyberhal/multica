@@ -1,6 +1,6 @@
 # Slice 08 — Grok Build CLI SRT adapter
 
-**Status:** implementation complete; independent high-risk review pending
+**Status:** implementation complete; independent high-risk review findings fixed; directed recheck pending
 
 **Depends on:** Slices 01–04
 
@@ -43,7 +43,10 @@ go test ./pkg/agent ./internal/daemon/execenv ./internal/daemon \
   -run 'Grok.*SRT|GrokTaskState|AlwaysApprove|LateNotification|ACP.*Cancel' -count=1
 ```
 
-The fake Grok ACP runtime writes/resumes state, emits a permission/late notification, spawns a grandchild and exits through a capturing SRT launcher.
+The fake Grok ACP runtime proves exact executable/version capability binding,
+resume, late-notification drain, and ordered launcher cleanup. Generic SRT
+boundary tests in Slices 01 and 03 remain the source of truth for descendant
+containment rather than replacing the real launcher with a provider test fake.
 
 ## Verification gates
 
@@ -84,6 +87,16 @@ Allowing Grok's native OS sandbox to remain nested, allowing auto-update, or mak
   `[sandbox] profile`, and `--no-leader` forces the ACP agent to remain local
   rather than delegating tools to a shared leader. SRT selection is therefore
   gated to that exact semantic version and owns both settings.
+- Selection executes the canonical binary's `--version` and exact ACP stdio
+  help route, hashes that binary before and after the probe, and binds its
+  canonical path, digest, configured version, and task-local `GROK_HOME` into
+  an immutable policy. Construction and execution revalidate those facts, and
+  the ACP initialize response must report protocol version 1 and agent version
+  `0.2.118` before authentication or any session/prompt request.
+- External SRT identity is an explicit launcher capability, not an inference
+  from “not the direct launcher.” The legacy and external policies reject the
+  opposite launcher in both directions, so `--sandbox off --always-approve`
+  cannot be reached through a wrapped direct launcher.
 - The same bundled documentation defines `--no-subagents` separately from
   `--no-leader` and documents blocking plus background subagents. The adapter
   does not inject `--no-subagents`; async/background semantics remain the
@@ -100,8 +113,12 @@ Allowing Grok's native OS sandbox to remain nested, allowing auto-update, or mak
   tool/plugin ownership fail before launcher preparation. Legacy argv remains
   unchanged.
 - The selected-launcher fake ACP test exercises resume, late notification
-  drain, and observed Wait/Terminate/Finish ordering. A deliberate
+  drain, and observed Terminate/Wait/Finish ordering. Transport-ending `-h`,
+  `--help`, and `help` values are rejected with the rest of the security-owned
+  argv before launcher preparation. A deliberate
   `GROK_SANDBOX=strict` fault made the policy test fail before restoration.
-  Focused/race tests, full `pkg/agent` and `execenv` packages, vet, and
-  Linux/Windows compile-only gates pass. Real-runtime and real-SRT smoke remains
-  owned by Slice 09.
+  The first independent high-risk review found three launch-proof gaps: loose
+  caller-supplied version identity, inferred external-launcher identity, and
+  unblocked help routing. All three are covered by the policy and regressions
+  above; the original reviewer must still perform the directed recheck.
+  Real-runtime and real-SRT smoke remains owned by Slice 09.
