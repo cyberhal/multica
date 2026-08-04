@@ -1,6 +1,8 @@
 package execenv
 
 import (
+	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -145,6 +147,49 @@ func TestPrepareTaskSandboxPathsWithoutIssueState(t *testing.T) {
 	}
 	if len(paths.WritableRoots()) != 4 {
 		t.Fatalf("WritableRoots() = %#v", paths.WritableRoots())
+	}
+}
+
+func TestPrepareTaskSandboxPathsCleansTaskLocalRootsAfterMaterializationFailure(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "env")
+	work := filepath.Join(root, "workdir")
+	storage := filepath.Join(base, "issue-storage")
+	for _, dir := range []string{work, storage} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	workSentinel := filepath.Join(work, "keep")
+	if err := os.WriteFile(workSentinel, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	input := TaskSandboxPathInput{
+		RootDir: root, WorkDir: work, Provider: "claude",
+		PersistIssueState: true, IssueStateStorageRoot: storage,
+		Profile: "default", WorkspaceID: "workspace", AgentID: "agent", IssueID: "issue",
+	}
+	wantErr := errors.New("injected task HOME failure")
+	_, err := prepareTaskSandboxPaths(input, func(string, *slog.Logger) error { return wantErr })
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("prepareTaskSandboxPaths() error = %v, want %v", err, wantErr)
+	}
+	taskTemp, tempErr := taskTempPathForEnvRoot(root)
+	if tempErr != nil {
+		t.Fatal(tempErr)
+	}
+	for _, removed := range []string{
+		filepath.Join(root, taskSandboxHomeDirName),
+		taskTemp,
+		filepath.Join(root, taskSandboxControlDirName),
+		filepath.Join(root, taskSandboxStatePrefix+"claude"),
+	} {
+		if _, statErr := os.Lstat(removed); !os.IsNotExist(statErr) {
+			t.Fatalf("partial preparation retained %q: %v", removed, statErr)
+		}
+	}
+	if _, statErr := os.Stat(workSentinel); statErr != nil {
+		t.Fatalf("partial cleanup touched workdir: %v", statErr)
 	}
 }
 

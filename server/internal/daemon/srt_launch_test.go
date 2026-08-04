@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -115,6 +116,52 @@ func TestPrepareAnthropicSRTLaunchSnapshotNeverFallsBackWhenLauncherFails(t *tes
 	}
 	if resolver.calls != 1 {
 		t.Fatalf("resolver calls = %d, want exactly one", resolver.calls)
+	}
+}
+
+func TestPrepareAnthropicSRTLaunchSnapshotResolvesInstallationBeforeClaudePolicy(t *testing.T) {
+	if os.PathSeparator != '/' {
+		t.Skip("shell fixture requires a POSIX host")
+	}
+	t.Setenv("HOME", t.TempDir())
+	installationMarker := filepath.Join(t.TempDir(), "installation-resolved")
+	claudePath := filepath.Join(t.TempDir(), "claude")
+	script := fmt.Sprintf(`#!/bin/sh
+if [ ! -f %q ]; then
+  printf 'capability probe ran before SRT installation resolution\n' >&2
+  exit 23
+fi
+printf '%%s\n' '--permission-mode bypassPermissions --settings --setting-sources --mcp-config --strict-mcp-config --bg --background'
+`, installationMarker)
+	if err := os.WriteFile(claudePath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	resolver := &staticSRTInstallationResolver{
+		installation: srt.Installation{Version: srt.SupportedVersion},
+		onResolve: func() {
+			if err := os.WriteFile(installationMarker, []byte("resolved"), 0o600); err != nil {
+				t.Errorf("write installation marker: %v", err)
+			}
+		},
+	}
+	d := &Daemon{
+		cfg:                     Config{ServerBaseURL: "http://localhost:8080", HealthPort: 19514},
+		srtInstallationResolver: resolver,
+		srtLauncherFactory: func(srt.Installation, srt.Policy) (agent.RuntimeProcessLauncher, error) {
+			return &daemonTestExternalLauncher{RuntimeProcessLauncher: agent.NewDirectRuntimeProcessLauncher()}, nil
+		},
+	}
+	_, err := d.prepareAnthropicSRTLaunchSnapshot(context.Background(), anthropicSRTLaunchInput{
+		Provider:       "claude",
+		ExecutablePath: claudePath,
+		CLIVersion:     agent.ClaudeSRTVerifiedVersion,
+		Paths:          testAnthropicSRTPaths(t, "claude"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolver.calls != 1 {
+		t.Fatalf("resolver calls = %d, want 1", resolver.calls)
 	}
 }
 

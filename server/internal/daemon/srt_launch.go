@@ -53,6 +53,9 @@ func (d *Daemon) prepareAnthropicSRTLaunchSnapshot(ctx context.Context, input an
 		codexRuntimePolicy:    agent.NewCodexLegacyRuntimePolicy(),
 	}
 	managedEnvironment := execenv.TaskSandboxEnv(input.Paths)
+	var kimiCapability agent.KimiSRTCapability
+	var kimiStateHome string
+	var grokStateHome string
 
 	// Provider state is materialized before host SRT resolution. If a later
 	// capability step fails, runTask's TaskPaths owner still removes every
@@ -90,12 +93,7 @@ func (d *Daemon) prepareAnthropicSRTLaunchSnapshot(ctx context.Context, input an
 		if err != nil {
 			return anthropicSRTLaunchSnapshot{}, fmt.Errorf("prepare Claude external-SRT state: %w", err)
 		}
-		policy, err := agent.ProbeClaudeSRTCapability(ctx, input.ExecutablePath, input.CLIVersion)
-		if err != nil {
-			return anthropicSRTLaunchSnapshot{}, fmt.Errorf("prove Claude external-SRT capability: %w", err)
-		}
 		layerExactManagedEnvironment(managedEnvironment, state.Env)
-		snapshot.claudeRuntimePolicy = policy
 		snapshot.claudeTaskState = state.SRTTaskState
 		snapshot.claudeSettingsPath = state.SettingsPath
 		snapshot.claudeManagedMCPConfigPath = state.MCPConfigPath
@@ -116,25 +114,18 @@ func (d *Daemon) prepareAnthropicSRTLaunchSnapshot(ctx context.Context, input an
 		if err != nil {
 			return anthropicSRTLaunchSnapshot{}, fmt.Errorf("prepare Kimi Code external-SRT state: %w", err)
 		}
-		policy, err := agent.NewKimiSRTRuntimePolicy(capability, state.Home)
-		if err != nil {
-			return anthropicSRTLaunchSnapshot{}, fmt.Errorf("construct Kimi Code external-SRT policy: %w", err)
-		}
 		layerExactManagedEnvironment(managedEnvironment, state.Env)
 		snapshot.backendExecutablePath = capability.ExecutablePath()
 		snapshot.backendCLIVersion = capability.Version()
-		snapshot.kimiRuntimePolicy = policy
+		kimiCapability = capability
+		kimiStateHome = state.Home
 	case "grok":
 		state, err := execenv.PrepareGrokTaskState(input.Paths, "")
 		if err != nil {
 			return anthropicSRTLaunchSnapshot{}, fmt.Errorf("prepare Grok external-SRT state: %w", err)
 		}
-		policy, err := agent.ProbeGrokSRTCapability(ctx, input.ExecutablePath, input.CLIVersion, state.Home())
-		if err != nil {
-			return anthropicSRTLaunchSnapshot{}, fmt.Errorf("prove Grok external-SRT capability: %w", err)
-		}
 		layerExactManagedEnvironment(managedEnvironment, state.Env())
-		snapshot.grokRuntimePolicy = policy
+		grokStateHome = state.Home()
 	default:
 		return anthropicSRTLaunchSnapshot{}, fmt.Errorf("anthropic SRT does not support provider %q", input.Provider)
 	}
@@ -155,10 +146,26 @@ func (d *Daemon) prepareAnthropicSRTLaunchSnapshot(ctx context.Context, input an
 	if err != nil {
 		return anthropicSRTLaunchSnapshot{}, fmt.Errorf("select anthropic SRT launcher: %w", err)
 	}
-	if input.Provider == "codex" {
+	switch input.Provider {
+	case "codex":
 		snapshot.codexRuntimePolicy, err = agent.NewCodexExternalSRTRuntimePolicy(launcher, snapshot.codexHome)
 		if err != nil {
 			return anthropicSRTLaunchSnapshot{}, fmt.Errorf("construct Codex external-SRT policy: %w", err)
+		}
+	case "claude":
+		snapshot.claudeRuntimePolicy, err = agent.ProbeClaudeSRTCapability(ctx, input.ExecutablePath, input.CLIVersion)
+		if err != nil {
+			return anthropicSRTLaunchSnapshot{}, fmt.Errorf("prove Claude external-SRT capability: %w", err)
+		}
+	case "kimi":
+		snapshot.kimiRuntimePolicy, err = agent.NewKimiSRTRuntimePolicy(kimiCapability, kimiStateHome)
+		if err != nil {
+			return anthropicSRTLaunchSnapshot{}, fmt.Errorf("construct Kimi Code external-SRT policy: %w", err)
+		}
+	case "grok":
+		snapshot.grokRuntimePolicy, err = agent.ProbeGrokSRTCapability(ctx, input.ExecutablePath, input.CLIVersion, grokStateHome)
+		if err != nil {
+			return anthropicSRTLaunchSnapshot{}, fmt.Errorf("prove Grok external-SRT capability: %w", err)
 		}
 	}
 

@@ -90,6 +90,10 @@ type TaskSandboxPathInput struct {
 // parent, and it fails closed when an existing owned slot changes type,
 // ownership, or becomes a symlink.
 func PrepareTaskSandboxPaths(input TaskSandboxPathInput) (sandbox.TaskPaths, error) {
+	return prepareTaskSandboxPaths(input, prepareTaskHome)
+}
+
+func prepareTaskSandboxPaths(input TaskSandboxPathInput, prepareHome func(string, *slog.Logger) error) (paths sandbox.TaskPaths, returnErr error) {
 	root, err := canonicalOwnedDirectory("task environment root", input.RootDir)
 	if err != nil {
 		return sandbox.TaskPaths{}, err
@@ -111,20 +115,9 @@ func PrepareTaskSandboxPaths(input TaskSandboxPathInput) (sandbox.TaskPaths, err
 		return sandbox.TaskPaths{}, err
 	}
 
-	issueStateDir := ""
-	if input.PersistIssueState {
-		storage, err := canonicalOwnedDirectory("issue state storage root", input.IssueStateStorageRoot)
-		if err != nil {
-			return sandbox.TaskPaths{}, err
-		}
-		if isPathUnder(root, storage) {
-			return sandbox.TaskPaths{}, errors.New("sandbox issue state storage must be outside the task environment root")
-		}
-		key, err := issueStateKey(input, provider)
-		if err != nil {
-			return sandbox.TaskPaths{}, err
-		}
-		issueStateDir = filepath.Join(storage, taskSandboxIssuePrefix+provider+"-"+key)
+	issueStateDir, err := taskSandboxIssueStatePath(root, provider, input)
+	if err != nil {
+		return sandbox.TaskPaths{}, err
 	}
 
 	rootSlots := []struct{ label, path string }{
@@ -148,6 +141,16 @@ func PrepareTaskSandboxPaths(input TaskSandboxPathInput) (sandbox.TaskPaths, err
 			}
 		}
 	}
+	cleanupOnError := true
+	defer func() {
+		if returnErr == nil || !cleanupOnError {
+			return
+		}
+		paths = sandbox.TaskPaths{}
+		if cleanupErr := cleanupTaskSandboxLocalDirectories(taskHome, taskTemp, controlDir, taskStateDir); cleanupErr != nil {
+			returnErr = errors.Join(returnErr, fmt.Errorf("clean up partially prepared sandbox task paths: %w", cleanupErr))
+		}
+	}()
 	for _, item := range []struct{ label, path string }{
 		{label: "task HOME", path: taskHome},
 		{label: "task temp", path: taskTemp},
@@ -158,7 +161,7 @@ func PrepareTaskSandboxPaths(input TaskSandboxPathInput) (sandbox.TaskPaths, err
 			return sandbox.TaskPaths{}, err
 		}
 	}
-	if err := prepareTaskHome(taskHome, input.Logger); err != nil {
+	if err := prepareHome(taskHome, input.Logger); err != nil {
 		return sandbox.TaskPaths{}, fmt.Errorf("prepare sandbox task HOME: %w", err)
 	}
 
@@ -172,10 +175,47 @@ func PrepareTaskSandboxPaths(input TaskSandboxPathInput) (sandbox.TaskPaths, err
 		}
 	}
 
-	return sandbox.NewTaskPaths(sandbox.TaskPathInput{
+	paths, returnErr = sandbox.NewTaskPaths(sandbox.TaskPathInput{
 		WorkDir: workDir, TaskHome: taskHome, TaskTemp: taskTemp,
 		ControlDir: controlDir, TaskStateDir: taskStateDir, IssueStateDir: issueStateDir,
 	})
+	if returnErr == nil {
+		cleanupOnError = false
+	}
+	return paths, returnErr
+}
+
+// TaskSandboxIssueStatePath resolves the exact persistent state path without
+// creating or refreshing the leaf. The daemon uses it to acquire the GC active
+// guard before PrepareTaskSandboxPaths can touch resume state.
+func TaskSandboxIssueStatePath(input TaskSandboxPathInput) (string, error) {
+	root, err := canonicalOwnedDirectory("task environment root", input.RootDir)
+	if err != nil {
+		return "", err
+	}
+	provider, err := canonicalProviderName(input.Provider)
+	if err != nil {
+		return "", err
+	}
+	return taskSandboxIssueStatePath(root, provider, input)
+}
+
+func taskSandboxIssueStatePath(root, provider string, input TaskSandboxPathInput) (string, error) {
+	if !input.PersistIssueState {
+		return "", nil
+	}
+	storage, err := canonicalOwnedDirectory("issue state storage root", input.IssueStateStorageRoot)
+	if err != nil {
+		return "", err
+	}
+	if isPathUnder(root, storage) {
+		return "", errors.New("sandbox issue state storage must be outside the task environment root")
+	}
+	key, err := issueStateKey(input, provider)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(storage, taskSandboxIssuePrefix+provider+"-"+key), nil
 }
 
 // IsTaskSandboxIssueStateDirName recognizes only directories created by
@@ -224,12 +264,16 @@ func lexicalPathsOverlap(left, right string) bool {
 // under the existing environment lifecycle, and issue-persistent state is
 // never touched.
 func CleanupTaskSandboxPaths(paths sandbox.TaskPaths) error {
+	return cleanupTaskSandboxLocalDirectories(paths.TaskHome(), paths.TaskTemp(), paths.ControlDir(), paths.TaskStateDir())
+}
+
+func cleanupTaskSandboxLocalDirectories(taskHome, taskTemp, controlDir, taskStateDir string) error {
 	var errs []error
 	for _, item := range []struct{ label, path string }{
-		{label: "task HOME", path: paths.TaskHome()},
-		{label: "task temp", path: paths.TaskTemp()},
-		{label: "sandbox control", path: paths.ControlDir()},
-		{label: "provider task state", path: paths.TaskStateDir()},
+		{label: "task HOME", path: taskHome},
+		{label: "task temp", path: taskTemp},
+		{label: "sandbox control", path: controlDir},
+		{label: "provider task state", path: taskStateDir},
 	} {
 		if err := removeOwnedDirectory(item.label, item.path); err != nil {
 			errs = append(errs, err)

@@ -4249,8 +4249,7 @@ func gateResumeToReusedWorkdir(task *Task, taskCtx *execenv.TaskContextForEnv, e
 	if !reused && task.PriorSessionID != "" {
 		taskLog.Info("dropping prior session: workdir not reused, per-cwd session cannot resolve",
 			"session_id", task.PriorSessionID,
-			"prior_workdir", task.PriorWorkDir,
-			"workdir", envWorkDir,
+			"workdir_reused", false,
 		)
 		task.PriorSessionID = ""
 		taskCtx.PriorSessionResumed = false
@@ -4355,7 +4354,7 @@ func gateCodexResumeToRolloutPresence(task *Task, taskCtx *execenv.TaskContextFo
 		return
 	}
 	taskLog.Warn("dropping prior codex session: rollout not present in task CODEX_HOME; starting a fresh thread",
-		"session_id", task.PriorSessionID, "codex_home", codexHome)
+		"session_id", task.PriorSessionID)
 	task.PriorSessionID = ""
 	taskCtx.PriorSessionResumed = false
 	// The user expected this run to continue the prior conversation; surface the
@@ -4731,8 +4730,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		ok = true
 		d.logger.Info("task uses custom runtime profile command",
 			"task_id", task.ID, "runtime_id", task.RuntimeID,
-			"provider", provider, "command_path", customSpec.path,
-			"fixed_args", len(profileFixedArgs))
+			"provider", provider, "fixed_args", len(profileFixedArgs))
 	} else if ok {
 		// Built-in provider: self-heal a pinned executable path that an in-place
 		// upgrade deleted (MUL-4486). Only reached when no custom profile owns
@@ -5004,15 +5002,15 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 			return TaskResult{}, errors.New("Codex named permission profile preparation returned no exact task temp directory")
 		}
 	} else if sandboxSelection.Policy == SandboxAnthropicSRT {
-		anthropicSRTPaths, err = prepareAnthropicSRTTaskPaths(d.cfg, task, provider, agentID, env, taskLog)
+		var releaseIssueState func()
+		anthropicSRTPaths, releaseIssueState, err = d.prepareAnthropicSRTTaskPaths(task, provider, agentID, env, taskLog)
 		if err != nil {
 			return TaskResult{}, err
 		}
-		taskTempDir = anthropicSRTPaths.TaskTemp()
-		if issueStateDir, ok := anthropicSRTPaths.IssueStateDir(); ok {
-			d.markActiveEnvRoot(issueStateDir)
-			defer d.unmarkActiveEnvRoot(issueStateDir)
+		if releaseIssueState != nil {
+			defer releaseIssueState()
 		}
+		taskTempDir = anthropicSRTPaths.TaskTemp()
 	} else {
 		var tempErr error
 		taskTempDir, tempErr = ensureTaskTempDir(env.RootDir, task.WorkspaceID, task.ID)
@@ -5034,18 +5032,13 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		}()
 	}
 	effectiveCodexHome := env.CodexHome
-	if sandboxSelection.Policy == SandboxAnthropicSRT && provider == "codex" {
-		effectiveCodexHome = anthropicSRTPaths.TaskStateDir()
-		if issueStateDir, ok := anthropicSRTPaths.IssueStateDir(); ok {
-			effectiveCodexHome = issueStateDir
-		}
-	}
 	// Issue #3999 race A: now that env.WorkDir is on disk, transition the
 	// server-side state machine dispatched (or waiting_local_directory) →
 	// running. The legacy path preserves its existing transition point. The
 	// opt-in named-profile path delays this callback until Codex has returned and
-	// the client has verified the effective start/resume policy, but still before
-	// turn/start submits model input.
+	// the client has verified the effective start/resume policy. SRT delays it
+	// until the external runtime is ready (and, for Codex, its thread policy is
+	// verified). Both gates still run before model input is submitted.
 	var startPreparedTaskOnce sync.Once
 	var startPreparedTaskErr error
 	startPreparedTask := func() error {
@@ -5069,52 +5062,6 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	}
 
 	reused := gateResumeToReusedWorkdir(&task, &taskCtx, env.WorkDir, taskLog)
-	// A reused workdir is necessary but not sufficient for a Codex resume: the
-	// prior thread's rollout must actually be present in this task's CODEX_HOME
-	// sessions (MUL-4424 isolates them). Drop the resume before the brief is
-	// generated below if it isn't, so we never tell the agent it is continuing a
-	// conversation Codex will silently restart from scratch.
-	if reused {
-		gateCodexResumeToRolloutPresence(&task, &taskCtx, provider, effectiveCodexHome, taskLog)
-	}
-
-	// Inject runtime-specific config (meta skill) so the agent discovers .agent_context/.
-	runtimeBrief, err := execenv.InjectRuntimeConfig(env.WorkDir, provider, taskCtx)
-	if err != nil {
-		d.logger.Warn("execenv: inject runtime config failed (non-fatal)", "error", err)
-	}
-	// Workdir is preserved for reuse by future tasks on the same (agent,
-	// issue) pair in cloud mode; the work_dir path is stored in DB on task
-	// completion and passed back via PriorWorkDir on the next claim, so
-	// rewriting the marker block in place is the right behavior.
-	//
-	// In local_directory mode the workdir is the user's own repo, reuse is
-	// already disabled above (see localAssignment == nil), and the brief
-	// would otherwise live on inside the user's repository — a subsequent
-	// manual `claude` / `codex` run in that directory would pick
-	// up stale Multica instructions (issue id, trigger comment id, reply
-	// rules) and start acting on the previous task's context. Excise the
-	// marker block on the way out instead.
-	if env.LocalDirectory {
-		defer func() {
-			if cerr := execenv.CleanupRuntimeConfig(env.WorkDir, provider); cerr != nil {
-				d.logger.Warn("execenv: cleanup runtime config failed (non-fatal)", "error", cerr)
-			}
-			// Excise the sidecar tree (.agent_context/, .multica/,
-			// provider-specific .claude/skills/ etc.) that Prepare wrote
-			// into the user's repo. Without this pass the user's tree
-			// accumulates one directory layer per task — see MUL-2784.
-			// CleanupRuntimeConfig handles the runtime brief inside
-			// CLAUDE.md / AGENTS.md; CleanupSidecars handles
-			// every other file Prepare placed under WorkDir. Together
-			// they round-trip the workdir to its exact pre-task bytes.
-			if cerr := execenv.CleanupSidecars(env.RootDir); cerr != nil {
-				d.logger.Warn("execenv: cleanup sidecars failed (non-fatal)", "error", cerr)
-			}
-		}()
-	}
-
-	prompt := BuildPrompt(task, provider)
 
 	// Pass task-scoped auth credentials and context so the spawned agent CLI
 	// can call the Multica API and the local daemon (e.g. `multica repo checkout`).
@@ -5326,6 +5273,52 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	} else if err := configureCodexTaskShellEnvironment(provider, effectiveCodexHome, os.Environ(), agentEnv, agentCustomEnv, d.logger); err != nil {
 		return TaskResult{}, err
 	}
+	// A reused workdir is necessary but not sufficient for a Codex resume: the
+	// prior thread's rollout must actually be present in the final task
+	// CODEX_HOME. SRT obtains that home only from its immutable launch snapshot,
+	// so this gate runs after snapshot construction and before any brief or
+	// prompt can claim the conversation will resume.
+	if reused {
+		gateCodexResumeToRolloutPresence(&task, &taskCtx, provider, effectiveCodexHome, taskLog)
+	}
+
+	// Inject runtime-specific config (meta skill) so the agent discovers .agent_context/.
+	runtimeBrief, err := execenv.InjectRuntimeConfig(env.WorkDir, provider, taskCtx)
+	if err != nil {
+		d.logger.Warn("execenv: inject runtime config failed (non-fatal)", "error", err)
+	}
+	// Workdir is preserved for reuse by future tasks on the same (agent,
+	// issue) pair in cloud mode; the work_dir path is stored in DB on task
+	// completion and passed back via PriorWorkDir on the next claim, so
+	// rewriting the marker block in place is the right behavior.
+	//
+	// In local_directory mode the workdir is the user's own repo, reuse is
+	// already disabled above (see localAssignment == nil), and the brief
+	// would otherwise live on inside the user's repository — a subsequent
+	// manual `claude` / `codex` run in that directory would pick
+	// up stale Multica instructions (issue id, trigger comment id, reply
+	// rules) and start acting on the previous task's context. Excise the
+	// marker block on the way out instead.
+	if env.LocalDirectory {
+		defer func() {
+			if cerr := execenv.CleanupRuntimeConfig(env.WorkDir, provider); cerr != nil {
+				d.logger.Warn("execenv: cleanup runtime config failed (non-fatal)", "error", cerr)
+			}
+			// Excise the sidecar tree (.agent_context/, .multica/,
+			// provider-specific .claude/skills/ etc.) that Prepare wrote
+			// into the user's repo. Without this pass the user's tree
+			// accumulates one directory layer per task — see MUL-2784.
+			// CleanupRuntimeConfig handles the runtime brief inside
+			// CLAUDE.md / AGENTS.md; CleanupSidecars handles
+			// every other file Prepare placed under WorkDir. Together
+			// they round-trip the workdir to its exact pre-task bytes.
+			if cerr := execenv.CleanupSidecars(env.RootDir); cerr != nil {
+				d.logger.Warn("execenv: cleanup sidecars failed (non-fatal)", "error", cerr)
+			}
+		}()
+	}
+
+	prompt := BuildPrompt(task, provider)
 	backend, err := agent.New(provider, agent.Config{
 		ExecutablePath:          backendExecutablePath,
 		CLIVersion:              backendCLIVersion,
@@ -6139,7 +6132,7 @@ func (d *Daemon) executeAndDrain(ctx context.Context, backend agent.Backend, pro
 						go func() {
 							if !waitCodexRolloutPresent(drainCtx, codexHome, sid) {
 								taskLog.Debug("skip pinning codex session: rollout not present before run ended",
-									"session_id", sid, "codex_home", codexHome)
+									"session_id", sid)
 								return
 							}
 							pinCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

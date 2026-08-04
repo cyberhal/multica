@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1762,6 +1763,27 @@ func TestGateResumeToReusedWorkdir(t *testing.T) {
 				t.Fatalf("PriorSessionResumeUnavailable = %v, want %v", taskCtx.PriorSessionResumeUnavailable, wantUnavailable)
 			}
 		})
+	}
+}
+
+func TestResumeGateLogsOmitFilesystemPaths(t *testing.T) {
+	var output bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&output, nil))
+	priorWorkdir := filepath.Join(t.TempDir(), "prior-workdir")
+	currentWorkdir := filepath.Join(t.TempDir(), "current-workdir")
+	task := Task{PriorSessionID: "session-workdir", PriorWorkDir: priorWorkdir}
+	taskCtx := execenv.TaskContextForEnv{PriorSessionResumed: true}
+	gateResumeToReusedWorkdir(&task, &taskCtx, currentWorkdir, logger)
+
+	codexHome := t.TempDir()
+	task = Task{PriorSessionID: "session-rollout"}
+	taskCtx = execenv.TaskContextForEnv{PriorSessionResumed: true}
+	gateCodexResumeToRolloutPresence(&task, &taskCtx, "codex", codexHome, logger)
+
+	for _, path := range []string{priorWorkdir, currentWorkdir, codexHome} {
+		if strings.Contains(output.String(), path) {
+			t.Fatalf("resume gate log exposed filesystem path %q: %s", path, output.String())
+		}
 	}
 }
 

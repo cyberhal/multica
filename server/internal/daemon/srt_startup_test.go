@@ -16,10 +16,14 @@ type staticSRTInstallationResolver struct {
 	installation srt.Installation
 	err          error
 	calls        int
+	onResolve    func()
 }
 
 func (resolver *staticSRTInstallationResolver) Resolve(context.Context, string) (srt.Installation, error) {
 	resolver.calls++
+	if resolver.onResolve != nil {
+		resolver.onResolve()
+	}
 	return resolver.installation, resolver.err
 }
 
