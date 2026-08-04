@@ -1,6 +1,6 @@
 # Slice 09 — Daemon orchestration and platform smokes
 
-**Status:** implementing — daemon orchestration committed as `f542a7840`; independent review and platform smokes pending
+**Status:** complete — orchestration review CLEAN after `73928349a`; repaired macOS and NUC/Linux real-SRT matrices passed
 
 **Depends on:** Slices 02–08
 
@@ -66,6 +66,16 @@ Separately gated, credential-requiring real-runtime smokes run one no-op/tool/st
 - SRT Codex resume gating, execute/drain rollout checks and terminal session persistence all use the snapshot's task/issue `CODEX_HOME`, never the legacy execenv projection.
 - Daemon tests cover resolver/launcher single invocation, no fallback on launcher failure, managed-environment ownership, Codex proof-before-StartTask, Claude probe-before-main/readiness-before-prompt, task-local cleanup, issue-state preservation and normal-log path/token redaction.
 - Validation passed: daemon full package, focused daemon race, focused provider race, `go vet ./internal/daemon ./pkg/agent`, and `git diff --check`. One affected-suite failure under an artificially replaced `HOME` was isolated to the pre-existing Cursor diagnostic-redaction fixture; it passes repeatedly with the real HOME and is unrelated to this slice.
+
+## Review and platform closeout — 2026-08-04
+
+- The independent Slice 09 review initially found four P2 gaps: a pre-active issue-state GC window, missing partial-path rollback, provider-policy construction before installation lock-in, and complete paths in resume/custom-runtime logs. `73928349a` closed all four; the same reviewer re-ran focused/full/race/vet checks and returned CLEAN with no deadlock, double release, cleanup, or behavior finding.
+- `24044f227` adds one bounded readiness event after the exact StartTask gate (`runtime` for Claude/Kimi/Grok; `runtime-and-effective-policy` for Codex) and stabilizes the loaded-host Codex smoke timeout without changing production deadlines.
+- Repaired-code macOS evidence passed the full real filesystem, local-worktree, network, concurrent-task, cancellation/detached-descendant and installed-bridge matrix, plus the production daemon resolver/policy/launcher Codex app-server launch.
+- Repaired-code NUC/Linux evidence passed the same real matrix, including missing dependency rows, namespace capability loss, hostile target PATH, PID-namespace detached reparenting and the production daemon-produced launch. The unprivileged host cannot materialize `/private/tmp/claude`; `/tmp/claude` was exercised on-host while the policy/unit/macOS rows retain evidence for both mandatory aliases.
+- The normal NUC/Linux affected-package suite (`internal/daemon`, `internal/daemon/execenv`, `pkg/agent`, and `pkg/sandbox/srt`) also passed on the repaired commit.
+- Fake daemon end-to-end tasks exercise Codex and Claude. Kimi and Grok exercise the same daemon snapshot/provider seams through their exact adapter/state/launcher tests, but a fully claimed fake daemon task for those two is not separately duplicated.
+- Credential-using real Codex/Claude/Kimi/Grok model smokes were not run: they require separate authenticated-account/quota authorization, and Kimi Code is not installed on the validation hosts. This evidence remains explicitly incomplete rather than reported as skipped success; it does not weaken the completed OS-boundary and daemon-produced no-model smokes above.
 
 ## Verification gates
 

@@ -1,6 +1,6 @@
 # Slice 10 — Operator docs and final review
 
-**Status:** pending
+**Status:** implementing — operator README complete; repository checks and feature-wide final review pending
 
 **Depends on:** Slice 09
 
@@ -38,6 +38,13 @@ Only document installation; do not add downloader/bootstrap/update code.
 - The user installs every dependency before selecting SRT. Capability output tells what is missing; Multica never runs npm/brew/apt/dnf/pacman automatically.
 
 Pin the exact tested SRT version and date. Do not claim a semver range until Slice 00/01 evidence covers it.
+
+## Documentation checkpoint — 2026-08-04
+
+- Root README now documents the exact `0.0.67` dependency contract, Node/platform packages, daemon-PATH ownership, provider/default config JSON and copyable `config set/show` examples.
+- The boundary text states broad-read/open-proxied-network exfiltration risk, mandatory protected paths, Git MCP ownership, daemon-executed tool exclusion, no direct/UDP guarantee, no fallback, and the accepted macOS marker-scrub/double-fork residual.
+- `docs/codex-sandbox-troubleshooting.md` now identifies all three mutually exclusive Codex choices and points to the README rather than duplicating SRT mechanics.
+- CLI config tests and daemon readiness/log-redaction tests match the documented keys and safe telemetry. No installation or host-security mutation code was added.
 
 ## Runnable artifact
 

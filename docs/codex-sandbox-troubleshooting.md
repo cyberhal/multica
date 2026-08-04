@@ -1,9 +1,12 @@
 # Codex sandbox troubleshooting
 
-Multica has two Codex permission paths. The default path preserves the existing
-cross-platform compatibility behavior. A separate macOS development-machine
-path uses a daemon-owned Codex named permission profile to keep local command
-writes bounded while leaving the network open.
+Multica has three mutually exclusive Codex permission paths. The default
+`legacy` path preserves the existing cross-platform compatibility behavior. A
+macOS development-machine path uses a daemon-owned Codex named permission
+profile. The macOS/Linux `anthropic-srt` path runs Codex behind Anthropic
+Sandbox Runtime. See [Local agent sandboxing](../README.md#local-agent-sandboxing-opt-in)
+for SRT installation, guarantees, and failure behavior; this document focuses
+on the named-profile path.
 
 The named-profile path is selected in the daemon's local profile config:
 
@@ -27,7 +30,7 @@ On the named-profile path, a bare resolver call can still be rejected by
 Seatbelt even when proxy-aware tools can reach the same hostname. Diagnose that
 path with an actual proxy-aware HTTP client, not `net.LookupHost` alone.
 
-## Why the paths differ
+## Why the named-profile and legacy paths differ
 
 The legacy macOS failure is tracked upstream in
 [openai/codex#10390][codex-10390]. Codex's Seatbelt policy can ignore the
@@ -45,7 +48,7 @@ The default path remains unchanged for hosts that have not explicitly opted in:
   explicit native Codex sandbox selection remains constrained; an invalid or
   unreadable selection does not justify loosening it.
 
-The opt-in path does not combine a named permission profile with the legacy
+The named-profile path does not combine a named permission profile with the legacy
 `sandbox_mode` owner. Mixing both makes it unclear which policy is effective,
 so an opted-in task refuses to start instead.
 
