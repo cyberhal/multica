@@ -3,6 +3,7 @@
 package execenv
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -22,6 +23,9 @@ func openStateSeedDestination(root string, _ os.FileInfo) (*stateSeedDestination
 func (destination *stateSeedDestination) Close() error { return nil }
 
 func (destination *stateSeedDestination) seed(sourceRoot string, entry stateSeedEntry, sourceBudget, destinationBudget *stateSeedBudget) error {
+	if entry.kind == stateSeedDirectory {
+		return errors.New("secure state directory seeding is unsupported on this platform")
+	}
 	destinationPath := filepath.Join(destination.root, entry.destinationRelative)
 	if err := ensureStateSeedDestinationParents(destination.root, entry.destinationRelative); err != nil {
 		return err

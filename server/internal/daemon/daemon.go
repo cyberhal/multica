@@ -6688,6 +6688,17 @@ func layerCustomEnvAndHermesHome(agentEnv, customEnv map[string]string, overlayH
 // while a named or SRT-managed policy owns exactly the environment keys it
 // materialized for the task.
 func layerManagedTaskEnvironment(agentEnv, managedEnv map[string]string) {
+	managedNames := make(map[string]struct{}, len(managedEnv))
+	for key := range managedEnv {
+		if execenv.IsManagedTaskEnvironmentKey(key) {
+			managedNames[strings.ToUpper(strings.TrimSpace(key))] = struct{}{}
+		}
+	}
+	for key := range agentEnv {
+		if _, managed := managedNames[strings.ToUpper(strings.TrimSpace(key))]; managed {
+			delete(agentEnv, key)
+		}
+	}
 	for key, value := range managedEnv {
 		if execenv.IsManagedTaskEnvironmentKey(key) {
 			agentEnv[key] = value
