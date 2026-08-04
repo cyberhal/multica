@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import net from 'node:net';
 import {spawn} from 'node:child_process';
+import {createHash} from 'node:crypto';
 
 const CONTROL_FD = 3;
 const STATUS_FD = 4;
@@ -42,11 +43,35 @@ function validateTarget(target) {
   }
   return {
     executable: requireString(target.executable, 'target.executable'),
+    executableSHA256: validateSHA256(target.executableSHA256),
     args: target.args,
     dir: requireString(target.dir, 'target.dir'),
     env: validateEnvironment(target.env, 'target.env'),
     baseEnv: validateEnvironment(target.baseEnv, 'target.baseEnv'),
   };
+}
+
+function validateSHA256(value) {
+  if (value === undefined || value === '') return '';
+  if (typeof value !== 'string' || !/^[0-9a-f]{64}$/.test(value)) {
+    throw new Error('target.executableSHA256 must be a lowercase SHA-256 digest');
+  }
+  return value;
+}
+
+function verifyTargetExecutable(target) {
+  if (target.executableSHA256 === '') return;
+  const stat = fs.lstatSync(target.executable);
+  if (!stat.isFile() || stat.isSymbolicLink()) {
+    throw new Error('target executable is not a regular non-symlink file');
+  }
+  if (fs.realpathSync(target.executable) !== target.executable) {
+    throw new Error('target executable canonical path changed');
+  }
+  const digest = createHash('sha256').update(fs.readFileSync(target.executable)).digest('hex');
+  if (digest !== target.executableSHA256) {
+    throw new Error('target executable digest changed');
+  }
 }
 
 function validateEnvironment(entries, name) {
@@ -221,6 +246,9 @@ function signalProcessGroup(child, signal) {
 function targetMain() {
   delete process.env.SRT_DEBUG;
   const target = validateTarget(readControl(CONTROL_FD));
+  // This supervisor runs inside the final SRT wrapper. Verify immediately
+  // before Node resolves target.executable for spawn, not during Go Prepare.
+  verifyTargetExecutable(target);
   const child = spawn(target.executable, target.args, {
     cwd: target.dir,
     env: targetEnvironment(target),

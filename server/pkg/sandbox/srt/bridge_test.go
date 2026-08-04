@@ -375,6 +375,57 @@ export const SandboxManager = {
 	}
 }
 
+func TestBridgeRejectsTargetExecutableDriftAtFinalSpawnBoundary(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Anthropic SRT is intentionally unsupported on Windows")
+	}
+	launcher, err := newBridgeLauncher(mustResolveFakeBridgePackage(t), t.TempDir(), json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(t.TempDir(), "launched")
+	target := filepath.Join(t.TempDir(), "target")
+	if err := os.WriteFile(target, []byte("#!/bin/sh\nprintf original >\"$1\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	digest, err := hashFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonicalTarget, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	process, err := launcher.Prepare(context.Background(), agent.RuntimeProcessSpec{
+		Executable: target,
+		ExecutableIdentity: &agent.RuntimeExecutableIdentity{
+			CanonicalPath: canonicalTarget,
+			SHA256:        digest,
+		},
+		Args: []string{marker},
+		Dir:  t.TempDir(),
+		Env:  os.Environ(),
+		Termination: agent.TerminationPolicy{
+			Mode:      agent.TerminationImmediateTreeKill,
+			WaitDelay: 3 * time.Second,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer process.Finish()
+	if err := os.WriteFile(target, []byte("#!/bin/sh\nprintf replaced >\"$1\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	err = process.Start(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "initialization failed") {
+		t.Fatalf("Start() error = %v, want final target identity rejection", err)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("drifted target launched: %v", err)
+	}
+}
+
 func TestBridgeImportAndWrapFailuresNeverLaunchTarget(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Anthropic SRT is intentionally unsupported on Windows")

@@ -50,11 +50,19 @@ func (p TerminationPolicy) Validate() error {
 // RuntimeProcessSpec is the provider-neutral description of one agent runtime
 // leader. It deliberately contains no sandbox implementation settings.
 type RuntimeProcessSpec struct {
-	Executable  string
-	Args        []string
-	Dir         string
-	Env         []string
-	Termination TerminationPolicy
+	Executable         string
+	ExecutableIdentity *RuntimeExecutableIdentity
+	Args               []string
+	Dir                string
+	Env                []string
+	Termination        TerminationPolicy
+}
+
+// RuntimeExecutableIdentity pins the canonical path and SHA-256 digest that
+// an outer launcher must verify at its final target-spawn boundary.
+type RuntimeExecutableIdentity struct {
+	CanonicalPath string
+	SHA256        string
 }
 
 // RuntimeProcess owns pipes, launch readiness, tree termination, waiting and
@@ -84,6 +92,25 @@ type RuntimeProcessLauncher interface {
 type ExternalSandboxRuntimeProcessLauncher interface {
 	RuntimeProcessLauncher
 	IsExternalSandboxRuntimeProcessLauncher() bool
+}
+
+// RuntimeExecutableIdentityLauncher proves that executable identities in a
+// RuntimeProcessSpec are enforced at the launcher's final target spawn.
+type RuntimeExecutableIdentityLauncher interface {
+	EnforcesRuntimeExecutableIdentity() bool
+}
+
+// ExternalSandboxRuntimeBinding is the task identity compiled into one outer
+// sandbox policy. Provider state must bind to the same WorkDir and ControlDir.
+type ExternalSandboxRuntimeBinding struct {
+	WorkDir    string
+	ControlDir string
+}
+
+// TaskBoundExternalSandboxRuntimeProcessLauncher exposes only the task path
+// identity needed by provider adapters; sandbox implementation stays private.
+type TaskBoundExternalSandboxRuntimeProcessLauncher interface {
+	ExternalSandboxRuntimeBinding() ExternalSandboxRuntimeBinding
 }
 
 // runtimeProcessCleanup makes provider lifecycle failures part of the task
@@ -187,6 +214,19 @@ func (s RuntimeProcessLauncherSelection) resolve() RuntimeProcessLauncher {
 func (s RuntimeProcessLauncherSelection) isExternalSandbox() bool {
 	launcher, ok := s.launcher.(ExternalSandboxRuntimeProcessLauncher)
 	return ok && launcher.IsExternalSandboxRuntimeProcessLauncher()
+}
+
+func (s RuntimeProcessLauncherSelection) enforcesRuntimeExecutableIdentity() bool {
+	launcher, ok := s.launcher.(RuntimeExecutableIdentityLauncher)
+	return ok && launcher.EnforcesRuntimeExecutableIdentity()
+}
+
+func (s RuntimeProcessLauncherSelection) externalSandboxRuntimeBinding() (ExternalSandboxRuntimeBinding, bool) {
+	launcher, ok := s.launcher.(TaskBoundExternalSandboxRuntimeProcessLauncher)
+	if !ok {
+		return ExternalSandboxRuntimeBinding{}, false
+	}
+	return launcher.ExternalSandboxRuntimeBinding(), true
 }
 
 type invalidRuntimeProcessLauncher struct{ err error }

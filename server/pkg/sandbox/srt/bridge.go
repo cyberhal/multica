@@ -52,11 +52,12 @@ type bridgeLaunchContract struct {
 }
 
 type bridgeTarget struct {
-	Executable string   `json:"executable"`
-	Args       []string `json:"args"`
-	Dir        string   `json:"dir"`
-	Env        []string `json:"env"`
-	BaseEnv    []string `json:"baseEnv"`
+	Executable       string   `json:"executable"`
+	ExecutableSHA256 string   `json:"executableSHA256,omitempty"`
+	Args             []string `json:"args"`
+	Dir              string   `json:"dir"`
+	Env              []string `json:"env"`
+	BaseEnv          []string `json:"baseEnv"`
 }
 
 type bridgeStatus struct {
@@ -131,6 +132,17 @@ func (l *bridgeLauncher) Prepare(ctx context.Context, spec agent.RuntimeProcessS
 	if err != nil {
 		return nil, fmt.Errorf("resolve anthropic-srt target executable %q: %w", spec.Executable, err)
 	}
+	executableSHA256 := ""
+	if spec.ExecutableIdentity != nil {
+		if spec.ExecutableIdentity.CanonicalPath != executable {
+			return nil, fmt.Errorf("anthropic-srt target executable identity path %q does not match canonical target %q", spec.ExecutableIdentity.CanonicalPath, executable)
+		}
+		digest, err := hex.DecodeString(spec.ExecutableIdentity.SHA256)
+		if err != nil || len(digest) != sha256.Size || hex.EncodeToString(digest) != spec.ExecutableIdentity.SHA256 {
+			return nil, errors.New("anthropic-srt target executable identity requires a lowercase SHA-256 digest")
+		}
+		executableSHA256 = spec.ExecutableIdentity.SHA256
+	}
 	dir, err := canonicalDirectory(spec.Dir)
 	if err != nil {
 		return nil, fmt.Errorf("resolve anthropic-srt target cwd %q: %w", spec.Dir, err)
@@ -163,11 +175,12 @@ func (l *bridgeLauncher) Prepare(ctx context.Context, spec agent.RuntimeProcessS
 		Config:                append(json.RawMessage(nil), l.runtimeConfig...),
 		AllowUnmatchedNetwork: l.allowUnmatchedNetwork,
 		Target: bridgeTarget{
-			Executable: executable,
-			Args:       append([]string{}, spec.Args...),
-			Dir:        dir,
-			Env:        targetEnvironment,
-			BaseEnv:    append([]string(nil), wrapperEnvironment...),
+			Executable:       executable,
+			ExecutableSHA256: executableSHA256,
+			Args:             append([]string{}, spec.Args...),
+			Dir:              dir,
+			Env:              targetEnvironment,
+			BaseEnv:          append([]string(nil), wrapperEnvironment...),
 		},
 	}
 	cmd := exec.Command(l.installation.NodePath, l.bridgePath)

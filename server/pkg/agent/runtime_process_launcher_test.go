@@ -31,27 +31,21 @@ func TestSelectRuntimeProcessLauncherRejectsNil(t *testing.T) {
 	}
 }
 
-func TestSelectExternalSandboxRuntimeProcessLauncherIsExplicit(t *testing.T) {
-	if _, err := SelectExternalSandboxRuntimeProcessLauncher(nil); err == nil || !strings.Contains(err.Error(), "nil") {
-		t.Fatalf("nil external-sandbox selection error = %v", err)
-	}
-	if _, err := SelectExternalSandboxRuntimeProcessLauncher(NewDirectRuntimeProcessLauncher()); err == nil || !strings.Contains(err.Error(), "direct") {
-		t.Fatalf("direct external-sandbox selection error = %v", err)
-	}
-	launcher := &captureRuntimeProcessLauncher{}
-	selection, err := SelectExternalSandboxRuntimeProcessLauncher(launcher)
+func TestRuntimeProcessLauncherExternalSandboxMarkerIsExplicit(t *testing.T) {
+	direct, err := SelectRuntimeProcessLauncher(NewDirectRuntimeProcessLauncher())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !selection.externalSandboxSelected() || selection.resolve() != launcher {
-		t.Fatalf("external-sandbox selection = %#v, want explicit selected launcher", selection)
+	if direct.isExternalSandbox() {
+		t.Fatal("direct launcher was promoted to an external sandbox")
 	}
-	generic, err := SelectRuntimeProcessLauncher(launcher)
+	launcher := &markedExternalRuntimeProcessLauncher{RuntimeProcessLauncher: &captureRuntimeProcessLauncher{}}
+	selection, err := SelectRuntimeProcessLauncher(launcher)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if generic.externalSandboxSelected() {
-		t.Fatal("generic selected launcher was promoted to an external sandbox")
+	if !selection.isExternalSandbox() || selection.resolve() != launcher {
+		t.Fatalf("external-sandbox marker = %#v, want selected marked launcher", selection)
 	}
 }
 
@@ -336,14 +330,26 @@ type captureRuntimeProcessLauncher struct {
 	prepareErr error
 }
 
+type markedExternalRuntimeProcessLauncher struct{ RuntimeProcessLauncher }
+
+func (*markedExternalRuntimeProcessLauncher) IsExternalSandboxRuntimeProcessLauncher() bool {
+	return true
+}
+
 func (l *captureRuntimeProcessLauncher) Prepare(_ context.Context, spec RuntimeProcessSpec) (RuntimeProcess, error) {
 	l.mu.Lock()
+	var executableIdentity *RuntimeExecutableIdentity
+	if spec.ExecutableIdentity != nil {
+		identity := *spec.ExecutableIdentity
+		executableIdentity = &identity
+	}
 	l.specs = append(l.specs, RuntimeProcessSpec{
-		Executable:  spec.Executable,
-		Args:        append([]string(nil), spec.Args...),
-		Dir:         spec.Dir,
-		Env:         append([]string(nil), spec.Env...),
-		Termination: spec.Termination,
+		Executable:         spec.Executable,
+		ExecutableIdentity: executableIdentity,
+		Args:               append([]string(nil), spec.Args...),
+		Dir:                spec.Dir,
+		Env:                append([]string(nil), spec.Env...),
+		Termination:        spec.Termination,
 	})
 	l.mu.Unlock()
 	if l.prepareErr != nil {

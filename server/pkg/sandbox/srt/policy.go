@@ -161,9 +161,22 @@ type policyLauncher struct {
 	paths  tasksandbox.TaskPaths
 }
 
-// IsExternalSandboxRuntimeProcessLauncher identifies this launcher as an
-// external OS-sandbox owner to provider policy constructors.
+// IsExternalSandboxRuntimeProcessLauncher marks the compiled SRT policy as the
+// outer OS sandbox owner for security-sensitive provider adapters.
 func (*policyLauncher) IsExternalSandboxRuntimeProcessLauncher() bool { return true }
+
+// EnforcesRuntimeExecutableIdentity reports that bridge.mjs verifies the
+// target digest inside the final wrapper immediately before target spawn.
+func (*policyLauncher) EnforcesRuntimeExecutableIdentity() bool { return true }
+
+// ExternalSandboxRuntimeBinding exposes only the task path identity needed to
+// bind daemon provider state to this compiled policy.
+func (l *policyLauncher) ExternalSandboxRuntimeBinding() agent.ExternalSandboxRuntimeBinding {
+	return agent.ExternalSandboxRuntimeBinding{
+		WorkDir:    l.paths.WorkDir(),
+		ControlDir: l.paths.ControlDir(),
+	}
+}
 
 func (l *policyLauncher) Prepare(ctx context.Context, spec agent.RuntimeProcessSpec) (agent.RuntimeProcess, error) {
 	dir, err := filepath.EvalSymlinks(spec.Dir)

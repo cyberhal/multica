@@ -76,6 +76,10 @@ func (b *claudeBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 				cancel()
 				return nil, err
 			}
+			if err := validateClaudeSRTManagedMCP(opts.ClaudeSRTTaskState, opts.ClaudeMCPConfigPath, opts.McpConfig); err != nil {
+				cancel()
+				return nil, err
+			}
 			mcpConfigPath = opts.ClaudeMCPConfigPath
 		} else {
 			path, err := writeMcpConfigToTemp(opts.McpConfig)
@@ -97,15 +101,39 @@ func (b *claudeBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 
 	b.cfg.Logger.Info("agent command", "exec", execPath, "args", args)
 	childEnv := buildEnv(b.cfg.Env)
+	if b.cfg.ClaudeSRTPolicy != nil {
+		childEnv = stripClaudeSRTPolicyOverrideEnvironment(childEnv)
+	}
 	if err := claudeRootSudoPreflight(args, childEnv); err != nil {
 		cancel()
 		return nil, err
 	}
+	if b.cfg.ClaudeSRTPolicy != nil {
+		if err := verifyClaudeSRTEffectivePolicy(
+			runCtx,
+			b.cfg.RuntimeProcessLauncher.resolve(),
+			resolvedExecPath,
+			b.cfg.ClaudeSRTPolicy.runtimeExecutableIdentity(),
+			opts.Cwd,
+			childEnv,
+			claudeSRTEffectiveProbeArgs(opts),
+			opts.ClaudeSRTTaskState.tempDir(),
+		); err != nil {
+			cancel()
+			return nil, err
+		}
+	}
 	process, err := b.cfg.RuntimeProcessLauncher.resolve().Prepare(runCtx, RuntimeProcessSpec{
 		Executable: resolvedExecPath,
-		Args:       args,
-		Dir:        opts.Cwd,
-		Env:        childEnv,
+		ExecutableIdentity: func() *RuntimeExecutableIdentity {
+			if b.cfg.ClaudeSRTPolicy == nil {
+				return nil
+			}
+			return b.cfg.ClaudeSRTPolicy.runtimeExecutableIdentity()
+		}(),
+		Args: args,
+		Dir:  opts.Cwd,
+		Env:  childEnv,
 		Termination: TerminationPolicy{
 			Mode:        TerminationGracefulThenTreeKill,
 			GracePeriod: claudeTerminateGrace(),

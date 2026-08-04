@@ -1,6 +1,6 @@
 # Slice 06 — Claude Code SRT adapter
 
-**Status:** implemented; independent high-risk review pending integration
+**Status:** implemented; independent high-risk review findings addressed, recheck pending integration
 
 **Depends on:** Slices 01–04
 
@@ -18,6 +18,7 @@ Add a Claude state preparer in `execenv` that consumes a Slice 04 allocated root
 type ClaudeTaskState struct {
     ConfigDir, SettingsPath string
     Env                     map[string]string
+    SRTTaskState            *agent.ClaudeSRTTaskState
 }
 ```
 
@@ -48,7 +49,7 @@ Record the tested Claude version/capabilities in tests and the feature fact ledg
 
 ```bash
 cd server
-go test ./pkg/agent ./internal/daemon/execenv ./internal/daemon \
+go test ./pkg/agent ./pkg/sandbox/srt ./internal/daemon/execenv ./internal/daemon \
   -run 'Claude.*SRT|ClaudeTaskState|Claude.*Cancel|Claude.*Deadlock' -count=1
 ```
 
@@ -63,6 +64,8 @@ A fake Claude CLI emits stream-json, spawns a grandchild/MCP fixture, writes and
 - Stream-json stdout is uncontaminated by bridge/SRT diagnostics.
 - Existing graceful/forced cancellation and deadlock tests pass through the SRT-shaped supervisor, leaving no child/proxy.
 - SRT/state/capability failure occurs before prompt and never retries Claude directly.
+- The no-prompt effective-policy control session itself runs through the selected SRT launcher; it cannot start runtime/MCP descendants outside the boundary.
+- The final in-SRT target supervisor revalidates the pinned executable canonical path and SHA-256 immediately before spawn.
 - Legacy Claude behavior is unchanged when policy is `legacy`.
 
 ## Provisional review tier
@@ -72,10 +75,16 @@ A fake Claude CLI emits stream-json, spawns a grandchild/MCP fixture, writes and
 ## Implementation record
 
 - `execenv.PrepareClaudeTaskState` consumes canonical `sandbox.TaskPaths`, prefers the issue-persistent state root when present, and seeds only `.claude/.credentials.json` plus `.claude.json` as bounded writable-if-missing copies. Shared sources are never linked or modified; task HOME/XDG/temp, `CLAUDE_CONFIG_DIR`, `IS_SANDBOX=1` and `CLAUDE_CODE_FORCE_SANDBOX=0` are returned as one managed environment layer.
-- The daemon-owned settings document and optional managed MCP snapshot occupy separate mode-`0400` files in `ControlDir`. Selected launches add exactly one `--permission-mode bypassPermissions`, one `--settings`, an empty `--setting-sources`, and, when applicable, one strict `--mcp-config`; the backend validates the settings JSON still explicitly disables Claude's native sandbox before launch.
-- `ProbeClaudeSRTCapability` admits only the verified Claude Code `2.1.212` generation. It verifies bypass/settings/source/MCP/background controls without account access or prompt submission, hashes the resolved executable before and after the probe, and rejects executable drift before launch.
-- SRT mode rejects fixed or custom permission, settings, MCP, native-sandbox, top-level background/remote-control/tmux/worktree arguments rather than silently filtering them. It also requires a selected non-direct launcher. Legacy mode retains the existing argv, settings inheritance and temporary MCP behavior.
-- Fake-CLI tests cover capability drift, exact argv/env ownership, immutable MCP publication, state copy/refresh isolation, selected-launcher success with a descendant write, competing arguments and all pre-prompt failure paths. The focused slice gate, complete affected-package suites, complete Claude regression suite, focused race gate, vet, and Linux/Windows cross-compiles passed. The credential-requiring real Claude task smoke remains correctly assigned to Slice 09.
+- The preparer also publishes an opaque `ClaudeSRTTaskState`: exact WorkDir/state/control roots, fixed settings/MCP filenames, settings inode and digest. The backend accepts no reconstructed path bundle. It requires the selected external sandbox to report the same WorkDir/ControlDir binding and rejects writable control files, symlink components, path/env redirection, settings replacement and pre-existing MCP destinations.
+- The daemon-owned settings document and optional managed MCP snapshot occupy separate mode-`0400` files in `ControlDir`. Selected launches add exactly one `--permission-mode bypassPermissions`, one `--settings`, an empty `--setting-sources`, and, when applicable, one strict `--mcp-config`; the backend verifies the materialized MCP bytes and settings identity before use.
+- `ProbeClaudeSRTCapability` admits only the verified Claude Code `2.1.212` generation. It verifies bypass/settings/source/MCP/background controls without account access or prompt submission and pins the resolved executable digest. Both the no-prompt effective-policy session and the real task carry that identity; the SRT bridge checks it inside the final wrapper immediately before spawning Claude.
+- Owned argv/settings are not treated as proof of effective policy. Before prompt submission, a bounded stream-json control session requests `bypassPermissions` through the selected SRT launcher and requires Claude's success response plus its managed-policy census. Any file/MDM, remote-settings, or `policyHelper` source is rejected because higher-precedence administration could re-enable the native sandbox or disable bypass. Known environment routes to those sources are stripped/rejected.
+- SRT mode rejects fixed or custom permission, settings, MCP, native-sandbox, top-level background/remote-control/tmux/worktree arguments rather than silently filtering them. It requires the shared `ExternalSandboxRuntimeProcessLauncher` marker, final-spawn identity enforcement and matching task binding. Legacy mode retains the existing argv, settings inheritance and temporary MCP behavior.
+- Fake-CLI tests cover effective-policy success/rejection, managed-source census, capability and final-spawn executable drift, exact argv/env/path ownership, immutable MCP publication, state copy/refresh isolation, selected-launcher success with a descendant write, competing arguments and all pre-prompt failure paths. The focused slice gate, complete affected-package suites, complete Claude regression suite, focused race gate and vet are rerun after each review fix. The credential-requiring real Claude task smoke remains correctly assigned to Slice 09.
+
+### Supported-host limitation
+
+Claude SRT deliberately fails closed on a host where Claude Code detects any administrator-managed settings source, even if its current content appears compatible. Claude's precedence model allows that source to override both the daemon settings file and `bypassPermissions`; accepting selected keys would not prove that SRT remains the sole OS sandbox owner. This is a provider-row capability rejection, not permission fallback.
 
 ## Decisions delegated to the implementer
 

@@ -12,7 +12,7 @@ status: implementing
 
 你正在实现 Multica 的 Anthropic Sandbox Runtime（SRT）执行策略。先完整阅读本 README、当前 pickup slice，以及根目录 `CLAUDE.md`；使用 `implement-spec` 按 slice 推进，不要从聊天记录补设计。
 
-- **状态（2026-08-04）：** Slices 00–04 已完成并集成。Slices 05 Codex、07 Kimi 与 08 Grok 已实现并完成首轮 review 修复，等待原 reviewer 定向复审；Slice 06 Claude 正在完成首轮 review 修复。用户已接受 macOS 主动 scrub marker 后 double-fork 属极少概率 task-lifecycle failure 的 residual。
+- **状态（2026-08-04）：** Slices 00–04 与四个 provider adapters 已集成。Codex、Kimi 及 daemon foundation 定向复审 clean；Claude 与 Grok 的原 reviewer 定向复审进行中。用户已接受 macOS 主动 scrub marker 后 double-fork 属极少概率 task-lifecycle failure 的 residual。
 - **已完成提交：** SRT bridge/boundary 为 `4360d2c6c`、`e1ace5948`；shared selection/launcher/path foundation 为 `380d6410a..259571b6d`；provider 实现及 review 修复正在 `local/srt-daemon` 集成。
 - **分支 / base：** provider integration 位于 `local/srt-daemon`；共享 foundation 位于 `local/multica-dev`。
 - **未提交状态：** `apps/web/next-env.d.ts` 是用户已有修改，与本 feature 无关；不得改写、暂存或清理它。
@@ -68,10 +68,24 @@ review:
     effort_class: critical
     session_id: null
     initial_verdict: findings
+    recheck_count: 1
+  - pass_id: srt-06-claude-adapter
+    risk: high
+    lane: kimi
+    effort_class: critical
+    session_id: null
+    initial_verdict: findings
     recheck_count: 0
   - pass_id: srt-07-kimi-adapter
     risk: high
     lane: codex
+    effort_class: critical
+    session_id: null
+    initial_verdict: findings
+    recheck_count: 1
+  - pass_id: srt-08-grok-adapter
+    risk: high
+    lane: claude
     effort_class: critical
     session_id: null
     initial_verdict: findings
@@ -87,10 +101,10 @@ Slices 00–01 建立 bridge 与真实边界；Slices 02–04 建立一次性 ty
 - [x] [02](slices/02-daemon-sandbox-selection.md)：落 daemon-local typed policy selection，移除旧 bool/env owner。
 - [x] [03](slices/03-runtime-process-launcher.md)：让四个 backend 共用一个 typed runtime process launcher。
 - [x] [04](slices/04-task-sandbox-paths.md)：统一 task HOME/temp/control/state roots 与 env ownership。
-- [ ] [05](slices/05-codex-srt-adapter.md)：接入 Codex，保持 named profile 为互斥平行路径。
-- [ ] [06](slices/06-claude-srt-adapter.md)：接入 Claude Code。
-- [ ] [07](slices/07-kimi-srt-adapter.md)：Kimi Code 实现及首轮 finding 修复完成；等待定向复核与集成。
-- [ ] [08](slices/08-grok-srt-adapter.md)：接入 Grok Build CLI。
+- [x] [05](slices/05-codex-srt-adapter.md)：接入 Codex，保持 named profile 为互斥平行路径。
+- [ ] [06](slices/06-claude-srt-adapter.md)：实现已完成并修复首轮 findings；等待独立 recheck 后集成。
+- [x] [07](slices/07-kimi-srt-adapter.md)：接入 Kimi Code。
+- [ ] [08](slices/08-grok-srt-adapter.md)：实现及首轮 finding 修复完成；等待独立 recheck。
 - [ ] [09](slices/09-daemon-orchestration-and-platform-smokes.md)：贯通 daemon，完成四-provider 与双平台 smoke。
 - [ ] [10](slices/10-operator-docs-and-final-review.md)：README 依赖/配置文档、最终全量 review 与收尾。
 
@@ -256,7 +270,7 @@ daemon SandboxPolicySet ── resolves once per task
 - **F11 — The supported package has no exports map.** 实装的 `0.0.67` package 用 `type=module`、`main=./dist/index.js` 和 `dist/index.js` 具名导出暴露 library API，但 `package.json` 没有 `exports` 字段；resolver 验证真实 module contract，不能要求不存在的 exports map。
 - **F12 — POSIX proxy env is part of the wrapped command.** `wrapWithSandboxArgv` 在 macOS/Linux 将 proxy/TMPDIR/`NO_PROXY` 烘进 shell command，而不是只放在返回的 `env`；host-loopback split 因此必须在最内层、同一 audited quoting path 中覆盖 `NO_PROXY`。同时 SRT mux socket 位于 `CLAUDE_CODE_TMPDIR`，macOS 的 Unix socket path limit 要求 daemon 创建短路径 task temp，不能直接复用深层 worktree temp。
 - **F13 — Linux conformance host is capable.** NUC 是 x86_64 Arch Linux，Node、bwrap、socat、rg、unprivileged user/PID/network namespaces 与 seccomp capability probes 已绿，且无 AppArmor userns 限制。Slice 01 使用 exact `0.0.67` package 的临时副本完成真实矩阵；`/private/tmp/claude` 通过一次性外层 user/mount namespace 物化，避免用 `ENOENT` 冒充 deny 成功，未修改宿主 root filesystem。
-- **F14 — Claude Code 2.1.212 has the required external-boundary controls.** 实装 generation 暴露 `CLAUDE_CONFIG_DIR`、`--permission-mode bypassPermissions`、`--settings`、`--setting-sources`、`--mcp-config`、`--strict-mcp-config` 与 top-level `--bg/--background`。`CLAUDE_CONFIG_DIR` 接管 `.claude.json` 和 Claude mutable state；SRT adapter 另以 daemon-owned settings 的 `sandbox.enabled=false` 和 `CLAUDE_CODE_FORCE_SANDBOX=0` 关闭 runtime-native OS sandbox，同时保留普通 tool/subagent 能力。默认测试以 fake CLI pin 此 capability contract；credential-requiring real smoke 留在 Slice 09。
+- **F14 — Claude Code 2.1.212 has the required external-boundary controls, subject to an effective-policy gate.** 实装 generation 暴露 `CLAUDE_CONFIG_DIR`、`--permission-mode bypassPermissions`、`--settings`、`--setting-sources`、`--mcp-config`、`--strict-mcp-config` 与 top-level `--bg/--background`。`CLAUDE_CONFIG_DIR` 接管 `.claude.json` 和 Claude mutable state；daemon-owned settings 的 `sandbox.enabled=false` 与 `CLAUDE_CODE_FORCE_SANDBOX=0` 请求关闭 runtime-native OS sandbox。实际测试还证明无 prompt 的 stream-json `set_permission_mode` control request 会回报有效 bypass，而 admin policy 可拒绝它；因此 selected launch 在 SRT 内先执行该 control proof，并在存在 file/MDM、remote 或 `policyHelper` managed source 时 fail closed。默认测试以 fake CLI pin 此 capability contract；credential-requiring real smoke 留在 Slice 09。
 
 ## 6. Slice graph
 

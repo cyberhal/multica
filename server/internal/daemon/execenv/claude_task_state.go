@@ -7,12 +7,13 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/multica-ai/multica/server/pkg/agent"
 	"github.com/multica-ai/multica/server/pkg/sandbox"
 )
 
 const (
-	claudeSRTSettingsFile = "claude-srt-settings.json"
-	claudeSRTMCPFile      = "claude-srt-mcp.json"
+	claudeSRTSettingsFile = agent.ClaudeSRTSettingsFilename
+	claudeSRTMCPFile      = agent.ClaudeSRTMCPFilename
 )
 
 // ClaudeTaskStateInput is the complete daemon-owned input for a selected
@@ -33,6 +34,7 @@ type ClaudeTaskState struct {
 	SettingsPath  string
 	MCPConfigPath string
 	Env           map[string]string
+	SRTTaskState  *agent.ClaudeSRTTaskState
 }
 
 func claudeStateSeed() stateSeedManifest {
@@ -94,11 +96,17 @@ func PrepareClaudeTaskState(input ClaudeTaskStateInput) (ClaudeTaskState, error)
 	// Claude Code 2.1.212 treats this as the explicit native-sandbox opt-in.
 	// Pin it off in addition to the immutable settings value above.
 	env["CLAUDE_CODE_FORCE_SANDBOX"] = "0"
+	mcpConfigPath := filepath.Join(input.Paths.ControlDir(), claudeSRTMCPFile)
+	srtTaskState, err := agent.NewClaudeSRTTaskState(input.Paths, configDir, settingsPath, mcpConfigPath)
+	if err != nil {
+		return ClaudeTaskState{}, fmt.Errorf("bind Claude SRT task state: %w", err)
+	}
 	return ClaudeTaskState{
 		ConfigDir:     configDir,
 		SettingsPath:  settingsPath,
-		MCPConfigPath: filepath.Join(input.Paths.ControlDir(), claudeSRTMCPFile),
+		MCPConfigPath: mcpConfigPath,
 		Env:           env,
+		SRTTaskState:  srtTaskState,
 	}, nil
 }
 

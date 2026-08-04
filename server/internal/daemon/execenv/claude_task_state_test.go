@@ -98,6 +98,9 @@ func TestPrepareClaudeTaskStateSeedsBoundedMutableState(t *testing.T) {
 	if filepath.Dir(state.SettingsPath) != paths.ControlDir() || filepath.Dir(state.MCPConfigPath) != paths.ControlDir() {
 		t.Fatalf("control artifacts escaped ControlDir: settings=%q mcp=%q", state.SettingsPath, state.MCPConfigPath)
 	}
+	if state.SRTTaskState == nil {
+		t.Fatal("Claude task state omitted immutable SRT TaskPaths binding")
+	}
 	if _, err := os.Lstat(state.MCPConfigPath); !os.IsNotExist(err) {
 		t.Fatalf("unused managed MCP path should not be materialized: %v", err)
 	}

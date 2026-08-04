@@ -100,6 +100,9 @@ type ExecOptions struct {
 	// managed Claude MCP snapshot under the external-SRT policy. Legacy Claude
 	// runs leave it empty and retain their temporary-file behavior.
 	ClaudeMCPConfigPath string
+	// ClaudeSRTTaskState is the immutable daemon-materialized TaskPaths/state
+	// snapshot. External-SRT Claude runs require it; legacy runs leave it nil.
+	ClaudeSRTTaskState *ClaudeSRTTaskState
 }
 
 // runContext derives the execution context for an agent subprocess from the
