@@ -190,6 +190,21 @@ func (l *policyLauncher) Prepare(ctx context.Context, spec agent.RuntimeProcessS
 	if filepath.Clean(dir) != l.paths.WorkDir() {
 		return nil, fmt.Errorf("anthropic-srt runtime cwd %q is not policy WorkDir %q", dir, l.paths.WorkDir())
 	}
+	if spec.ExecutableIdentity == nil {
+		executable, err := canonicalFile(spec.Executable)
+		if err != nil {
+			return nil, fmt.Errorf("resolve anthropic-srt target executable identity: %w", err)
+		}
+		digest, err := hashFile(executable)
+		if err != nil {
+			return nil, fmt.Errorf("hash anthropic-srt target executable identity: %w", err)
+		}
+		spec.Executable = executable
+		spec.ExecutableIdentity = &agent.RuntimeExecutableIdentity{
+			CanonicalPath: executable,
+			SHA256:        digest,
+		}
+	}
 	spec.Dir = l.paths.WorkDir()
 	spec.Env = replacePolicyEnvironment(spec.Env, policyEnvironment(l.paths), "CLAUDE_TMPDIR")
 	return l.bridge.Prepare(ctx, spec)

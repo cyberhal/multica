@@ -71,10 +71,11 @@ func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 	kimiArgs := append([]string{"acp"}, filterCustomArgs(opts.CustomArgs, kimiBlockedArgs, b.cfg.Logger)...)
 	b.cfg.Logger.Info("agent command", "exec", execPath, "args", kimiArgs)
 	process, err := b.cfg.RuntimeProcessLauncher.resolve().Prepare(runCtx, RuntimeProcessSpec{
-		Executable: resolvedExecPath,
-		Args:       kimiArgs,
-		Dir:        opts.Cwd,
-		Env:        buildEnv(b.cfg.Env),
+		Executable:         resolvedExecPath,
+		ExecutableIdentity: kimiRuntimeExecutableIdentity(b.cfg.KimiSRTRuntimePolicy),
+		Args:               kimiArgs,
+		Dir:                opts.Cwd,
+		Env:                buildEnv(b.cfg.Env),
 		Termination: TerminationPolicy{
 			Mode:      TerminationImmediateTreeKill,
 			WaitDelay: 10 * time.Second,

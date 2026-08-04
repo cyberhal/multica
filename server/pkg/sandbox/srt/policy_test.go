@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -14,6 +15,17 @@ import (
 	"github.com/multica-ai/multica/server/pkg/agent"
 	tasksandbox "github.com/multica-ai/multica/server/pkg/sandbox"
 )
+
+var errPolicyCapture = errors.New("capture prepared spec")
+
+type policyCaptureLauncher struct {
+	spec agent.RuntimeProcessSpec
+}
+
+func (launcher *policyCaptureLauncher) Prepare(_ context.Context, spec agent.RuntimeProcessSpec) (agent.RuntimeProcess, error) {
+	launcher.spec = spec
+	return nil, errPolicyCapture
+}
 
 func TestNewPolicyCompilesLockedBoundary(t *testing.T) {
 	paths := mustTaskPaths(t, true)
@@ -120,6 +132,37 @@ func TestPolicyLauncherOwnsWorkDirHomeAndTemp(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "is not policy WorkDir") {
 		t.Fatalf("Prepare() wrong cwd error = %v", err)
+	}
+}
+
+func TestPolicyLauncherPinsTargetIdentityWhenProviderDoesNot(t *testing.T) {
+	paths := mustTaskPaths(t, false)
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bridge := &policyCaptureLauncher{}
+	launcher := &policyLauncher{bridge: bridge, paths: paths}
+	_, err = launcher.Prepare(context.Background(), agent.RuntimeProcessSpec{
+		Executable: executable,
+		Dir:        paths.WorkDir(),
+	})
+	if !errors.Is(err, errPolicyCapture) {
+		t.Fatalf("Prepare() error = %v, want capture sentinel", err)
+	}
+	if bridge.spec.ExecutableIdentity == nil {
+		t.Fatal("policy launcher did not pin target executable identity")
+	}
+	wantPath, err := canonicalFile(executable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantDigest, err := hashFile(wantPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bridge.spec.Executable != wantPath || bridge.spec.ExecutableIdentity.CanonicalPath != wantPath || bridge.spec.ExecutableIdentity.SHA256 != wantDigest {
+		t.Fatalf("pinned target identity = executable %q identity %#v, want %q / %s", bridge.spec.Executable, bridge.spec.ExecutableIdentity, wantPath, wantDigest)
 	}
 }
 

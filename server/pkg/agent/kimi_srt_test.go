@@ -431,6 +431,7 @@ type kimiTestDelegatingLauncher struct {
 }
 
 func (l *kimiTestDelegatingLauncher) IsExternalSandboxRuntimeProcessLauncher() bool { return true }
+func (l *kimiTestDelegatingLauncher) EnforcesRuntimeExecutableIdentity() bool       { return true }
 
 type kimiFalseExternalLauncher struct {
 	*captureRuntimeProcessLauncher
@@ -445,6 +446,8 @@ type kimiTestExternalCaptureLauncher struct {
 func (l *kimiTestExternalCaptureLauncher) IsExternalSandboxRuntimeProcessLauncher() bool {
 	return true
 }
+
+func (l *kimiTestExternalCaptureLauncher) EnforcesRuntimeExecutableIdentity() bool { return true }
 
 func canonicalKimiTestDir(t *testing.T) string {
 	t.Helper()
@@ -489,10 +492,16 @@ func newKimiTestCapability(t *testing.T, executable []byte) (string, KimiSRTCapa
 }
 
 func (l *kimiTestDelegatingLauncher) Prepare(ctx context.Context, spec RuntimeProcessSpec) (RuntimeProcess, error) {
+	var identity *RuntimeExecutableIdentity
+	if spec.ExecutableIdentity != nil {
+		copyIdentity := *spec.ExecutableIdentity
+		identity = &copyIdentity
+	}
 	l.mu.Lock()
 	l.specs = append(l.specs, RuntimeProcessSpec{
-		Executable: spec.Executable, Args: append([]string(nil), spec.Args...),
-		Dir: spec.Dir, Env: append([]string(nil), spec.Env...), Termination: spec.Termination,
+		Executable: spec.Executable, ExecutableIdentity: identity,
+		Args: append([]string(nil), spec.Args...), Dir: spec.Dir,
+		Env: append([]string(nil), spec.Env...), Termination: spec.Termination,
 	})
 	l.mu.Unlock()
 	return l.delegate.Prepare(ctx, spec)

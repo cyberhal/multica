@@ -97,6 +97,10 @@ func TestKimiSRTFakeACPStatePermissionChildAndResume(t *testing.T) {
 		if value := kimiTestEnvValue(spec.Env, kimiSRTStateEnv); value != home {
 			t.Fatalf("Kimi SRT %s = %q, want %q", kimiSRTStateEnv, value, home)
 		}
+		wantIdentity := capability.runtimeExecutableIdentity()
+		if spec.ExecutableIdentity == nil || *spec.ExecutableIdentity != *wantIdentity {
+			t.Fatalf("Kimi SRT executable identity = %#v, want %#v", spec.ExecutableIdentity, wantIdentity)
+		}
 	}
 }
 

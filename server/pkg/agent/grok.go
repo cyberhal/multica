@@ -171,10 +171,11 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 		childEnv = layerGrokSRTEnv(childEnv, b.cfg.GrokRuntimePolicy)
 	}
 	process, err := b.cfg.RuntimeProcessLauncher.resolve().Prepare(runCtx, RuntimeProcessSpec{
-		Executable: resolvedExecPath,
-		Args:       grokArgs,
-		Dir:        opts.Cwd,
-		Env:        childEnv,
+		Executable:         resolvedExecPath,
+		ExecutableIdentity: b.cfg.GrokRuntimePolicy.runtimeExecutableIdentity(),
+		Args:               grokArgs,
+		Dir:                opts.Cwd,
+		Env:                childEnv,
 		Termination: TerminationPolicy{
 			Mode:      TerminationImmediateTreeKill,
 			WaitDelay: 10 * time.Second,

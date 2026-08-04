@@ -47,6 +47,16 @@ func (c KimiSRTCapability) Version() string {
 	return kimiSRTSupportedVersion
 }
 
+func (c KimiSRTCapability) runtimeExecutableIdentity() *RuntimeExecutableIdentity {
+	if !c.valid {
+		return nil
+	}
+	return &RuntimeExecutableIdentity{
+		CanonicalPath: c.executablePath,
+		SHA256:        hex.EncodeToString(c.executableDigest[:]),
+	}
+}
+
 // ProbeKimiSRTCapability resolves the real executable and proves that it is
 // the official @moonshot-ai/kimi-code@0.29.2 npm entrypoint whose content was
 // audited for this adapter. It never executes the provider.
@@ -82,6 +92,13 @@ func NewKimiSRTRuntimePolicy(capability KimiSRTCapability, stateHome string) (*K
 		return nil, err
 	}
 	return &KimiSRTRuntimePolicy{capability: capability, stateHome: home}, nil
+}
+
+func kimiRuntimeExecutableIdentity(policy *KimiSRTRuntimePolicy) *RuntimeExecutableIdentity {
+	if policy == nil {
+		return nil
+	}
+	return policy.capability.runtimeExecutableIdentity()
 }
 
 func probeKimiSRTCapability(executablePath string, expectedDigest [sha256.Size]byte, expectedSize int64) (KimiSRTCapability, error) {
@@ -306,6 +323,9 @@ func validateKimiSRTConfig(cfg Config) error {
 	}
 	if !cfg.RuntimeProcessLauncher.isExternalSandbox() {
 		return fmt.Errorf("Kimi Code SRT requires an external sandbox runtime process launcher")
+	}
+	if !cfg.RuntimeProcessLauncher.enforcesRuntimeExecutableIdentity() {
+		return fmt.Errorf("Kimi Code SRT requires final-spawn executable identity enforcement")
 	}
 	if _, err := policy.capability.revalidate(cfg.ExecutablePath); err != nil {
 		return err

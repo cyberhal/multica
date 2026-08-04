@@ -168,6 +168,10 @@ func TestGrokSRTRuntimePinsInnerPolicyStateAndLocalLeader(t *testing.T) {
 	if spec.Executable != resolvedExecutable {
 		t.Fatalf("Executable = %q, want %q", spec.Executable, resolvedExecutable)
 	}
+	wantIdentity := policy.runtimeExecutableIdentity()
+	if spec.ExecutableIdentity == nil || *spec.ExecutableIdentity != *wantIdentity {
+		t.Fatalf("ExecutableIdentity = %#v, want %#v", spec.ExecutableIdentity, wantIdentity)
+	}
 	wantArgs := []string{
 		"--no-auto-update", "--sandbox", "off", "agent", "--always-approve", "--no-leader",
 		"--disable-web-search", "--rules", "keep this", "stdio",
@@ -244,6 +248,7 @@ type externalGrokCaptureLauncher struct {
 }
 
 func (*externalGrokCaptureLauncher) IsExternalSandboxRuntimeProcessLauncher() bool { return true }
+func (*externalGrokCaptureLauncher) EnforcesRuntimeExecutableIdentity() bool       { return true }
 
 func installGrokSRTExecutable(t *testing.T) (string, string) {
 	t.Helper()

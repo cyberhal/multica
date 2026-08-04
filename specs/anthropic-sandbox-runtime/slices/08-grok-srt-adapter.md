@@ -2,6 +2,8 @@
 
 **Status:** implementation complete; independent high-risk review findings fixed; directed recheck pending
 
+The directed recheck found that the provider hash was not yet carried through the final target spawn and that initialize rejection lacked a Backend-level ordering/cleanup regression. The integration fix now requires the shared final-spawn identity capability, passes the pinned Grok digest in `RuntimeProcessSpec`, and proves a mismatched initialize generation stops before authentication/session/prompt while launcher cleanup completes.
+
 **Depends on:** Slices 01–04
 
 **Unlocks:** Grok row in Slice 09's policy/platform matrix.

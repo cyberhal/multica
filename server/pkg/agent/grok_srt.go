@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -113,6 +114,16 @@ func (policy GrokRuntimePolicy) externalSRT() bool {
 	return policy.mode == grokRuntimeExternalSRT
 }
 
+func (policy GrokRuntimePolicy) runtimeExecutableIdentity() *RuntimeExecutableIdentity {
+	if !policy.externalSRT() {
+		return nil
+	}
+	return &RuntimeExecutableIdentity{
+		CanonicalPath: policy.executablePath,
+		SHA256:        hex.EncodeToString(policy.executableHash[:]),
+	}
+}
+
 func (policy GrokRuntimePolicy) validate(cfg Config) error {
 	switch policy.mode {
 	case grokRuntimeLegacy:
@@ -126,6 +137,9 @@ func (policy GrokRuntimePolicy) validate(cfg Config) error {
 		}
 		if !cfg.RuntimeProcessLauncher.isExternalSandbox() {
 			return errors.New("Grok SRT requires an explicitly selected external-sandbox runtime process launcher")
+		}
+		if !cfg.RuntimeProcessLauncher.enforcesRuntimeExecutableIdentity() {
+			return errors.New("Grok SRT requires final-spawn executable identity enforcement")
 		}
 		configured, err := exec.LookPath(cfg.ExecutablePath)
 		if err != nil {
