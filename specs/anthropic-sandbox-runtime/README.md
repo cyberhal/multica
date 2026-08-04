@@ -12,20 +12,20 @@ status: implementing
 
 你正在实现 Multica 的 Anthropic Sandbox Runtime（SRT）执行策略。先完整阅读本 README、当前 pickup slice，以及根目录 `CLAUDE.md`；使用 `implement-spec` 按 slice 推进，不要从聊天记录补设计。
 
-- **状态（2026-08-04）：** implementation 已开始；尚无 slice 完成，正在执行 Slice 00 的 installation/bridge contract 与 macOS/Linux 前置侦察。
+- **状态（2026-08-04）：** Slice 00 已完成并通过 high-risk independent review；installation identity、Node bridge transport、readiness、signal ACK 与 fake runtime lifecycle contract 已冻结。
 - **分支 / base：** `local/multica-dev`，base 为 `origin/main` merge-base `545afea827dea2939d6395ca3002691ef36c1f18`；implementation 起点 HEAD 为 `2e5f2dfcfbccfcb6be69dd10c47f442f1b67a0e2`。
-- **未提交状态：** `apps/web/next-env.d.ts` 是用户已有修改，与本 feature 无关；不得改写、暂存或清理它。本文档与 slices 是已接受但尚待基线提交的规划产物。
-- **下一 pickup：** [Slice 00 — SRT installation and bridge contract](slices/00-srt-installation-and-bridge-contract.md)。先证明已安装 library 的确定性解析、结构化 argv、stdio、退出与 cleanup；不要先接 provider。
+- **未提交状态：** `apps/web/next-env.d.ts` 是用户已有修改，与本 feature 无关；不得改写、暂存或清理它。
+- **下一 pickup：** [Slice 01 — SRT boundary conformance](slices/01-srt-boundary-conformance.md)。先在真实 macOS/Linux SRT 上证明 filesystem、network、loopback 与完整 process-tree boundary；provider 接入仍被 kill gate 锁住。
 - **已锁定：** macOS + Linux；仅 Codex、Claude Code、Kimi Code、Grok Build CLI；显式 opt-in；daemon-local config；SRT 包住 runtime leader 及全部 descendants；全读、限定写、proxy-mediated open network；失败不降级；Codex named permission profile 与 SRT 平行且互斥；依赖由用户安装。
-- **当前证据：** 仓库与 SRT `0.0.67` / commit `295f0e1af832131efe40db22f2c65a57f461d849` 已完成静态侦察；尚未有 Multica production bridge、macOS/Linux SRT integration smoke 或真实四-provider smoke。
+- **当前证据：** Slice 00 production resolver/bridge 已落地；fake package matrix、8 MiB stdio、argv injection、exit/signal、actual-target readiness、init/import/wrap no-launch、并发 callback/cleanup、ControlDir lock、identity drift、diagnostic redaction、normal/canceled/grace-timeout/enumeration-failure lifecycle、race 与 cross-compile 均绿；真实 macOS installed-SRT bridge smoke 已绿。Linux real-SRT boundary 与真实四-provider smoke 尚未完成。
 - **警告：** SRT 是 `0.0.x` research preview；`srt --version` 不能证明 package 版本；Linux user namespace/AppArmor、SRT 默认额外写路径、loopback 分流和 PID namespace cleanup 都是前两个 slice 的 kill gates。
 - **blocker：** 无外部 blocker。若 Slice 00 或 01 的 contract 不能成立，停止 provider 工作，先 reslice / 修订本 spec；不得用 direct launch、legacy sandbox、named profile 或容器 fallback 掩盖失败。
 
-Review ledger：尚无 implementation pass；规划阶段的独立 drafts 与 refactor-clean 结论记录在第 10 节。
+Review ledger：Slice 00 为 High risk，独立 subagent 首审 `not-clean`，两轮定向 recheck 后 verdict `clean`；修复了 actual-target readiness、取消后的 fail-closed reap、normal background cleanup、package identity ordering、ControlDir replacement、diagnostic redaction 与缺失矩阵。实现选择与 residual gate 见 [choices ledger](choices.md)。
 
 全局 TODO：
 
-- [ ] [00](slices/00-srt-installation-and-bridge-contract.md)：确定安装解析和 Node bridge transport。
+- [x] [00](slices/00-srt-installation-and-bridge-contract.md)：确定安装解析和 Node bridge transport。
 - [ ] [01](slices/01-srt-boundary-conformance.md)：用真实 SRT 证明 filesystem、network、loopback 与 process-tree contract。
 - [ ] [02](slices/02-daemon-sandbox-selection.md)：落 daemon-local typed policy selection，移除旧 bool/env owner。
 - [ ] [03](slices/03-runtime-process-launcher.md)：让四个 backend 共用一个 typed runtime process launcher。
@@ -196,6 +196,9 @@ daemon SandboxPolicySet ── resolves once per task
 - **F8 — Linux is a namespace/proxy boundary.** SRT 在 Linux 使用 bwrap network/PID namespaces、socat bridge 与 proxy env。它默认设置的 `NO_PROXY` 含 loopback/private ranges，不能未经测试直接用于 host-loopback + sandbox-local-loopback 双契约。
 - **F9 — Existing inner autonomy.** Claude 已用 `bypassPermissions`，Grok 已用 `--always-approve`，Kimi ACP 由 protocol handler 处理 permission requests；Codex 有 app-server policy projection。每个 adapter 仍须证明“无人值守”与“无第二 OS owner”。
 - **F10 — Existing Codex named-profile contract stays valid.** [`2026-07-28 Codex plan`](../../docs/plans/2026-07-28-001-codex-workspace-write-network-allowlist-plan.md) 与当前 implementation 是 SRT 的平行选项，不应被改造成 SRT 内层或 compatibility wrapper。
+- **F11 — The supported package has no exports map.** 实装的 `0.0.67` package 用 `type=module`、`main=./dist/index.js` 和 `dist/index.js` 具名导出暴露 library API，但 `package.json` 没有 `exports` 字段；resolver 验证真实 module contract，不能要求不存在的 exports map。
+- **F12 — POSIX proxy env is part of the wrapped command.** `wrapWithSandboxArgv` 在 macOS/Linux 将 proxy/TMPDIR/`NO_PROXY` 烘进 shell command，而不是只放在返回的 `env`；host-loopback split 因此必须在最内层、同一 audited quoting path 中覆盖 `NO_PROXY`。同时 SRT mux socket 位于 `CLAUDE_CODE_TMPDIR`，macOS 的 Unix socket path limit 要求 daemon 创建短路径 task temp，不能直接复用深层 worktree temp。
+- **F13 — Linux host is capable but not yet provisioned for SRT.** NUC 是 x86_64 Arch Linux，Node、bwrap、socat、rg、unprivileged user/PID/network namespaces 与 seccomp capability probes 已绿，且无 AppArmor userns 限制；当前没有可发现的 SRT package 或本 repo checkout，所以 Slice 01 的 Linux real-SRT cells 仍是明确未完成项。
 
 ## 6. Slice graph
 

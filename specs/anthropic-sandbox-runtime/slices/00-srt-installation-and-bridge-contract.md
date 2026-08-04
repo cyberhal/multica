@@ -1,6 +1,6 @@
 # Slice 00 — SRT installation and bridge contract
 
-**Status:** next pickup
+**Status:** completed; high-risk review clean
 
 **Depends on:** none
 
@@ -72,7 +72,7 @@ The package embeds a small `bridge.mjs`. A daemon-owned, non-writable control di
 - Resolve `node` and `srt` from the daemon PATH, canonicalize both, and require Node `>=20.11`.
 - Resolve `srt` to a package layout whose canonical target is the package `dist/cli.js`; locate and parse the adjacent `package.json`, require package name `@anthropic-ai/sandbox-runtime`, version `0.0.67`, and explicit `dist/index.js` exports.
 - Import the canonical file URL for `dist/index.js`; never use a bare global-package import and never trust `srt --version`.
-- Capture the canonical Node executable digest plus a deterministic SHA-256 identity over `package.json` and the executable `dist/` + packaged `vendor/` surface, rejecting unexpected symlink escapes. Hashing only `index.js` is insufficient because it imports the rest of SRT and platform helpers. Revalidate immediately before each selected launch (a metadata cache may avoid re-reading unchanged files); identity drift is terminal.
+- Capture the canonical Node executable digest plus a deterministic SHA-256 identity over `package.json`, executable `dist/`, packaged `vendor/`, and the installed dependency closure under `node_modules/`, rejecting unexpected symlink escapes. Hashing only `index.js` is insufficient because it imports the rest of SRT, platform helpers, and JavaScript dependencies. Revalidate immediately before each selected launch (a metadata cache may avoid re-reading unchanged files); identity drift is terminal.
 - The bridge uses `SandboxManager.initialize(config, callback)` and `wrapWithSandboxArgv`. The callback is present in the private launch contract even though boundary behavior is proved in Slice 01.
 - Convert structured target argv to SRT's command string with one audited POSIX quoting function. Do not invoke `shell: true` around unquoted user strings.
 - Spawn the wrapped descriptor with `shell: false`, transparent stdio, exact cwd, and the environment returned by SRT after applying daemon-owned child overrides. `Start` waits on a separate bridge status fd and returns only after SRT initialize/wrap and target spawn have acknowledged readiness.
@@ -115,6 +115,15 @@ Default tests create a fake npm-style package and fake ESM exports; they must ne
 - Exact wording of actionable errors, provided tests pin the dependency and remediation without leaking secrets.
 
 No discretion is delegated over install/version acceptance, transport channel, argv quoting semantics, stdout ownership or fallback behavior.
+
+## Implementation record
+
+- Added the typed runtime-process seam in `server/pkg/agent` and the production resolver/bridge in `server/pkg/sandbox/srt`.
+- The installed package is hashed before and after semantic/module probe; every selected `Start` revalidates Node, manifest/bin/module semantics, package closure and the embedded bridge immediately before launch.
+- fd 3 carries structured target JSON, persistent fd 4 carries actual-target readiness and signal acknowledgements, and fd 5 carries TERM/KILL requests. Go waits for the inner private-group KILL acknowledgement before cleaning the outer SRT tree.
+- The daemon-owned control directory is owner-checked and held at `0500` while prepared processes are active. Bridge diagnostics use stable error classes and canary tests prove raw URL/token/control values are not propagated.
+- Default and elevated unit suites, race tests, macOS installed-SRT smoke, `server/pkg/agent` tests, Linux/Windows compile boundaries, and `git diff --check` passed on 2026-08-04.
+- Independent high-risk review reached `clean` after two targeted rechecks. Hostile macOS `setsid` plus immediate reparent remains explicitly unproven and is a Slice 01 real-boundary kill gate.
 
 ## Must stay green
 
