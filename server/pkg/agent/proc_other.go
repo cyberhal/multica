@@ -4,6 +4,7 @@ package agent
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"syscall"
@@ -56,4 +57,15 @@ func waitProcessGroupGone(p *os.Process, timeout time.Duration) bool {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+func cleanupDirectProcessTree(p *os.Process, timeout time.Duration) error {
+	if p == nil || waitProcessGroupGone(p, 0) {
+		return nil
+	}
+	signalProcessGroup(p, syscall.SIGKILL)
+	if !waitProcessGroupGone(p, timeout) {
+		return fmt.Errorf("direct process group %d remained after cleanup", p.Pid)
+	}
+	return nil
 }

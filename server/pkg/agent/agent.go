@@ -225,6 +225,7 @@ type Config struct {
 	RuntimeID               string
 	DaemonVersion           string
 	CodexVersion            string
+	RuntimeProcessLauncher  RuntimeProcessLauncherSelection
 }
 
 // New creates a Backend for the given agent type.

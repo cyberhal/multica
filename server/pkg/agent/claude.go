@@ -13,7 +13,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 )
 
@@ -40,7 +39,8 @@ func (b *claudeBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 	if execPath == "" {
 		execPath = "claude"
 	}
-	if _, err := exec.LookPath(execPath); err != nil {
+	resolvedExecPath, err := exec.LookPath(execPath)
+	if err != nil {
 		return nil, fmt.Errorf("claude executable not found at %q: %w", execPath, err)
 	}
 
@@ -71,40 +71,40 @@ func (b *claudeBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 		}
 	}()
 
-	cmd := exec.CommandContext(runCtx, execPath, args...)
-	hideAgentWindow(cmd)
-	// Run claude in its own process group so cancellation can reach the whole
-	// tree — the claude CLI plus the MCP servers and tool subprocesses it
-	// spawns — not just the direct child. The default CommandContext behaviour
-	// SIGKILLs only the leader, which orphans those descendants; on a resumed
-	// stream-json session with no wall-clock timeout they then keep running and
-	// burning model budget long after the task was cancelled, and under
-	// --max-concurrent-tasks 1 starve every queued task (#5918). This mirrors
-	// the fix already made for codex (#4520) and opencode (#4533).
-	configureProcessGroup(cmd)
-	// Take over context cancellation: the default would SIGKILL only the leader
-	// the instant runCtx is done. We instead drive a graceful group-wide
-	// SIGTERM→SIGKILL from the cancellation goroutine below and close stdout
-	// only after the tree has been signalled. Returning nil keeps os/exec from
-	// racing us with its own kill; WaitDelay remains the hard backstop.
-	cmd.Cancel = func() error { return nil }
 	b.cfg.Logger.Info("agent command", "exec", execPath, "args", args)
-	cmd.WaitDelay = 10 * time.Second
-	if opts.Cwd != "" {
-		cmd.Dir = opts.Cwd
-	}
-	cmd.Env = buildEnv(b.cfg.Env)
-	if err := claudeRootSudoPreflight(args, cmd.Env); err != nil {
+	childEnv := buildEnv(b.cfg.Env)
+	if err := claudeRootSudoPreflight(args, childEnv); err != nil {
 		cancel()
 		return nil, err
 	}
+	process, err := b.cfg.RuntimeProcessLauncher.resolve().Prepare(runCtx, RuntimeProcessSpec{
+		Executable: resolvedExecPath,
+		Args:       args,
+		Dir:        opts.Cwd,
+		Env:        childEnv,
+		Termination: TerminationPolicy{
+			Mode:        TerminationGracefulThenTreeKill,
+			GracePeriod: claudeTerminateGrace(),
+			WaitDelay:   10 * time.Second,
+		},
+	})
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("prepare claude runtime: %w", err)
+	}
+	processOwned := true
+	defer func() {
+		if processOwned {
+			_ = process.Finish()
+		}
+	}()
 
-	stdout, err := cmd.StdoutPipe()
+	stdout, err := process.StdoutPipe()
 	if err != nil {
 		cancel()
 		return nil, fmt.Errorf("claude stdout pipe: %w", err)
 	}
-	stdin, err := cmd.StdinPipe()
+	stdin, err := process.StdinPipe()
 	if err != nil {
 		cancel()
 		return nil, fmt.Errorf("claude stdin pipe: %w", err)
@@ -117,23 +117,28 @@ func (b *claudeBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 	// like "claude exited with error: exit status 3" — which is useless for
 	// root-causing V8 aborts, Bun panics, or any other CLI-side crash.
 	stderrBuf := newStderrTail(newLogWriter(b.cfg.Logger, "[claude:stderr] "), agentStderrTailBytes)
-	cmd.Stderr = stderrBuf
+	if err := process.SetStderr(stderrBuf); err != nil {
+		cancel()
+		return nil, fmt.Errorf("claude stderr: %w", err)
+	}
 
-	if err := cmd.Start(); err != nil {
+	if err := process.Start(runCtx); err != nil {
 		closeStdin()
 		cancel()
 		return nil, fmt.Errorf("start claude: %w", err)
 	}
 
-	b.cfg.Logger.Info("claude started", "pid", cmd.Process.Pid, "cwd", opts.Cwd, "model", opts.Model)
+	pid := process.PID()
+	b.cfg.Logger.Info("claude started", "pid", pid, "cwd", opts.Cwd, "model", opts.Model)
 
-	// cmd.Start() succeeded — transfer temp file ownership to the goroutine.
+	// Start succeeded — transfer temp file and process ownership to the goroutine.
 	mcpFileCleanup = nil
+	processOwned = false
 
 	msgCh := make(chan Message, 256)
 	resCh := make(chan Result, 1)
 
-	// procDone closes once cmd.Wait() returns, letting the cancellation handler
+	// procDone closes once Wait returns, letting the cancellation handler
 	// skip a process that already exited and avoid signalling a dead/reused pid.
 	procDone := make(chan struct{})
 
@@ -164,6 +169,7 @@ func (b *claudeBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 		defer cancel()
 		defer close(msgCh)
 		defer close(resCh)
+		defer process.Finish()
 		if mcpConfigPath != "" {
 			defer cleanupMcpConfigTemp(mcpConfigPath)
 		}
@@ -196,20 +202,9 @@ func (b *claudeBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 			case <-runCtx.Done():
 			}
 			closeStdin()
-			if cmd.Process != nil {
-				signalProcessGroup(cmd.Process, syscall.SIGTERM)
-				// Escalate to a group SIGKILL unless the WHOLE process group has
-				// exited within the grace window. This must key off the process
-				// group, not procDone: procDone only means cmd.Wait() returned
-				// for the leader, so a SIGTERM-ignoring descendant that does not
-				// hold claude's stdout would let the leader exit, close procDone,
-				// and skip the SIGKILL — leaking exactly the orphan this fix
-				// targets. waitProcessGroupGone returns as soon as the group is
-				// empty, so the graceful case adds no latency.
-				if !waitProcessGroupGone(cmd.Process, claudeTerminateGrace()) {
-					signalProcessGroup(cmd.Process, syscall.SIGKILL)
-				}
-			}
+			terminateCtx, terminateCancel := context.WithTimeout(context.Background(), claudeTerminateGrace()+10*time.Second)
+			_ = process.Terminate(terminateCtx)
+			terminateCancel()
 			_ = stdout.Close()
 		}()
 
@@ -282,7 +277,7 @@ func (b *claudeBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 		closeStdin()
 
 		// Wait for process exit, then release the cancellation handler.
-		exitErr := cmd.Wait()
+		exitErr := process.Wait()
 		close(procDone)
 		duration := time.Since(startTime)
 		// writeDone is buffered (cap 1) and the writer always sends — by the
@@ -311,9 +306,8 @@ func (b *claudeBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 			completionGuardError,
 		)
 
-		// cmd.Wait() has returned — os/exec's stderr copy goroutine has
-		// observed every byte claude wrote to stderr before exiting, so
-		// stderrBuf.Tail() is safe to sample now. Attach the tail to any
+		// Wait has returned, so the launcher has drained the configured stderr
+		// writer and it is safe to sample the captured tail. Attach the tail to any
 		// non-empty failure message; callers upstream surface this as the
 		// task's error field, which is the only place users see it.
 		stderrTail := stderrBuf.Tail()
@@ -337,7 +331,7 @@ func (b *claudeBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 			anthropicBaseURLConfigured: strings.TrimSpace(b.cfg.Env["ANTHROPIC_BASE_URL"]) != "",
 		})
 
-		b.cfg.Logger.Info("claude finished", "pid", cmd.Process.Pid, "status", finalStatus, "duration", duration.Round(time.Millisecond).String())
+		b.cfg.Logger.Info("claude finished", "pid", pid, "status", finalStatus, "duration", duration.Round(time.Millisecond).String())
 
 		// The account-binding 400 arrives in the result event (finalError);
 		// "no conversation found" is printed to stderr. Check both.

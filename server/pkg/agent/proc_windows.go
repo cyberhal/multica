@@ -54,3 +54,5 @@ func signalProcessGroup(p *os.Process, _ syscall.Signal) {
 }
 
 func waitProcessGroupGone(_ *os.Process, _ time.Duration) bool { return false }
+
+func cleanupDirectProcessTree(_ *os.Process, _ time.Duration) error { return nil }

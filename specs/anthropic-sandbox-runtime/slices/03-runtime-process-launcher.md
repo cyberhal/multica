@@ -1,6 +1,6 @@
 # Slice 03 — Runtime process launcher seam
 
-**Status:** pending
+**Status:** implemented; independent acceptance review pending
 
 **Depends on:** Slice 00 process vocabulary; can proceed in parallel with Slices 01, 02 and 04
 
@@ -85,3 +85,11 @@ No discretion is delegated over the one-launcher rule, nil/fallback behavior, pr
 ## Feedback that changes this slice
 
 A request to sandbox version/model probes or daemon-owned tools changes the trust boundary and requires a separate slice. A process-lifecycle test showing the proposed shared owner cannot preserve a backend's semantics requires reslicing the lifecycle interface, not restoring backend-specific SRT wrappers.
+
+## Implementation record
+
+The shared launcher is now the sole task-process lifecycle owner for the four provider runtimes in scope. Legacy callers use the direct launcher through the zero-value compatibility selection; an explicit selection is fail-closed even if its construction error is ignored. Executable lookup is resolved before the provider environment is handed to the launcher, so target `PATH` overrides cannot change which binary the daemon selected and the SRT bridge always receives a concrete path.
+
+Provider protocol ownership did not move: the backends still construct requests, attach pipes, parse streams and choose termination policy. Direct execution and the SRT bridge both preserve cleanup outcome through `Finish`, allowing Codex retry safety to depend on launcher-owned process-tree cleanup without exposing `exec.Cmd`.
+
+Focused lifecycle tests, a clean complete `pkg/agent` run, and the SRT bridge suite pass. The complete agent suite required its existing home-directory access because a Pi fixture writes under `~/.multica/pi-sessions`. A later loaded full-suite rerun hit two Codex timeout/reap timing failures; both passed together on immediate targeted rerun, so the handoff records them as load-sensitive rather than looping the suite. The required external Codex review session was unavailable: the approval boundary rejected sending the uncommitted diff to the authenticated external service. A fresh internal independent review remains the acceptance gate.

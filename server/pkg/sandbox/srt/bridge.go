@@ -280,6 +280,7 @@ type bridgeProcess struct {
 	pipes         []io.Closer
 	waitStarted   bool
 	waitErr       error
+	cleanupErr    error
 	waitDone      chan struct{}
 	finishOnce    sync.Once
 	finishErr     error
@@ -471,14 +472,14 @@ func (p *bridgeProcess) startWait() {
 	p.mu.Unlock()
 	go func() {
 		err := p.cmd.Wait()
+		var cleanupErr error
 		if p.cmd.Process != nil {
-			err = errors.Join(
-				err,
-				p.cleanupMarked(p.boundaryID, p.termination.WaitDelay),
-			)
+			cleanupErr = p.cleanupMarked(p.boundaryID, p.termination.WaitDelay)
+			err = errors.Join(err, cleanupErr)
 		}
 		p.mu.Lock()
 		p.waitErr = err
+		p.cleanupErr = cleanupErr
 		p.mu.Unlock()
 		close(p.waitDone)
 	}()
@@ -512,7 +513,9 @@ func (p *bridgeProcess) terminate(ctx context.Context) error {
 	p.startWait()
 	select {
 	case <-p.waitDone:
-		return nil
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return p.cleanupErr
 	default:
 	}
 

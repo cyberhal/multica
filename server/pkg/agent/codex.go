@@ -17,7 +17,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 )
 
@@ -73,11 +72,15 @@ func sanitizeCodexDiagnostic(value string) string {
 	return sanitizeAgentDiagnostic(value)
 }
 
-func codexProcessExitStatus(state *os.ProcessState) any {
-	if state == nil {
+func codexProcessExitStatus(waitErr error) any {
+	if waitErr == nil {
+		return "exit status 0"
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(waitErr, &exitErr) {
 		return nil
 	}
-	return state.String()
+	return exitErr.ProcessState.String()
 }
 
 func codexGracefulShutdown() time.Duration {
@@ -836,14 +839,19 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 	if execPath == "" {
 		execPath = "codex"
 	}
+	resolvedExecPath := execPath
 	if opts.CodexPermissionPolicy != nil {
 		var err error
-		execPath, err = verifyCodexExecutableIdentity(execPath, b.cfg.CodexExecutableRealPath, b.cfg.CodexExecutableSHA256)
+		resolvedExecPath, err = verifyCodexExecutableIdentity(execPath, b.cfg.CodexExecutableRealPath, b.cfg.CodexExecutableSHA256)
 		if err != nil {
 			return nil, fmt.Errorf("prove managed Codex executable identity before launch: %w", err)
 		}
-	} else if _, err := exec.LookPath(execPath); err != nil {
-		return nil, fmt.Errorf("codex executable not found at %q: %w", execPath, err)
+	} else {
+		var err error
+		resolvedExecPath, err = exec.LookPath(execPath)
+		if err != nil {
+			return nil, fmt.Errorf("codex executable not found at %q: %w", execPath, err)
+		}
 	}
 
 	timeout := opts.Timeout
@@ -907,44 +915,35 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 	} else {
 		codexArgs = buildCodexArgs(opts, b.cfg.Logger)
 	}
-	cmd := exec.CommandContext(runCtx, execPath, codexArgs...)
-	hideAgentWindow(cmd)
-	// Run codex in its own process group so a cancel-on-stuck cleanup
-	// reaches the whole tree — the codex Node wrapper plus the native
-	// Rust app-server it spawns — not just the direct child. Without
-	// this, killing the leader leaves grandchildren as orphans that
-	// keep consuming memory until the OS reaps them; see #4520, where a
-	// scanner overflow during thread/resume otherwise leaked Codex
-	// processes indefinitely. configureProcessGroup is a no-op on
-	// Windows.
-	configureProcessGroup(cmd)
-	// Override the default exec.CommandContext cancel behaviour. The
-	// default sends SIGKILL only to cmd.Process (the leader); we instead
-	// signal the whole process group so descendants die too. Returning
-	// nil keeps exec from logging a spurious error; cmd.WaitDelay below
-	// still backstops cmd.Wait() if the kill leaves an open pipe.
-	cmd.Cancel = func() error {
-		if cmd.Process != nil {
-			signalProcessGroup(cmd.Process, syscall.SIGKILL)
-		}
-		return nil
-	}
-	// Bound the wait after the context is cancelled so a stuck child (or an
-	// open pipe held by a grandchild) can't hang cmd.Wait() forever. Matches
-	// the other long-lived backends (claude, copilot, cursor, …).
-	cmd.WaitDelay = codexProcessWaitDelay()
 	b.cfg.Logger.Info("agent command", "exec", execPath, "args", codexArgs)
-	if opts.Cwd != "" {
-		cmd.Dir = opts.Cwd
+	childEnv := buildEnv(b.cfg.Env)
+	process, err := b.cfg.RuntimeProcessLauncher.resolve().Prepare(runCtx, RuntimeProcessSpec{
+		Executable: resolvedExecPath,
+		Args:       codexArgs,
+		Dir:        opts.Cwd,
+		Env:        childEnv,
+		Termination: TerminationPolicy{
+			Mode:      TerminationImmediateTreeKill,
+			WaitDelay: codexProcessWaitDelay(),
+		},
+	})
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("prepare codex runtime: %w", err)
 	}
-	cmd.Env = buildEnv(b.cfg.Env)
+	processOwned := true
+	defer func() {
+		if processOwned {
+			_ = process.Finish()
+		}
+	}()
 
-	stdout, err := cmd.StdoutPipe()
+	stdout, err := process.StdoutPipe()
 	if err != nil {
 		cancel()
 		return nil, fmt.Errorf("codex stdout pipe: %w", err)
 	}
-	stdin, err := cmd.StdinPipe()
+	stdin, err := process.StdinPipe()
 	if err != nil {
 		cancel()
 		return nil, fmt.Errorf("codex stdin pipe: %w", err)
@@ -952,9 +951,12 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 	// Codex stderr can contain auth/provider diagnostics. Capture a bounded
 	// tail and emit it only through the sanitizer in the cleanup event.
 	stderrBuf := newStderrTail(io.Discard, codexStderrTailBytes)
-	cmd.Stderr = stderrBuf
+	if err := process.SetStderr(stderrBuf); err != nil {
+		cancel()
+		return nil, fmt.Errorf("codex stderr: %w", err)
+	}
 
-	if err := cmd.Start(); err != nil {
+	if err := process.Start(runCtx); err != nil {
 		cancel()
 		return nil, fmt.Errorf("start codex: %w", err)
 	}
@@ -971,7 +973,8 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 		codexVersion = "unknown"
 	}
 
-	b.cfg.Logger.Info("codex lifecycle", "phase", "spawn", "task_id", b.cfg.TaskID, "runtime_id", b.cfg.RuntimeID, "pid", cmd.Process.Pid, "process_group", cmd.Process.Pid, "cwd", opts.Cwd, "attempt", attempt, "active_launches", activeLaunches, "codex_version", codexVersion, "daemon_version", b.cfg.DaemonVersion)
+	pid := process.PID()
+	b.cfg.Logger.Info("codex lifecycle", "phase", "spawn", "task_id", b.cfg.TaskID, "runtime_id", b.cfg.RuntimeID, "pid", pid, "process_group", pid, "cwd", opts.Cwd, "attempt", attempt, "active_launches", activeLaunches, "codex_version", codexVersion, "daemon_version", b.cfg.DaemonVersion)
 
 	msgCh := make(chan Message, 256)
 	resCh := make(chan Result, 1)
@@ -999,7 +1002,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 		pending:              make(map[int]*pendingRPC),
 		processDone:          make(chan struct{}),
 		handshakeTimeout:     handshakeTimeout,
-		pid:                  cmd.Process.Pid,
+		pid:                  pid,
 		attempt:              attempt,
 		activeLaunches:       activeLaunches,
 		notificationProtocol: "unknown",
@@ -1061,9 +1064,9 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 		c.markProcessExited(errCodexProcessExited)
 	}()
 
-	// drainAndWait closes stdin so codex shuts down, then joins cmd.Wait().
-	// cmd.Wait() is the only Go-stdlib-documented synchronization point for
-	// os/exec's internal stderr/stdout copy goroutines — until it returns,
+	// drainAndWait closes stdin so codex shuts down, then joins process.Wait().
+	// Wait is the synchronization point for the launcher's stderr/stdout copy
+	// work — until it returns,
 	// stderrBuf may not have observed every byte codex wrote before it
 	// exited, and stderrBuf.Tail() can come back empty or truncated. Any
 	// code that reads stderrBuf.Tail() must call drainAndWait() first.
@@ -1076,9 +1079,9 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 	// scanner.Err() set, fails all in-flight RPCs via markProcessExited, and
 	// closes readerDone — but the codex child process is still alive and is
 	// now blocked trying to write the rest of the oversized line into a
-	// stdout pipe nobody is reading. A naive stdin.Close()+cmd.Wait() then
+	// stdout pipe nobody is reading. A naive stdin.Close()+Wait then
 	// hangs forever: codex never reaches its stdin-read syscall, so it never
-	// sees EOF, never exits, and cmd.Wait() never returns. The lifecycle
+	// sees EOF, never exits, and Wait never returns. The lifecycle
 	// goroutine therefore never sends a failed Result, the outer daemon
 	// blocks on its result channel, and the higher-level fresh-session
 	// fallback never fires.
@@ -1091,22 +1094,26 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 	//     stdout on its own (clean shutdown — gives OTEL batch exporters a
 	//     chance to flush) OR when the scanner errors out (overflow case —
 	//     readerDone is already closed and the select returns immediately).
-	//     Per os/exec docs, calling cmd.Wait() while reads are still
+	//     Calling Wait while reads are still
 	//     in-flight on a StdoutPipe-returned pipe is incorrect because Wait
 	//     closes the pipe and turns pending reads into spurious errors, so
 	//     we must wait for the reader first.
 	//
-	//  2. Wait for cmd.Wait() to return, capped by another
+	//  2. Wait for process.Wait() to return, capped by another
 	//     codexGracefulShutdownTimeout. Normally this returns immediately
 	//     because the process has already exited. In the stuck-child case
-	//     the process is still alive — we cancel the runCtx, which fires
-	//     cmd.Cancel (the group-SIGKILL helper installed above), and
-	//     cmd.WaitDelay then guarantees cmd.Wait() returns even if pipes
-	//     stay open.
+	//     the process is still alive — RuntimeProcess.Terminate requests the
+	//     policy-selected tree kill and the launcher's wait delay bounds pipe
+	//     cleanup.
 	var waitOnce sync.Once
 	var cleanupConfirmed bool
 	var waitReturned bool
 	var cleanupWaitErr error
+	forceTerminate := func() {
+		terminateCtx, terminateCancel := context.WithTimeout(context.Background(), codexProcessWaitDelay())
+		_ = process.Terminate(terminateCtx)
+		terminateCancel()
+	}
 	drainAndWait := func() {
 		waitOnce.Do(func() {
 			stdin.Close()
@@ -1117,31 +1124,31 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 			startProcessWait := func() {
 				startWait.Do(func() {
 					go func() {
-						cleanupWaitErr = cmd.Wait()
+						cleanupWaitErr = process.Wait()
 						close(waitCh)
 					}()
 				})
 			}
 
-			// Phase 1: let the reader finish before invoking cmd.Wait().
+			// Phase 1: let the reader finish before invoking Wait.
 			select {
 			case <-readerDone:
 				// reader drained cleanly (codex shutdown closed stdout)
 				// or aborted early (e.g. scanner overflow). Either way it
-				// is now safe to call cmd.Wait().
+				// is now safe to call Wait.
 			case <-time.After(grace):
 				// codex did not close stdout within the grace window. Force
-				// the shutdown via context cancellation — cmd.Cancel
-				// group-kills the tree, the reader unblocks when stdout
+				// shutdown through RuntimeProcess; the reader unblocks when stdout
 				// EOFs, and we proceed to phase 2.
 				b.cfg.Logger.Warn("codex did not close stdout after stdin EOF; forcing shutdown",
-					"pid", cmd.Process.Pid,
+					"pid", pid,
 					"grace", grace.String(),
 				)
 				cancel()
-				// On Windows, Cancel terminates only the direct child. A
+				forceTerminate()
+				// On Windows, direct termination reaches only the child. A
 				// descendant may keep inherited stdout open indefinitely. Start
-				// Wait now so os/exec's WaitDelay closes the pipe after its
+				// Wait now so the launcher's wait delay closes the pipe after its
 				// bounded deadline and lets the reader finish.
 				startProcessWait()
 				<-waitCh
@@ -1149,13 +1156,13 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 				case <-readerDone:
 				case <-time.After(grace):
 					b.cfg.Logger.Warn("codex stdout reader remained open after bounded process wait",
-						"pid", cmd.Process.Pid,
+						"pid", pid,
 						"grace", grace.String(),
 					)
 				}
 			}
 
-			// Phase 2: bound cmd.Wait() in case the process is still alive
+			// Phase 2: bound Wait in case the process is still alive
 			// (scanner-overflow case: reader exited early on its own while
 			// codex stayed blocked writing into a full stdout pipe).
 			startProcessWait()
@@ -1165,21 +1172,20 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 				// reaped cleanly.
 			case <-time.After(grace):
 				b.cfg.Logger.Warn("codex process still alive after reader exited; forcing shutdown",
-					"pid", cmd.Process.Pid,
+					"pid", pid,
 					"grace", grace.String(),
 				)
 				cancel()
-				// WaitDelay (10s) is the final backstop: even if the
+				forceTerminate()
+				// The launch policy's wait delay is the final backstop: even if the
 				// group-kill races with an open pipe held by a
-				// descendant, cmd.Wait() returns within WaitDelay of the
-				// cancel.
+				// descendant, Wait still returns within the bounded cleanup window.
 				<-waitCh
 				waitReturned = true
 			}
-			// Wait returning with a ProcessState is the os/exec reap boundary.
-			// On Unix, ProcessState.Exited reports false for a process terminated
-			// by SIGKILL even though Wait successfully reaped it.
-			cleanupConfirmed = waitReturned && cmd.ProcessState != nil && waitProcessGroupGone(cmd.Process, grace)
+			// Wait plus a successful Finish is the launcher-owned process-tree
+			// cleanup boundary used by Codex's retry-safety decision.
+			cleanupConfirmed = waitReturned && process.Finish() == nil && codexInitializeRetrySupported()
 			if codexCleanupConfirmationOverride.Load() < 0 {
 				cleanupConfirmed = false
 			}
@@ -1187,12 +1193,12 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 				"phase", "cleanup",
 				"task_id", b.cfg.TaskID,
 				"runtime_id", b.cfg.RuntimeID,
-				"pid", cmd.Process.Pid,
-				"process_group", cmd.Process.Pid,
+				"pid", pid,
+				"process_group", pid,
 				"attempt", attempt,
 				"latency", time.Since(launchStarted).Round(time.Millisecond).String(),
 				"reaped", cleanupConfirmed,
-				"exit_status", codexProcessExitStatus(cmd.ProcessState),
+				"exit_status", codexProcessExitStatus(cleanupWaitErr),
 				"wait_error", cleanupWaitErr,
 				"stderr_bytes", stderrBuf.TotalBytes(),
 				"stderr_truncated", stderrBuf.TotalBytes() > codexStderrTailBytes,
@@ -1204,6 +1210,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 	// Shutdown sequence: lifecycle goroutine closes stdin + cancels context →
 	// codex process exits → reader goroutine's scanner.Scan() returns false →
 	// readerDone closes → lifecycle goroutine collects final output and sends Result.
+	processOwned = false
 	go func() {
 		defer activeCodexLaunches.Add(-1)
 		defer cancel()
@@ -1217,7 +1224,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 
 		// 1. Initialize handshake
 		initializeStarted := time.Now()
-		b.cfg.Logger.Info("codex lifecycle", "phase", "initialize_sent", "task_id", b.cfg.TaskID, "runtime_id", b.cfg.RuntimeID, "pid", cmd.Process.Pid, "attempt", attempt, "active_launches", activeLaunches)
+		b.cfg.Logger.Info("codex lifecycle", "phase", "initialize_sent", "task_id", b.cfg.TaskID, "runtime_id", b.cfg.RuntimeID, "pid", pid, "attempt", attempt, "active_launches", activeLaunches)
 		_, err := c.request(runCtx, "initialize", map[string]any{
 			"clientInfo": map[string]any{
 				"name":    "multica-agent-sdk",
@@ -1236,7 +1243,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 				// A timed-out initialize may still complete after the host gives up.
 				// Kill the whole process group before waiting so a leader that exits
 				// on stdin EOF cannot leave detached-stdio descendants behind.
-				signalProcessGroup(cmd.Process, syscall.SIGKILL)
+				forceTerminate()
 			}
 			drainAndWait() // flush os/exec stderr goroutine before sampling Tail
 			finalStatus = "failed"
@@ -1257,11 +1264,11 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 			} else if timedOut && cleanupConfirmed && !codexInitializeRetrySupported() {
 				finalError += "; retry suppressed: process-tree cleanup cannot be confirmed on this platform"
 			}
-			b.cfg.Logger.Warn("codex lifecycle", "phase", "initialize_failure", "task_id", b.cfg.TaskID, "runtime_id", b.cfg.RuntimeID, "pid", cmd.Process.Pid, "attempt", attempt, "latency", initializeLatency.Round(time.Millisecond).String(), "semantic_activity", semanticObserved.Load(), "cleanup_confirmed", cleanupConfirmed, "retry_safe", retrySafe)
+			b.cfg.Logger.Warn("codex lifecycle", "phase", "initialize_failure", "task_id", b.cfg.TaskID, "runtime_id", b.cfg.RuntimeID, "pid", pid, "attempt", attempt, "latency", initializeLatency.Round(time.Millisecond).String(), "semantic_activity", semanticObserved.Load(), "cleanup_confirmed", cleanupConfirmed, "retry_safe", retrySafe)
 			resCh <- Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds(), codexInitializeRetrySafe: retrySafe}
 			return
 		}
-		b.cfg.Logger.Info("codex lifecycle", "phase", "initialize_response", "task_id", b.cfg.TaskID, "runtime_id", b.cfg.RuntimeID, "pid", cmd.Process.Pid, "attempt", attempt, "latency", time.Since(initializeStarted).Round(time.Millisecond).String())
+		b.cfg.Logger.Info("codex lifecycle", "phase", "initialize_response", "task_id", b.cfg.TaskID, "runtime_id", b.cfg.RuntimeID, "pid", pid, "attempt", attempt, "latency", time.Since(initializeStarted).Round(time.Millisecond).String())
 		c.notify("initialized")
 
 		// 2. Start a new thread, or resume the prior one for this issue. When
@@ -1275,7 +1282,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 				// A timed-out thread/start has an uncertain provider outcome. Kill
 				// the whole process group before waiting so a leader that exits on
 				// EOF cannot leave detached-stdio descendants behind.
-				signalProcessGroup(cmd.Process, syscall.SIGKILL)
+				forceTerminate()
 			}
 			drainAndWait() // flush os/exec stderr goroutine before sampling Tail
 			finalStatus = "failed"
@@ -1287,7 +1294,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 					"phase", "thread_start_failure",
 					"task_id", b.cfg.TaskID,
 					"runtime_id", b.cfg.RuntimeID,
-					"pid", cmd.Process.Pid,
+					"pid", pid,
 					"attempt", attempt,
 					"active_launches", activeLaunches,
 					"method", "thread/start",
@@ -1426,7 +1433,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 					Model:        opts.Model,
 				}
 				b.cfg.Logger.Warn(CodexFirstTurnNoProgressMarker,
-					"pid", cmd.Process.Pid,
+					"pid", pid,
 					"thread_id", threadID,
 					"turn_id", c.turnID,
 					"timeout", firstTurnNoProgressTimeout.String(),
@@ -1444,7 +1451,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 					Model:        opts.Model,
 				}
 				b.cfg.Logger.Warn(CodexSemanticInactivityMarker,
-					"pid", cmd.Process.Pid,
+					"pid", pid,
 					"thread_id", threadID,
 					"turn_id", c.turnID,
 					"timeout", semanticInactivityTimeout.String(),
@@ -1474,11 +1481,11 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 		}
 
 		duration := time.Since(startTime)
-		b.cfg.Logger.Info("codex finished", "pid", cmd.Process.Pid, "status", finalStatus, "duration", duration.Round(time.Millisecond).String())
+		b.cfg.Logger.Info("codex finished", "pid", pid, "status", finalStatus, "duration", duration.Round(time.Millisecond).String())
 
 		// Run cleanup. drainAndWait handles the graceful-then-cancel pattern
 		// in two bounded phases (see its declaration): wait for the reader,
-		// then wait for cmd.Wait(), force-cancelling either if the grace
+		// then wait for RuntimeProcess.Wait, force-terminating either if the grace
 		// window expires. A clean shutdown lets codex flush OTEL telemetry;
 		// a stuck process is killed via the process-group SIGKILL.
 		drainAndWait()
@@ -1488,7 +1495,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 		}
 		stderrTail := sanitizeCodexDiagnostic(stderrBuf.Tail())
 		if timeoutDiagnostic.Kind != codexTimeoutNone {
-			timeoutDiagnostic.CodexVersion = detectCodexVersionForDiagnostics(context.Background(), execPath, cmd.Env, b.cfg.Logger)
+			timeoutDiagnostic.CodexVersion = detectCodexVersionForDiagnostics(context.Background(), resolvedExecPath, childEnv, b.cfg.Logger)
 			finalError = buildCodexTimeoutDiagnosticError(timeoutDiagnostic, stderrTail)
 		}
 
@@ -1505,7 +1512,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 			cleanupConfirmed && codexInitializeRetrySupported()
 		if startupRefreshRetrySafe {
 			b.cfg.Logger.Warn("codex startup model catalog refresh failure is retry safe",
-				"pid", cmd.Process.Pid,
+				"pid", pid,
 				"thread_id", threadID,
 				"attempt", attempt,
 			)

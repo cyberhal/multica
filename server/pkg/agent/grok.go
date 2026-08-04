@@ -113,7 +113,8 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 	if execPath == "" {
 		execPath = "grok"
 	}
-	if _, err := exec.LookPath(execPath); err != nil {
+	resolvedExecPath, err := exec.LookPath(execPath)
+	if err != nil {
 		return nil, fmt.Errorf("grok executable not found at %q: %w", execPath, err)
 	}
 
@@ -144,21 +145,35 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 	grokArgs = append(grokArgs, filterCustomArgs(opts.CustomArgs, grokBlockedArgs, b.cfg.Logger)...)
 	grokArgs = append(grokArgs, "stdio")
 
-	cmd := exec.CommandContext(runCtx, execPath, grokArgs...)
-	hideAgentWindow(cmd)
 	b.cfg.Logger.Info("agent command", "exec", execPath, "args", grokArgs)
-	if opts.Cwd != "" {
-		cmd.Dir = opts.Cwd
-	}
 	childEnv := buildEnv(b.cfg.Env)
-	cmd.Env = childEnv
+	process, err := b.cfg.RuntimeProcessLauncher.resolve().Prepare(runCtx, RuntimeProcessSpec{
+		Executable: resolvedExecPath,
+		Args:       grokArgs,
+		Dir:        opts.Cwd,
+		Env:        childEnv,
+		Termination: TerminationPolicy{
+			Mode:      TerminationImmediateTreeKill,
+			WaitDelay: 10 * time.Second,
+		},
+	})
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("prepare grok runtime: %w", err)
+	}
+	processOwned := true
+	defer func() {
+		if processOwned {
+			_ = process.Finish()
+		}
+	}()
 
-	stdout, err := cmd.StdoutPipe()
+	stdout, err := process.StdoutPipe()
 	if err != nil {
 		cancel()
 		return nil, fmt.Errorf("grok stdout pipe: %w", err)
 	}
-	stdin, err := cmd.StdinPipe()
+	stdin, err := process.StdinPipe()
 	if err != nil {
 		cancel()
 		return nil, fmt.Errorf("grok stdin pipe: %w", err)
@@ -167,13 +182,13 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 	// fires before the failure-promotion decision; see hermes.go for why the
 	// io.MultiWriter form races with stopReason=end_turn under load.
 	providerErr := newACPProviderErrorSniffer("grok")
-	stderr, err := cmd.StderrPipe()
+	stderr, err := process.StderrPipe()
 	if err != nil {
 		cancel()
 		return nil, fmt.Errorf("grok stderr pipe: %w", err)
 	}
 
-	if err := cmd.Start(); err != nil {
+	if err := process.Start(runCtx); err != nil {
 		cancel()
 		return nil, fmt.Errorf("start grok: %w", err)
 	}
@@ -185,7 +200,9 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 		_, _ = io.Copy(stderrSink, stderr)
 	}()
 
-	b.cfg.Logger.Info("grok acp started", "pid", cmd.Process.Pid, "cwd", opts.Cwd)
+	pid := process.PID()
+	b.cfg.Logger.Info("grok acp started", "pid", pid, "cwd", opts.Cwd)
+	processOwned = false
 
 	msgStream := newGrokMessageStream(256)
 	resCh := make(chan Result, 1)
@@ -256,8 +273,8 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 		defer msgStream.close()
 		defer close(resCh)
 		defer func() {
-			stdin.Close()
-			_ = cmd.Wait()
+			_ = stdin.Close()
+			_ = process.Finish()
 		}()
 
 		startTime := time.Now()
@@ -465,10 +482,13 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 		}
 
 		duration := time.Since(startTime)
-		b.cfg.Logger.Info("grok finished", "pid", cmd.Process.Pid, "status", finalStatus, "duration", duration.Round(time.Millisecond).String())
+		b.cfg.Logger.Info("grok finished", "pid", pid, "status", finalStatus, "duration", duration.Round(time.Millisecond).String())
 
 		stdin.Close()
 		cancel()
+		terminateCtx, terminateCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_ = process.Terminate(terminateCtx)
+		terminateCancel()
 
 		// Grok ACP may keep the process — and the stdout/stderr pipes — open
 		// briefly after session/prompt returns. Bound the drain.

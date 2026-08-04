@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"time"
@@ -71,4 +72,37 @@ type RuntimeProcess interface {
 // immediately after Prepare succeeds, including when Start later fails.
 type RuntimeProcessLauncher interface {
 	Prepare(ctx context.Context, spec RuntimeProcessSpec) (RuntimeProcess, error)
+}
+
+// RuntimeProcessLauncherSelection distinguishes the legacy, unselected zero
+// value from an explicitly selected launcher. A selected launcher can only be
+// constructed through SelectRuntimeProcessLauncher, so selection can never
+// silently degrade to direct execution because a nil launcher was supplied.
+type RuntimeProcessLauncherSelection struct {
+	launcher RuntimeProcessLauncher
+	selected bool
+}
+
+// SelectRuntimeProcessLauncher records an explicit runtime launcher choice.
+func SelectRuntimeProcessLauncher(launcher RuntimeProcessLauncher) (RuntimeProcessLauncherSelection, error) {
+	if launcher == nil {
+		return RuntimeProcessLauncherSelection{selected: true}, errors.New("selected runtime process launcher is nil")
+	}
+	return RuntimeProcessLauncherSelection{launcher: launcher, selected: true}, nil
+}
+
+func (s RuntimeProcessLauncherSelection) resolve() RuntimeProcessLauncher {
+	if s.launcher != nil {
+		return s.launcher
+	}
+	if s.selected {
+		return invalidRuntimeProcessLauncher{err: errors.New("selected runtime process launcher is nil")}
+	}
+	return NewDirectRuntimeProcessLauncher()
+}
+
+type invalidRuntimeProcessLauncher struct{ err error }
+
+func (l invalidRuntimeProcessLauncher) Prepare(context.Context, RuntimeProcessSpec) (RuntimeProcess, error) {
+	return nil, l.err
 }
