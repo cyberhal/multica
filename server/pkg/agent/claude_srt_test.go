@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -81,6 +82,22 @@ func TestClaudeSRTEffectivePolicyEvidenceRejectsManagedOverrides(t *testing.T) {
 				t.Fatalf("evidence error = %v, want %q", err, test.want)
 			}
 		})
+	}
+}
+
+func TestClaudeSRTEffectivePolicyFailureDoesNotDiscloseRuntimeResponse(t *testing.T) {
+	t.Parallel()
+
+	const canary = "prompt=do-not-disclose token=tok_canary https://example.test/api?secret=query_canary /arbitrary/private/canary.txt"
+	output := []byte(`{"type":"control_response","response":{"subtype":"error","request_id":"multica-srt-policy","error":` + strconv.Quote(canary) + `}}` + "\n")
+	err := validateClaudeSRTEffectivePolicyEvidence(output, nil)
+	if err == nil || !strings.Contains(err.Error(), "details suppressed") {
+		t.Fatalf("evidence error = %v, want stable suppressed failure", err)
+	}
+	for _, disclosed := range []string{"do-not-disclose", "tok_canary", "query_canary", "/arbitrary/private/canary.txt"} {
+		if strings.Contains(err.Error(), disclosed) {
+			t.Errorf("evidence error disclosed %q: %q", disclosed, err)
+		}
 	}
 }
 

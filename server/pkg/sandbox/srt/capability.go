@@ -2,11 +2,10 @@ package srt
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"runtime"
-	"strings"
 	"time"
 )
 
@@ -30,17 +29,17 @@ func validateBoundaryCapability(installation Installation) error {
 		"--dev", "/dev",
 		"--", "/bin/true",
 	)
-	command.Env = trustedBridgeEnvironment(os.Environ(), installation.DaemonPath, nil, "capability-probe")
-	output, err := command.CombinedOutput()
+	command.Env = sanitizeProbeEnvironment(installation.DaemonPath)
+	_, _, err := boundedOutput(command, probeOutputLimit)
 	if err == nil {
 		return nil
 	}
-	detail := strings.TrimSpace(string(output))
-	if len(detail) > 1024 {
-		detail = detail[:1024]
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return fmt.Errorf("anthropic-srt unavailable: bubblewrap capability probe timed out or was canceled: %w", ctxErr)
 	}
-	if detail != "" {
-		detail = ": " + detail
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return errors.New("anthropic-srt unavailable: bubblewrap cannot create required user/PID/network namespaces; enable unprivileged user namespaces and permit bwrap in AppArmor; probe details suppressed")
 	}
-	return fmt.Errorf("anthropic-srt unavailable: bubblewrap cannot create required user/PID/network namespaces; enable unprivileged user namespaces and permit bwrap in AppArmor%s", detail)
+	return errors.New("anthropic-srt unavailable: bubblewrap capability probe could not start")
 }

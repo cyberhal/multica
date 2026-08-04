@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestExternalSandboxStderrDiagnosticsAreContentFree(t *testing.T) {
@@ -27,6 +28,24 @@ func TestExternalSandboxStderrDiagnosticsAreContentFree(t *testing.T) {
 		name  string
 		write func(*slog.Logger) (string, string)
 	}{
+		{
+			name: "Codex stderr tail",
+			write: func(_ *slog.Logger) (string, string) {
+				stderr := newStderrTail(&bytes.Buffer{}, codexStderrTailBytes)
+				_, _ = stderr.Write([]byte(canary))
+				return withCodexRuntimeStderr("codex exited unsuccessfully", stderr, true), stderr.Tail()
+			},
+		},
+		{
+			name: "Codex timeout stderr tail",
+			write: func(_ *slog.Logger) (string, string) {
+				diagnostic := buildCodexTimeoutDiagnosticError(codexTimeoutDiagnostic{
+					Kind:    codexTimeoutSemanticInactivity,
+					Timeout: time.Second,
+				}, canary, true)
+				return diagnostic, canary
+			},
+		},
 		{
 			name: "stream-json tail",
 			write: func(logger *slog.Logger) (string, string) {

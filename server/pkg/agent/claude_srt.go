@@ -418,12 +418,11 @@ func validateClaudeSRTEffectivePolicyEvidence(output, debugLog []byte) error {
 			continue
 		}
 		matched = true
-		if response.Response.Subtype != "success" || response.Response.Response.Mode != "bypassPermissions" {
-			detail := strings.TrimSpace(response.Response.Error)
-			if detail == "" {
-				detail = "effective mode was not bypassPermissions"
-			}
-			return fmt.Errorf("Claude SRT effective bypassPermissions proof failed: %s", detail)
+		if response.Response.Subtype != "success" {
+			return errors.New("Claude SRT effective bypassPermissions proof was rejected by runtime; details suppressed")
+		}
+		if response.Response.Response.Mode != "bypassPermissions" {
+			return errors.New("Claude SRT effective bypassPermissions proof returned an unexpected mode")
 		}
 		break
 	}
@@ -546,10 +545,11 @@ func verifyClaudeSRTEffectivePolicy(
 				if probeCtx.Err() != nil {
 					return fmt.Errorf("Claude SRT effective-policy probe timed out: %w", probeCtx.Err())
 				}
-				message := withAgentStderr(
+				message := withRuntimeStderr(
 					fmt.Sprintf("Claude SRT effective-policy probe failed: %v", waitErr),
 					"claude policy probe",
-					sanitizeAgentDiagnostic(stderr.Tail()),
+					stderr,
+					true,
 				)
 				return errors.New(message)
 			}

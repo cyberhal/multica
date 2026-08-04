@@ -236,6 +236,48 @@ export const SandboxRuntimeConfigSchema = {parse: (value) => value};
 	}
 }
 
+func TestNodeVersionProbeEnvironmentAndFailuresDoNotDiscloseDaemonState(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Anthropic SRT is intentionally unsupported on Windows")
+	}
+
+	const (
+		secretName  = "MULTICA_SRT_NODE_PROBE_CANARY"
+		secretValue = "tok_node_probe_canary"
+		queryCanary = "query_node_probe_canary"
+		pathCanary  = "/arbitrary/private/node-probe-canary.txt"
+	)
+	t.Setenv(secretName, secretValue)
+	binDir := t.TempDir()
+	nodePath := filepath.Join(binDir, "node")
+
+	script := "#!/bin/sh\n" +
+		"if [ -n \"$" + secretName + "\" ]; then exit 90; fi\n" +
+		"printf 'v20.11.0\\n'\n"
+	if err := os.WriteFile(nodePath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateNodeVersion(context.Background(), nodePath, binDir); err != nil {
+		t.Fatalf("strict version probe rejected: %v", err)
+	}
+
+	script = "#!/bin/sh\n" +
+		"printf 'prompt=do-not-disclose token=" + secretValue + " https://example.test/api?secret=" + queryCanary + " " + pathCanary + "\\n' >&2\n" +
+		"exit 42\n"
+	if err := os.WriteFile(nodePath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	err := validateNodeVersion(context.Background(), nodePath, binDir)
+	if err == nil || !strings.Contains(err.Error(), "exited unsuccessfully") {
+		t.Fatalf("version probe error = %v, want stable exit class", err)
+	}
+	for _, disclosed := range []string{"do-not-disclose", secretValue, queryCanary, pathCanary} {
+		if strings.Contains(err.Error(), disclosed) {
+			t.Errorf("version probe error disclosed %q: %q", disclosed, err)
+		}
+	}
+}
+
 func TestModuleProbeEnvironmentAndFailuresDoNotDiscloseDaemonState(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Anthropic SRT is intentionally unsupported on Windows")

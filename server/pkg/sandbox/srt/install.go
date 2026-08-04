@@ -93,7 +93,7 @@ func (installationResolver) Resolve(ctx context.Context, pathEnv string) (Instal
 	if err != nil {
 		return Installation{}, fmt.Errorf("hash Node.js executable %q before probe: %w", nodePath, err)
 	}
-	if err := validateNodeVersion(ctx, nodePath); err != nil {
+	if err := validateNodeVersion(ctx, nodePath, daemonPath); err != nil {
 		return Installation{}, err
 	}
 	dependencies, err := resolvePlatformDependencies(daemonPath)
@@ -479,19 +479,27 @@ func canonicalFile(path string) (string, error) {
 	return filepath.Clean(real), nil
 }
 
-func validateNodeVersion(ctx context.Context, nodePath string) error {
+func validateNodeVersion(ctx context.Context, nodePath, pathEnv string) error {
 	cmd := exec.CommandContext(ctx, nodePath, "--version")
-	out, err := boundedCombinedOutput(cmd, probeOutputLimit)
+	cmd.Env = sanitizeProbeEnvironment(pathEnv)
+	stdout, _, err := boundedOutput(cmd, probeOutputLimit)
 	if err != nil {
-		return fmt.Errorf("run Node.js version probe at %q: %w", nodePath, err)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("Node.js version probe timed out or was canceled: %w", ctxErr)
+		}
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return errors.New("Node.js version probe exited unsuccessfully")
+		}
+		return errors.New("Node.js version probe could not start")
 	}
-	version := strings.TrimSpace(string(out))
+	version := strings.TrimSpace(string(stdout))
 	major, minor, ok := parseNodeVersion(version)
 	if !ok {
-		return fmt.Errorf("parse Node.js version %q from %q", version, nodePath)
+		return errors.New("Node.js version probe returned an invalid version")
 	}
 	if major < minimumNodeMajor || (major == minimumNodeMajor && minor < minimumNodeMinor) {
-		return fmt.Errorf("Node.js %s at %q is too old; anthropic-srt requires >=20.11", version, nodePath)
+		return fmt.Errorf("Node.js v%d.%d at %q is too old; anthropic-srt requires >=20.11", major, minor, nodePath)
 	}
 	return nil
 }
@@ -592,21 +600,6 @@ func boundedOutput(cmd *exec.Cmd, limit int64) (stdout, stderr []byte, err error
 	cmd.Stderr = stderrBuffer
 	err = cmd.Run()
 	return []byte(stdoutBuffer.builder.String()), []byte(stderrBuffer.builder.String()), err
-}
-
-func boundedCombinedOutput(cmd *exec.Cmd, limit int64) ([]byte, error) {
-	output := &boundedBuffer{remaining: limit}
-	cmd.Stdout = output
-	cmd.Stderr = output
-	err := cmd.Run()
-	if err != nil {
-		message := strings.TrimSpace(output.builder.String())
-		if message == "" {
-			return nil, err
-		}
-		return nil, fmt.Errorf("%w: %s", err, message)
-	}
-	return []byte(output.builder.String()), nil
 }
 
 type boundedBuffer struct {

@@ -957,7 +957,9 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 		return nil, fmt.Errorf("codex stdin pipe: %w", err)
 	}
 	// Codex stderr can contain auth/provider diagnostics. Capture a bounded
-	// tail and emit it only through the sanitizer in the cleanup event.
+	// tail for classification, but never disclose its contents from an
+	// external-sandbox launch.
+	externalSandbox := opts.CodexRuntimePolicy.isExternalSRT()
 	stderrBuf := newStderrTail(io.Discard, codexStderrTailBytes)
 	if err := process.SetStderr(stderrBuf); err != nil {
 		cancel()
@@ -982,7 +984,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 	}
 
 	pid := process.PID()
-	if opts.CodexRuntimePolicy.isExternalSRT() {
+	if externalSandbox {
 		b.cfg.Logger.Info("codex lifecycle", "phase", "spawn", "task_id", b.cfg.TaskID, "runtime_id", b.cfg.RuntimeID, "pid", pid, "attempt", attempt, "active_launches", activeLaunches, "codex_version", codexVersion, "daemon_version", b.cfg.DaemonVersion, "external_sandbox", true)
 	} else {
 		b.cfg.Logger.Info("codex lifecycle", "phase", "spawn", "task_id", b.cfg.TaskID, "runtime_id", b.cfg.RuntimeID, "pid", pid, "cwd", opts.Cwd, "attempt", attempt, "active_launches", activeLaunches, "codex_version", codexVersion, "daemon_version", b.cfg.DaemonVersion)
@@ -1273,7 +1275,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 				// the race against the per-RPC handshake timeout.
 				// Keep it out of persisted/user-visible Results; cleanup lifecycle
 				// still records bounded byte/truncation metadata.
-				finalError = withAgentStderr(finalError, "codex", sanitizeCodexDiagnostic(stderrBuf.Tail()))
+				finalError = withCodexRuntimeStderr(finalError, stderrBuf, externalSandbox)
 			}
 			retrySafe := timedOut && !semanticObserved.Load() && cleanupConfirmed && codexInitializeRetrySupported()
 			if timedOut && !cleanupConfirmed {
@@ -1387,7 +1389,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 			default:
 				drainAndWait() // flush os/exec stderr goroutine before sampling Tail
 				finalStatus = "failed"
-				finalError = withAgentStderr(fmt.Sprintf("codex turn/start failed: %v", err), "codex", sanitizeCodexDiagnostic(stderrBuf.Tail()))
+				finalError = withCodexRuntimeStderr(fmt.Sprintf("codex turn/start failed: %v", err), stderrBuf, externalSandbox)
 				sendResult(Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()})
 				return
 			}
@@ -1508,12 +1510,17 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 		drainAndWait()
 
 		if processExitErr != nil {
-			finalError = withAgentStderr(processExitErr.Error(), "codex", sanitizeCodexDiagnostic(stderrBuf.Tail()))
+			finalError = withCodexRuntimeStderr(processExitErr.Error(), stderrBuf, externalSandbox)
 		}
 		stderrTail := sanitizeCodexDiagnostic(stderrBuf.Tail())
 		if timeoutDiagnostic.Kind != codexTimeoutNone {
-			timeoutDiagnostic.CodexVersion = detectCodexVersionForDiagnostics(context.Background(), resolvedExecPath, childEnv, b.cfg.Logger)
-			finalError = buildCodexTimeoutDiagnosticError(timeoutDiagnostic, stderrTail)
+			if externalSandbox {
+				// Do not execute the provider again outside SRT for diagnostics.
+				timeoutDiagnostic.CodexVersion = codexVersion
+			} else {
+				timeoutDiagnostic.CodexVersion = detectCodexVersionForDiagnostics(context.Background(), resolvedExecPath, childEnv, b.cfg.Logger)
+			}
+			finalError = buildCodexTimeoutDiagnosticError(timeoutDiagnostic, stderrTail, externalSandbox)
 		}
 
 		// A first turn that produced no semantic progress because Codex could
@@ -1848,7 +1855,14 @@ func isCodexFirstTurnProgressActivity(activity string) bool {
 	return activity != "" && activity != "status:running" && activity != "error:retry"
 }
 
-func buildCodexTimeoutDiagnosticError(diag codexTimeoutDiagnostic, stderrTail string) string {
+func withCodexRuntimeStderr(msg string, stderr *stderrTail, externalSandbox bool) string {
+	if externalSandbox {
+		return withRuntimeStderr(msg, "codex", stderr, true)
+	}
+	return withAgentStderr(msg, "codex", sanitizeCodexDiagnostic(stderr.Tail()))
+}
+
+func buildCodexTimeoutDiagnosticError(diag codexTimeoutDiagnostic, stderrTail string, externalSandbox bool) string {
 	stderrTail = sanitizeCodexDiagnostic(stderrTail)
 	var msg string
 	switch diag.Kind {
@@ -1869,6 +1883,12 @@ func buildCodexTimeoutDiagnosticError(diag codexTimeoutDiagnostic, stderrTail st
 		msg = "codex timed out"
 	}
 	msg = appendCodexKnownStderrHint(msg, stderrTail)
+	if externalSandbox {
+		if stderrTail == "" {
+			return msg
+		}
+		return msg + "; codex stderr details suppressed by external sandbox policy"
+	}
 	return withAgentStderr(msg, "codex", stderrTail)
 }
 
