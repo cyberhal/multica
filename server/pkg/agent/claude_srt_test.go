@@ -100,6 +100,44 @@ func TestVerifyClaudeSRTEffectivePolicyUsesRuntimeControlProtocol(t *testing.T) 
 	}
 }
 
+func TestVerifyClaudeSRTEffectivePolicyTimeoutTerminatesAndFinishesProbe(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		output string
+	}{
+		{name: "holds stdout open"},
+		{name: "responds then refuses to exit", output: `{"type":"control_response","response":{"subtype":"success","request_id":"multica-srt-policy","response":{"mode":"bypassPermissions"}}}` + "\n"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			process := newHangingClaudeSRTProbeProcess(test.output)
+			launcher := &captureRuntimeProcessLauncher{process: process}
+			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			defer cancel()
+			started := time.Now()
+			err := verifyClaudeSRTEffectivePolicy(
+				ctx,
+				launcher,
+				"claude",
+				nil,
+				t.TempDir(),
+				nil,
+				nil,
+				t.TempDir(),
+			)
+			if err == nil || !strings.Contains(err.Error(), "timed out") {
+				t.Fatalf("timeout error = %v", err)
+			}
+			if elapsed := time.Since(started); elapsed > time.Second {
+				t.Fatalf("probe returned after %s, want bounded timeout", elapsed)
+			}
+			waits, terminates, finishes := process.calls()
+			if waits != 1 || terminates != 1 || finishes != 1 {
+				t.Fatalf("lifecycle calls = wait:%d terminate:%d finish:%d, want 1/1/1", waits, terminates, finishes)
+			}
+		})
+	}
+}
+
 func TestClaudeSRTManagedSettingsFileCensusFailsClosed(t *testing.T) {
 	root := t.TempDir()
 	managedFile := filepath.Join(root, "managed-settings.json")
@@ -583,6 +621,91 @@ type claudeSRTCaptureLauncher struct {
 	binding  ExternalSandboxRuntimeBinding
 	probeMu  sync.Mutex
 	probeRun int
+}
+
+type hangingClaudeSRTProbeProcess struct {
+	stdoutReader *io.PipeReader
+	stdoutWriter *io.PipeWriter
+	output       string
+	done         chan struct{}
+	stopOnce     sync.Once
+
+	mu         sync.Mutex
+	waits      int
+	terminates int
+	finishes   int
+}
+
+func newHangingClaudeSRTProbeProcess(output string) *hangingClaudeSRTProbeProcess {
+	reader, writer := io.Pipe()
+	return &hangingClaudeSRTProbeProcess{
+		stdoutReader: reader,
+		stdoutWriter: writer,
+		output:       output,
+		done:         make(chan struct{}),
+	}
+}
+
+func (p *hangingClaudeSRTProbeProcess) StdinPipe() (io.WriteCloser, error) {
+	return nopWriteCloser{Writer: io.Discard}, nil
+}
+
+func (p *hangingClaudeSRTProbeProcess) StdoutPipe() (io.ReadCloser, error) {
+	return p.stdoutReader, nil
+}
+
+func (p *hangingClaudeSRTProbeProcess) StderrPipe() (io.ReadCloser, error) {
+	return io.NopCloser(strings.NewReader("")), nil
+}
+
+func (p *hangingClaudeSRTProbeProcess) SetStderr(io.Writer) error { return nil }
+
+func (p *hangingClaudeSRTProbeProcess) Start(context.Context) error {
+	if p.output != "" {
+		go func() {
+			_, _ = io.WriteString(p.stdoutWriter, p.output)
+		}()
+	}
+	return nil
+}
+
+func (p *hangingClaudeSRTProbeProcess) Wait() error {
+	p.mu.Lock()
+	p.waits++
+	p.mu.Unlock()
+	<-p.done
+	return nil
+}
+
+func (*hangingClaudeSRTProbeProcess) PID() int { return 1 }
+
+func (p *hangingClaudeSRTProbeProcess) Terminate(context.Context) error {
+	p.mu.Lock()
+	p.terminates++
+	p.mu.Unlock()
+	p.stop()
+	return nil
+}
+
+func (p *hangingClaudeSRTProbeProcess) Finish() error {
+	p.mu.Lock()
+	p.finishes++
+	p.mu.Unlock()
+	p.stop()
+	return nil
+}
+
+func (p *hangingClaudeSRTProbeProcess) stop() {
+	p.stopOnce.Do(func() {
+		_ = p.stdoutWriter.Close()
+		close(p.done)
+	})
+}
+
+func (p *hangingClaudeSRTProbeProcess) calls() (waits, terminates, finishes int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.waits, p.terminates, p.finishes
 }
 
 func (l *claudeSRTCaptureLauncher) Prepare(ctx context.Context, spec RuntimeProcessSpec) (RuntimeProcess, error) {

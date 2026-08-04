@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -58,6 +59,60 @@ func TestSelectedIdentityLauncherTerminateFailureFailsACPResult(t *testing.T) {
 			result := executeProviderWithObservedLauncher(t, agentType, fakePath, launcher)
 			if result.Status != "failed" || !strings.Contains(result.Error, terminateErr.Error()) {
 				t.Fatalf("Result = %+v, want terminate failure", result)
+			}
+		})
+	}
+}
+
+func TestRuntimeReadyFailureStopsBeforeProviderInputAndFinishesProcess(t *testing.T) {
+	callbackErr := errors.New("task start transition failed")
+	for _, agentType := range []string{"claude", "kimi", "grok"} {
+		t.Run(agentType, func(t *testing.T) {
+			marker := filepath.Join(t.TempDir(), "provider-read-input")
+			fakePath := filepath.Join(t.TempDir(), agentType)
+			writeTestExecutable(t, fakePath, []byte(`#!/bin/sh
+if IFS= read -r _; then
+  printf '%s' read > "$READ_MARKER"
+fi
+sleep 30
+`))
+			launcher := &observedRuntimeProcessLauncher{delegate: NewDirectRuntimeProcessLauncher()}
+			selection, err := SelectRuntimeProcessLauncher(launcher)
+			if err != nil {
+				t.Fatal(err)
+			}
+			backend, err := New(agentType, Config{
+				ExecutablePath:         fakePath,
+				Env:                    map[string]string{"READ_MARKER": marker},
+				Logger:                 slog.New(slog.NewTextHandler(io.Discard, nil)),
+				RuntimeProcessLauncher: selection,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			callbackCalls := 0
+			_, err = backend.Execute(context.Background(), "prompt", ExecOptions{
+				Timeout: time.Second,
+				OnRuntimeReady: func() error {
+					callbackCalls++
+					if calls := launcher.callsSnapshot(); calls.starts != 1 {
+						t.Fatalf("lifecycle calls at readiness = %+v, want one successful Start", calls)
+					}
+					return callbackErr
+				},
+			})
+			if err == nil || !strings.Contains(err.Error(), callbackErr.Error()) {
+				t.Fatalf("Execute error = %v, want readiness failure", err)
+			}
+			if callbackCalls != 1 {
+				t.Fatalf("readiness callback calls = %d, want 1", callbackCalls)
+			}
+			calls := launcher.callsSnapshot()
+			if calls.finishes != 1 {
+				t.Fatalf("lifecycle calls = %+v, want Finish before return", calls)
+			}
+			if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
+				t.Fatalf("provider consumed input before readiness failure: %v", statErr)
 			}
 		})
 	}
@@ -217,6 +272,7 @@ func (l *observedRuntimeProcessLauncher) callsSnapshot() observedLifecycleCalls 
 }
 
 type observedLifecycleCalls struct {
+	starts     int
 	waits      int
 	terminates int
 	finishes   int
@@ -230,6 +286,17 @@ type observedRuntimeProcess struct {
 
 	mu    sync.Mutex
 	calls observedLifecycleCalls
+}
+
+func (p *observedRuntimeProcess) Start(ctx context.Context) error {
+	err := p.RuntimeProcess.Start(ctx)
+	if err == nil {
+		p.mu.Lock()
+		p.calls.starts++
+		p.calls.order = append(p.calls.order, "start")
+		p.mu.Unlock()
+	}
+	return err
 }
 
 func (p *observedRuntimeProcess) Wait() error {

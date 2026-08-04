@@ -517,23 +517,51 @@ func verifyClaudeSRTEffectivePolicy(
 	if err := stdin.Close(); err != nil {
 		return fmt.Errorf("close Claude SRT effective-policy request: %w", err)
 	}
-	output, err := io.ReadAll(io.LimitReader(stdout, claudeSRTDebugEvidenceLimit+1))
-	if err != nil {
-		return fmt.Errorf("read Claude SRT effective-policy response: %w", err)
+	type probeReadResult struct {
+		output []byte
+		err    error
+	}
+	readDone := make(chan probeReadResult, 1)
+	waitDone := make(chan error, 1)
+	go func() {
+		output, readErr := io.ReadAll(io.LimitReader(stdout, claudeSRTDebugEvidenceLimit+1))
+		readDone <- probeReadResult{output: output, err: readErr}
+	}()
+	go func() {
+		waitDone <- process.Wait()
+	}()
+
+	var output []byte
+	for readDone != nil || waitDone != nil {
+		select {
+		case result := <-readDone:
+			readDone = nil
+			output = result.output
+			if result.err != nil {
+				return fmt.Errorf("read Claude SRT effective-policy response: %w", result.err)
+			}
+		case waitErr := <-waitDone:
+			waitDone = nil
+			if waitErr != nil {
+				if probeCtx.Err() != nil {
+					return fmt.Errorf("Claude SRT effective-policy probe timed out: %w", probeCtx.Err())
+				}
+				message := withAgentStderr(
+					fmt.Sprintf("Claude SRT effective-policy probe failed: %v", waitErr),
+					"claude policy probe",
+					sanitizeAgentDiagnostic(stderr.Tail()),
+				)
+				return errors.New(message)
+			}
+		case <-probeCtx.Done():
+			terminateCtx, terminateCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			cleanup.Record("terminate after timeout", process.Terminate(terminateCtx))
+			terminateCancel()
+			return fmt.Errorf("Claude SRT effective-policy probe timed out: %w", probeCtx.Err())
+		}
 	}
 	if len(output) > claudeSRTDebugEvidenceLimit {
 		return fmt.Errorf("Claude SRT effective-policy response exceeds %d bytes", claudeSRTDebugEvidenceLimit)
-	}
-	if err := process.Wait(); err != nil {
-		if probeCtx.Err() != nil {
-			return fmt.Errorf("Claude SRT effective-policy probe timed out: %w", probeCtx.Err())
-		}
-		message := withAgentStderr(
-			fmt.Sprintf("Claude SRT effective-policy probe failed: %v", err),
-			"claude policy probe",
-			sanitizeAgentDiagnostic(stderr.Tail()),
-		)
-		return errors.New(message)
 	}
 	info, err := os.Lstat(debugPath)
 	if err != nil {

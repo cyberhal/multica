@@ -81,6 +81,12 @@ type ExecOptions struct {
 	// response proves the complete effective policy and before turn/start is
 	// sent. A non-nil error aborts the run without submitting model input.
 	OnCodexRuntimePolicyVerified func() error
+	// OnRuntimeReady runs immediately after the selected launcher reports that
+	// the provider process is ready and before Multica writes any protocol or
+	// prompt bytes. A non-nil error aborts the run and cleans up the process.
+	// Codex uses OnCodexRuntimePolicyVerified instead because its effective
+	// runtime policy is proven by the managed thread response.
+	OnRuntimeReady func() error
 	// OpenclawMode chooses between local (embedded) and gateway routing for
 	// the openclaw backend. "" or "local" keeps the historical behaviour —
 	// the daemon spawns `openclaw agent --local …` and the agent loop runs

@@ -180,6 +180,13 @@ func (b *claudeBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 		cancel()
 		return nil, fmt.Errorf("start claude: %w", err)
 	}
+	if opts.OnRuntimeReady != nil {
+		if err := opts.OnRuntimeReady(); err != nil {
+			closeStdin()
+			cancel()
+			return nil, fmt.Errorf("claude runtime readiness callback: %w", err)
+		}
+	}
 
 	pid := process.PID()
 	b.cfg.Logger.Info("claude started", "pid", pid, "cwd", opts.Cwd, "model", opts.Model)

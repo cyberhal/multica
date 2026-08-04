@@ -126,6 +126,12 @@ func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 		cancel()
 		return nil, fmt.Errorf("start kimi: %w", err)
 	}
+	if opts.OnRuntimeReady != nil {
+		if err := opts.OnRuntimeReady(); err != nil {
+			cancel()
+			return nil, fmt.Errorf("kimi runtime readiness callback: %w", err)
+		}
+	}
 
 	stderrSink := io.MultiWriter(newLogWriter(b.cfg.Logger, "[kimi:stderr] "), providerErr)
 	stderrDone := make(chan struct{})

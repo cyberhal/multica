@@ -217,6 +217,12 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 		cancel()
 		return nil, fmt.Errorf("start grok: %w", err)
 	}
+	if opts.OnRuntimeReady != nil {
+		if err := opts.OnRuntimeReady(); err != nil {
+			cancel()
+			return nil, fmt.Errorf("grok runtime readiness callback: %w", err)
+		}
+	}
 
 	stderrSink := io.MultiWriter(newLogWriter(b.cfg.Logger, "[grok:stderr] "), providerErr)
 	stderrDone := make(chan struct{})
