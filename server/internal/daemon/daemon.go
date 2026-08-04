@@ -5051,6 +5051,17 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 			stopPrepareLease()
 			prepareComplete = true
 			cancelPrepare()
+			if sandboxSelection.Policy == SandboxAnthropicSRT {
+				readiness := "runtime"
+				if provider == "codex" {
+					readiness = "runtime-and-effective-policy"
+				}
+				taskLog.Info("anthropic SRT runtime readiness confirmed",
+					"provider", provider,
+					"policy", SandboxAnthropicSRT,
+					"readiness", readiness,
+				)
+			}
 			_ = d.client.ReportProgress(ctx, task.ID, fmt.Sprintf("Launching %s", provider), 1, 2)
 		})
 		return startPreparedTaskErr

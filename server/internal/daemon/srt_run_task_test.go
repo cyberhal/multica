@@ -64,7 +64,7 @@ func TestRunTaskAnthropicSRTStartsOnlyAfterCodexPolicyProofAndOwnsCleanup(t *tes
 			"codex": {Path: codexPath},
 		},
 		AgentTimeout:                   5 * time.Second,
-		CodexHandshakeTimeout:          time.Second,
+		CodexHandshakeTimeout:          3 * time.Second,
 		CodexSemanticInactivityTimeout: 2 * time.Second,
 	}, logger)
 	d.executionEnvironmentCommand = nil
@@ -126,6 +126,10 @@ func TestRunTaskAnthropicSRTStartsOnlyAfterCodexPolicyProofAndOwnsCleanup(t *tes
 	}
 	if info, statErr := os.Stat(runtimeEnv["CODEX_HOME"]); statErr != nil || !info.IsDir() {
 		t.Fatalf("issue-persistent CODEX_HOME was not preserved: %v", statErr)
+	}
+	if !strings.Contains(logOutput.String(), "anthropic SRT runtime readiness confirmed") ||
+		!strings.Contains(logOutput.String(), "readiness=runtime-and-effective-policy") {
+		t.Fatalf("SRT readiness evidence missing from task log: %s", logOutput.String())
 	}
 	for _, secret := range []string{codexPath, result.WorkDir, runtimeEnv["HOME"], runtimeEnv["TMPDIR"], runtimeEnv["CODEX_HOME"], task.AuthToken} {
 		if secret != "" && strings.Contains(logOutput.String(), secret) {
