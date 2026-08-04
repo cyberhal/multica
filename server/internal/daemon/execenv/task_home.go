@@ -6,6 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
+
+	"github.com/multica-ai/multica/server/pkg/sandbox"
 )
 
 // Background (MUL-4856)
@@ -29,10 +32,9 @@ import (
 // symlink resolve the real file, which stays read-only, and those flows only
 // read them. This mirrors the existing per-task CODEX_HOME seeding precedent.
 //
-// Scope: Linux codex only. macOS Codex uses danger-full-access (no filesystem
-// sandbox), and Windows has no Landlock sandbox (and unreliable symlink
-// permissions), so neither needs — nor should get — a redirected HOME. Other
-// providers are not sandboxed either.
+// Legacy activation scope remains Linux Codex only. The provider-neutral SRT
+// path materializer also reuses the HOME preparation and environment helpers;
+// policy selection decides which tasks receive those roots.
 //
 // `git commit` inside a linked worktree has the same root sandbox constraint:
 // Codex resolves the worktree's `.git` pointer and keeps the external gitdir
@@ -133,6 +135,31 @@ func TaskHomeEnv(taskHome string) map[string]string {
 		"XDG_DATA_HOME":    filepath.Join(taskHome, ".local", "share"),
 		"XDG_STATE_HOME":   filepath.Join(taskHome, ".local", "state"),
 		"npm_config_cache": filepath.Join(taskHome, ".npm"),
+	}
+}
+
+// TaskSandboxEnv returns every provider-neutral HOME and temp override owned
+// by an external task sandbox. Provider-specific state variables are added by
+// their owning adapters and are deliberately not selected here.
+func TaskSandboxEnv(paths sandbox.TaskPaths) map[string]string {
+	env := TaskHomeEnv(paths.TaskHome())
+	env["XDG_RUNTIME_DIR"] = paths.TaskTemp()
+	for _, key := range []string{"TMPDIR", "TMP", "TEMP", "CLAUDE_CODE_TMPDIR"} {
+		env[key] = paths.TaskTemp()
+	}
+	return env
+}
+
+// IsManagedTaskEnvironmentKey reports whether custom_env must never own a
+// provider-neutral task path. Matching is case-insensitive because environment
+// names are case-insensitive on Windows and mixed-case aliases are ambiguous.
+func IsManagedTaskEnvironmentKey(key string) bool {
+	switch strings.ToUpper(strings.TrimSpace(key)) {
+	case "HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
+		"XDG_RUNTIME_DIR", "NPM_CONFIG_CACHE", "TMPDIR", "TMP", "TEMP", "CLAUDE_CODE_TMPDIR":
+		return true
+	default:
+		return false
 	}
 }
 

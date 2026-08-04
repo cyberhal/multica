@@ -20,20 +20,31 @@ type TaskPaths struct {
 	issueStateDir string
 }
 
+// TaskPathInput is the complete, closed filesystem projection for one task.
+// All required directories must already exist; IssueStateDir is optional.
+type TaskPathInput struct {
+	WorkDir       string
+	TaskHome      string
+	TaskTemp      string
+	ControlDir    string
+	TaskStateDir  string
+	IssueStateDir string
+}
+
 // NewTaskPaths canonicalizes and validates a closed set of non-overlapping
-// task directories. issueStateDir is optional and is omitted when empty.
-func NewTaskPaths(workDir, taskHome, taskTemp, controlDir, taskStateDir, issueStateDir string) (TaskPaths, error) {
+// task directories. IssueStateDir is optional and is omitted when empty.
+func NewTaskPaths(input TaskPathInput) (TaskPaths, error) {
 	named := []struct {
 		name     string
 		path     string
 		optional bool
 	}{
-		{name: "WorkDir", path: workDir},
-		{name: "TaskHome", path: taskHome},
-		{name: "TaskTemp", path: taskTemp},
-		{name: "ControlDir", path: controlDir},
-		{name: "TaskStateDir", path: taskStateDir},
-		{name: "IssueStateDir", path: issueStateDir, optional: true},
+		{name: "WorkDir", path: input.WorkDir},
+		{name: "TaskHome", path: input.TaskHome},
+		{name: "TaskTemp", path: input.TaskTemp},
+		{name: "ControlDir", path: input.ControlDir},
+		{name: "TaskStateDir", path: input.TaskStateDir},
+		{name: "IssueStateDir", path: input.IssueStateDir, optional: true},
 	}
 	canonical := make(map[string]string, len(named))
 	for _, item := range named {
@@ -77,12 +88,15 @@ func NewTaskPaths(workDir, taskHome, taskTemp, controlDir, taskStateDir, issueSt
 	}, nil
 }
 
-func (p TaskPaths) WorkDir() string       { return p.workDir }
-func (p TaskPaths) TaskHome() string      { return p.taskHome }
-func (p TaskPaths) TaskTemp() string      { return p.taskTemp }
-func (p TaskPaths) ControlDir() string    { return p.controlDir }
-func (p TaskPaths) TaskStateDir() string  { return p.taskStateDir }
-func (p TaskPaths) IssueStateDir() string { return p.issueStateDir }
+func (p TaskPaths) WorkDir() string      { return p.workDir }
+func (p TaskPaths) TaskHome() string     { return p.taskHome }
+func (p TaskPaths) TaskTemp() string     { return p.taskTemp }
+func (p TaskPaths) ControlDir() string   { return p.controlDir }
+func (p TaskPaths) TaskStateDir() string { return p.taskStateDir }
+
+func (p TaskPaths) IssueStateDir() (string, bool) {
+	return p.issueStateDir, p.issueStateDir != ""
+}
 
 // WritableRoots returns a copy in stable policy order. ControlDir is
 // intentionally absent.
@@ -101,7 +115,15 @@ func canonicalTaskDirectory(path string) (string, error) {
 	if !filepath.IsAbs(path) {
 		return "", fmt.Errorf("path %q is not absolute", path)
 	}
-	canonical, err := filepath.EvalSymlinks(filepath.Clean(path))
+	clean := filepath.Clean(path)
+	leafInfo, err := os.Lstat(clean)
+	if err != nil {
+		return "", err
+	}
+	if leafInfo.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("path %q is a symlink", clean)
+	}
+	canonical, err := filepath.EvalSymlinks(clean)
 	if err != nil {
 		return "", err
 	}
@@ -118,6 +140,9 @@ func canonicalTaskDirectory(path string) (string, error) {
 	}
 	if canonical == string(filepath.Separator) {
 		return "", errors.New("filesystem root is not a task directory")
+	}
+	if err := requireCurrentUserOwner(info); err != nil {
+		return "", fmt.Errorf("path %q: %w", canonical, err)
 	}
 	return filepath.Clean(canonical), nil
 }

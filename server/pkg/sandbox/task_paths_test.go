@@ -9,7 +9,7 @@ import (
 
 func TestNewTaskPathsReturnsCanonicalClosedProjection(t *testing.T) {
 	roots := distinctTaskDirectories(t, 6)
-	paths, err := NewTaskPaths(roots[0], roots[1], roots[2], roots[3], roots[4], roots[5])
+	paths, err := NewTaskPaths(taskPathInput(roots, true))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -26,11 +26,11 @@ func TestNewTaskPathsReturnsCanonicalClosedProjection(t *testing.T) {
 
 func TestNewTaskPathsAllowsMissingIssueState(t *testing.T) {
 	roots := distinctTaskDirectories(t, 5)
-	paths, err := NewTaskPaths(roots[0], roots[1], roots[2], roots[3], roots[4], "")
+	paths, err := NewTaskPaths(taskPathInput(roots, false))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if paths.IssueStateDir() != "" || len(paths.WritableRoots()) != 4 {
+	if _, ok := paths.IssueStateDir(); ok || len(paths.WritableRoots()) != 4 {
 		t.Fatalf("optional issue state was not omitted: %#v", paths.WritableRoots())
 	}
 }
@@ -38,14 +38,18 @@ func TestNewTaskPathsAllowsMissingIssueState(t *testing.T) {
 func TestNewTaskPathsRejectsInvalidOrOverlappingInputs(t *testing.T) {
 	t.Run("relative", func(t *testing.T) {
 		roots := distinctTaskDirectories(t, 5)
-		_, err := NewTaskPaths("relative", roots[1], roots[2], roots[3], roots[4], "")
+		input := taskPathInput(roots, false)
+		input.WorkDir = "relative"
+		_, err := NewTaskPaths(input)
 		if err == nil || !strings.Contains(err.Error(), "not absolute") {
 			t.Fatalf("NewTaskPaths() error = %v", err)
 		}
 	})
 	t.Run("missing", func(t *testing.T) {
 		roots := distinctTaskDirectories(t, 5)
-		_, err := NewTaskPaths(filepath.Join(t.TempDir(), "missing"), roots[1], roots[2], roots[3], roots[4], "")
+		input := taskPathInput(roots, false)
+		input.WorkDir = filepath.Join(t.TempDir(), "missing")
+		_, err := NewTaskPaths(input)
 		if err == nil {
 			t.Fatal("NewTaskPaths() accepted missing WorkDir")
 		}
@@ -56,7 +60,9 @@ func TestNewTaskPathsRejectsInvalidOrOverlappingInputs(t *testing.T) {
 		if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		_, err := NewTaskPaths(file, roots[1], roots[2], roots[3], roots[4], "")
+		input := taskPathInput(roots, false)
+		input.WorkDir = file
+		_, err := NewTaskPaths(input)
 		if err == nil || !strings.Contains(err.Error(), "not a directory") {
 			t.Fatalf("NewTaskPaths() error = %v", err)
 		}
@@ -67,8 +73,10 @@ func TestNewTaskPathsRejectsInvalidOrOverlappingInputs(t *testing.T) {
 		if err := os.Symlink(roots[0], alias); err != nil {
 			t.Fatal(err)
 		}
-		_, err := NewTaskPaths(roots[0], alias, roots[2], roots[3], roots[4], "")
-		if err == nil || !strings.Contains(err.Error(), "overlap or alias") {
+		input := taskPathInput(roots, false)
+		input.TaskHome = alias
+		_, err := NewTaskPaths(input)
+		if err == nil || !strings.Contains(err.Error(), "symlink") {
 			t.Fatalf("NewTaskPaths() error = %v", err)
 		}
 	})
@@ -78,7 +86,20 @@ func TestNewTaskPathsRejectsInvalidOrOverlappingInputs(t *testing.T) {
 		if err := os.Mkdir(nested, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		_, err := NewTaskPaths(roots[0], nested, roots[1], roots[2], roots[3], "")
+		input := TaskPathInput{
+			WorkDir: roots[0], TaskHome: nested, TaskTemp: roots[1],
+			ControlDir: roots[2], TaskStateDir: roots[3],
+		}
+		_, err := NewTaskPaths(input)
+		if err == nil || !strings.Contains(err.Error(), "overlap or alias") {
+			t.Fatalf("NewTaskPaths() error = %v", err)
+		}
+	})
+	t.Run("duplicate", func(t *testing.T) {
+		roots := distinctTaskDirectories(t, 5)
+		input := taskPathInput(roots, false)
+		input.TaskHome = input.WorkDir
+		_, err := NewTaskPaths(input)
 		if err == nil || !strings.Contains(err.Error(), "overlap or alias") {
 			t.Fatalf("NewTaskPaths() error = %v", err)
 		}
@@ -108,10 +129,24 @@ func TestNewTaskPathsRejectsCaseVariantAncestorAlias(t *testing.T) {
 		t.Skip("case variant does not resolve to the same directory")
 	}
 	roots := distinctTaskDirectories(t, 4)
-	_, err = NewTaskPaths(caseRoot, roots[0], roots[1], caseVariant, roots[2], roots[3])
+	_, err = NewTaskPaths(TaskPathInput{
+		WorkDir: caseRoot, TaskHome: roots[0], TaskTemp: roots[1],
+		ControlDir: caseVariant, TaskStateDir: roots[2], IssueStateDir: roots[3],
+	})
 	if err == nil || !strings.Contains(err.Error(), "overlap or alias") {
 		t.Fatalf("NewTaskPaths() error = %v, want case-variant overlap rejection", err)
 	}
+}
+
+func taskPathInput(roots []string, includeIssue bool) TaskPathInput {
+	input := TaskPathInput{
+		WorkDir: roots[0], TaskHome: roots[1], TaskTemp: roots[2],
+		ControlDir: roots[3], TaskStateDir: roots[4],
+	}
+	if includeIssue {
+		input.IssueStateDir = roots[5]
+	}
+	return input
 }
 
 func distinctTaskDirectories(t *testing.T, count int) []string {

@@ -227,14 +227,10 @@ func mustTaskPaths(t *testing.T, withIssue bool) tasksandbox.TaskPaths {
 	if withIssue {
 		issue = makeDir("issue-state")
 	}
-	paths, err := tasksandbox.NewTaskPaths(
-		makeDir("work"),
-		makeDir("home"),
-		makeDir("temp"),
-		makeDir("control"),
-		makeDir("task-state"),
-		issue,
-	)
+	paths, err := tasksandbox.NewTaskPaths(tasksandbox.TaskPathInput{
+		WorkDir: makeDir("work"), TaskHome: makeDir("home"), TaskTemp: makeDir("temp"),
+		ControlDir: makeDir("control"), TaskStateDir: makeDir("task-state"), IssueStateDir: issue,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

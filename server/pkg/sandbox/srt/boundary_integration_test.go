@@ -159,14 +159,10 @@ func TestRealBoundaryLocalWorktree(t *testing.T) {
 	mustWriteBoundaryFile(t, filepath.Join(externalGitDir, "config"), "external-config")
 	mustWriteBoundaryFile(t, filepath.Join(externalGitDir, "hooks/pre-commit"), "external-hook")
 
-	paths, err := tasksandbox.NewTaskPaths(
-		workDir,
-		taskHome,
-		mustCanonicalShortTempDir(t),
-		controlDir,
-		taskState,
-		"",
-	)
+	paths, err := tasksandbox.NewTaskPaths(tasksandbox.TaskPathInput{
+		WorkDir: workDir, TaskHome: taskHome, TaskTemp: mustCanonicalShortTempDir(t),
+		ControlDir: controlDir, TaskStateDir: taskState,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -454,7 +450,10 @@ func newRealBoundaryFixture(t *testing.T) *realBoundaryFixture {
 	realHome := mustRealHomeBoundaryDir(t)
 	globalClaude := mustGlobalClaudeBoundaryDirs(t)
 
-	paths, err := tasksandbox.NewTaskPaths(workDir, taskHome, taskTemp, controlDir, taskState, issueState)
+	paths, err := tasksandbox.NewTaskPaths(tasksandbox.TaskPathInput{
+		WorkDir: workDir, TaskHome: taskHome, TaskTemp: taskTemp,
+		ControlDir: controlDir, TaskStateDir: taskState, IssueStateDir: issueState,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -930,14 +929,10 @@ func mustRealTaskPaths(t *testing.T) tasksandbox.TaskPaths {
 		}
 		return canonical
 	}
-	paths, err := tasksandbox.NewTaskPaths(
-		makeDir("work"),
-		makeDir("home"),
-		mustCanonicalShortTempDir(t),
-		makeDir("control"),
-		makeDir("state"),
-		"",
-	)
+	paths, err := tasksandbox.NewTaskPaths(tasksandbox.TaskPathInput{
+		WorkDir: makeDir("work"), TaskHome: makeDir("home"), TaskTemp: mustCanonicalShortTempDir(t),
+		ControlDir: makeDir("control"), TaskStateDir: makeDir("state"),
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

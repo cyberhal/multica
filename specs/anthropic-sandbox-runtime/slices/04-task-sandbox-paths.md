@@ -1,6 +1,6 @@
 # Slice 04 — Task sandbox paths
 
-**Status:** pending
+**Status:** implementation complete; independent review pending at parent integration
 
 **Depends on:** Slice 00 path/control requirements; can proceed in parallel with Slices 01–03
 
@@ -81,6 +81,14 @@ The fixture prepares and reuses managed and local-directory environments twice a
 - Internal canonical-path helper reuse.
 
 Provider-specific credential filenames and state env names are deliberately **not** chosen here; each owning provider slice must census and pin a compile-time manifest. The common seed engine, fixed task/optional issue state fields, closed-root model and no-shared-home rule are fixed.
+
+## Implementation record
+
+- `TaskPaths` now accepts one closed input value and exposes optional issue state explicitly; construction rejects missing, symlinked, aliased, overlapping, filesystem-root and ownership-drifted roots before policy compilation.
+- `execenv` materializes deterministic sibling task roots, keeps `ControlDir` outside the writable projection, supports an exact external `local_directory` cwd, refreshes task-local data on reuse and preserves only issue state keyed by normalized profile plus workspace/agent/issue/provider identity. Preflight completes before destructive refresh.
+- Task HOME/XDG/npm/temp ownership is provider-neutral. The daemon reserves those names, including `XDG_RUNTIME_DIR` and `CLAUDE_CODE_TMPDIR`, against custom environment redirection while leaving unrelated credentials available.
+- The shared state-seeding engine accepts only package-private compile-time manifests, enforces entry/node/depth/per-file/total-byte bounds, copies through fd-relative `openat`/`O_NOFOLLOW` traversal on macOS/Linux, publishes through task-state staging, and supports fixed writable-if-missing, writable-replace and read-only-replace behavior without shared-home symlinks.
+- Focused and race suites passed on macOS and the Linux NUC; Windows compile boundaries passed. The repository-wide Go suite had one pre-existing timing-sensitive Codex initialize-retry test fail while another full agent suite was concurrently loading the host; its isolated rerun passed. The requested external Codex review lane was unavailable under the repository's approval policy, so the parent integration owns the fresh independent review.
 
 ## Must stay green
 

@@ -149,12 +149,11 @@ func PrepareCodexPermissionProfilePaths(envRoot, taskTempDir string, logger *slo
 }
 
 func codexTaskTempPathForEnvRoot(envRoot string) (string, error) {
-	root, err := canonicalExistingDirectory("task environment root", envRoot)
+	path, err := taskTempPathForEnvRoot(envRoot)
 	if err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256([]byte(root))
-	return validateCodexTaskTempPath(filepath.Join("/tmp", "multica-task-"+hex.EncodeToString(sum[:])[:20]))
+	return validateCodexTaskTempPath(path)
 }
 
 func ensureCodexTaskHomeConfigDir(taskHome string) error {

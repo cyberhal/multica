@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -147,12 +148,20 @@ func TestIsBlockedEnvKey(t *testing.T) {
 		want bool
 	}{
 		{key: "MULTICA_TOKEN", want: true},
+		{key: "MULTICA_SRT_CONTROL_FD", want: true},
 		{key: "multica_runtime_id", want: true},
 		{key: "HOME", want: true},
 		{key: "PATH", want: true},
 		{key: "TMPDIR", want: true},
 		{key: "tmp", want: true},
 		{key: "TEMP", want: true},
+		{key: "CLAUDE_CODE_TMPDIR", want: true},
+		{key: "XDG_CACHE_HOME", want: true},
+		{key: "xdg_config_home", want: true},
+		{key: "XDG_DATA_HOME", want: true},
+		{key: "XDG_STATE_HOME", want: true},
+		{key: "XDG_RUNTIME_DIR", want: true},
+		{key: "npm_config_cache", want: true},
 		{key: "CODEX_HOME", want: true},
 		{key: "CURSOR_DATA_DIR", want: true},
 		{key: "cursor_data_dir", want: true},
@@ -237,6 +246,32 @@ func TestLayerCustomEnvAndHermesHome(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestLayerCustomEnvPreservesManagedTaskSandboxEnvironment(t *testing.T) {
+	t.Parallel()
+	managed := map[string]string{
+		"HOME": "/managed/home", "XDG_CACHE_HOME": "/managed/home/.cache",
+		"XDG_CONFIG_HOME": "/managed/home/.config", "XDG_DATA_HOME": "/managed/home/.local/share",
+		"XDG_STATE_HOME": "/managed/home/.local/state", "npm_config_cache": "/managed/home/.npm",
+		"XDG_RUNTIME_DIR": "/managed/temp",
+		"TMPDIR":          "/managed/temp", "TMP": "/managed/temp", "TEMP": "/managed/temp",
+		"CLAUDE_CODE_TMPDIR": "/managed/temp",
+	}
+	agentEnv := maps.Clone(managed)
+	custom := map[string]string{"ANTHROPIC_API_KEY": "kept"}
+	for key := range managed {
+		custom[strings.ToLower(key)] = "/redirected"
+	}
+	layerCustomEnvAndHermesHome(agentEnv, custom, "", nil)
+	for key, want := range managed {
+		if got := agentEnv[key]; got != want {
+			t.Fatalf("managed %s = %q, want %q", key, got, want)
+		}
+	}
+	if got := agentEnv["ANTHROPIC_API_KEY"]; got != "kept" {
+		t.Fatalf("unrelated custom env = %q, want kept", got)
 	}
 }
 

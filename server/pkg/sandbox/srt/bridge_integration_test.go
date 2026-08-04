@@ -35,7 +35,10 @@ func TestInstalledSRTBridge(t *testing.T) {
 	taskTemp := mustCanonicalShortTempDir(t)
 	stateDir := mustCanonicalTempDir(t)
 	controlDir := mustCanonicalTempDir(t)
-	paths, err := tasksandbox.NewTaskPaths(workDir, taskHome, taskTemp, controlDir, stateDir, "")
+	paths, err := tasksandbox.NewTaskPaths(tasksandbox.TaskPathInput{
+		WorkDir: workDir, TaskHome: taskHome, TaskTemp: taskTemp,
+		ControlDir: controlDir, TaskStateDir: stateDir,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
