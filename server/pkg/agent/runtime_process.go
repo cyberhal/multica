@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
+	"sync"
 	"time"
 )
 
@@ -72,6 +74,67 @@ type RuntimeProcess interface {
 // immediately after Prepare succeeds, including when Start later fails.
 type RuntimeProcessLauncher interface {
 	Prepare(ctx context.Context, spec RuntimeProcessSpec) (RuntimeProcess, error)
+}
+
+// runtimeProcessCleanup makes provider lifecycle failures part of the task
+// outcome. Providers still decide when protocol shutdown/termination happens;
+// this helper only accumulates launcher-owned lifecycle errors and guarantees
+// Finish runs before a Result becomes observable.
+type runtimeProcessCleanup struct {
+	provider string
+	process  RuntimeProcess
+
+	mu         sync.Mutex
+	err        error
+	finishOnce sync.Once
+}
+
+func newRuntimeProcessCleanup(provider string, process RuntimeProcess) *runtimeProcessCleanup {
+	return &runtimeProcessCleanup{provider: provider, process: process}
+}
+
+func (c *runtimeProcessCleanup) Record(operation string, err error) {
+	if err == nil {
+		return
+	}
+	c.mu.Lock()
+	c.err = errors.Join(c.err, fmt.Errorf("%s: %w", operation, err))
+	c.mu.Unlock()
+}
+
+func (c *runtimeProcessCleanup) Finish() error {
+	c.finishOnce.Do(func() {
+		c.Record("finish", c.process.Finish())
+	})
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.err
+}
+
+func (c *runtimeProcessCleanup) Apply(result Result) Result {
+	if err := c.Finish(); err != nil {
+		result.Status = "failed"
+		cleanupMessage := fmt.Sprintf("%s runtime cleanup failed: %v", c.provider, err)
+		if strings.TrimSpace(result.Error) == "" {
+			result.Error = cleanupMessage
+		} else {
+			result.Error += "; " + cleanupMessage
+		}
+		// Retry markers assume the prior runtime is positively gone. A cleanup
+		// failure invalidates that evidence even if the protocol failure itself
+		// would otherwise have been replay-safe.
+		result.ResumeRejected = false
+		result.codexInitializeRetrySafe = false
+		result.codexStartupRefreshRetrySafe = false
+	}
+	return result
+}
+
+func finishRuntimeProcessOnReturn(cleanup *runtimeProcessCleanup, resultErr error) error {
+	if cleanupErr := cleanup.Finish(); cleanupErr != nil {
+		return errors.Join(resultErr, fmt.Errorf("%s runtime cleanup failed: %w", cleanup.provider, cleanupErr))
+	}
+	return resultErr
 }
 
 // RuntimeProcessLauncherSelection distinguishes the legacy, unselected zero

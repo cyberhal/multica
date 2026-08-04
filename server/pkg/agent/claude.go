@@ -34,7 +34,7 @@ type claudeBackend struct {
 	cfg Config
 }
 
-func (b *claudeBackend) Execute(ctx context.Context, prompt string, opts ExecOptions) (*Session, error) {
+func (b *claudeBackend) Execute(ctx context.Context, prompt string, opts ExecOptions) (session *Session, retErr error) {
 	execPath := b.cfg.ExecutablePath
 	if execPath == "" {
 		execPath = "claude"
@@ -92,10 +92,11 @@ func (b *claudeBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 		cancel()
 		return nil, fmt.Errorf("prepare claude runtime: %w", err)
 	}
+	processCleanup := newRuntimeProcessCleanup("claude", process)
 	processOwned := true
 	defer func() {
 		if processOwned {
-			_ = process.Finish()
+			retErr = finishRuntimeProcessOnReturn(processCleanup, retErr)
 		}
 	}()
 
@@ -141,6 +142,7 @@ func (b *claudeBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 	// procDone closes once Wait returns, letting the cancellation handler
 	// skip a process that already exited and avoid signalling a dead/reused pid.
 	procDone := make(chan struct{})
+	terminationDone := make(chan struct{})
 
 	// writeClaudeInput runs in its own goroutine so it cannot deadlock
 	// against the stdout reader. With --verbose --output-format stream-json
@@ -169,7 +171,7 @@ func (b *claudeBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 		defer cancel()
 		defer close(msgCh)
 		defer close(resCh)
-		defer process.Finish()
+		defer processCleanup.Finish()
 		if mcpConfigPath != "" {
 			defer cleanupMcpConfigTemp(mcpConfigPath)
 		}
@@ -196,6 +198,7 @@ func (b *claudeBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 		// last-resort unblock for a scanner a wedged descendant still keeps
 		// open. WaitDelay is the final backstop (#5918).
 		go func() {
+			defer close(terminationDone)
 			select {
 			case <-procDone:
 				return // finished on its own; nothing to terminate
@@ -203,7 +206,7 @@ func (b *claudeBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 			}
 			closeStdin()
 			terminateCtx, terminateCancel := context.WithTimeout(context.Background(), claudeTerminateGrace()+10*time.Second)
-			_ = process.Terminate(terminateCtx)
+			processCleanup.Record("terminate", process.Terminate(terminateCtx))
 			terminateCancel()
 			_ = stdout.Close()
 		}()
@@ -279,6 +282,7 @@ func (b *claudeBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 		// Wait for process exit, then release the cancellation handler.
 		exitErr := process.Wait()
 		close(procDone)
+		<-terminationDone
 		duration := time.Since(startTime)
 		// writeDone is buffered (cap 1) and the writer always sends — by the
 		// time cmd has exited, the prompt write has either succeeded, hit a
@@ -344,7 +348,7 @@ func (b *claudeBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 			)
 		}
 
-		resCh <- Result{
+		resCh <- processCleanup.Apply(Result{
 			Status:         finalStatus,
 			Output:         finalOutput,
 			Error:          finalError,
@@ -352,7 +356,7 @@ func (b *claudeBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 			SessionID:      reportedSessionID,
 			Usage:          usage,
 			ResumeRejected: resumeRejected,
-		}
+		})
 	}()
 
 	return &Session{Messages: msgCh, Result: resCh}, nil

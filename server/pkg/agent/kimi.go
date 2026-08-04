@@ -29,7 +29,7 @@ type kimiBackend struct {
 	cfg Config
 }
 
-func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptions) (*Session, error) {
+func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptions) (session *Session, retErr error) {
 	execPath := b.cfg.ExecutablePath
 	if execPath == "" {
 		execPath = "kimi"
@@ -72,10 +72,11 @@ func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 		cancel()
 		return nil, fmt.Errorf("prepare kimi runtime: %w", err)
 	}
+	processCleanup := newRuntimeProcessCleanup("kimi", process)
 	processOwned := true
 	defer func() {
 		if processOwned {
-			_ = process.Finish()
+			retErr = finishRuntimeProcessOnReturn(processCleanup, retErr)
 		}
 	}()
 
@@ -126,6 +127,9 @@ func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 
 	msgCh := make(chan Message, 256)
 	resCh := make(chan Result, 1)
+	sendResult := func(result Result) {
+		resCh <- processCleanup.Apply(result)
+	}
 
 	// Kimi streams interim narration and the final answer as the same
 	// agent_message_chunk type; the tracker keeps only the post-tool-call block
@@ -186,7 +190,7 @@ func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 		defer close(resCh)
 		defer func() {
 			_ = stdin.Close()
-			_ = process.Finish()
+			_ = processCleanup.Finish()
 		}()
 
 		startTime := time.Now()
@@ -210,7 +214,7 @@ func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 		if err != nil {
 			finalStatus = "failed"
 			finalError = fmt.Sprintf("kimi initialize failed: %v", err)
-			resCh <- Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()}
+			sendResult(Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()})
 			return
 		}
 
@@ -239,7 +243,7 @@ func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 			if err != nil {
 				finalStatus = "failed"
 				finalError = fmt.Sprintf("kimi session/resume failed: %v", err)
-				resCh <- Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()}
+				sendResult(Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()})
 				return
 			}
 			var changed bool
@@ -259,14 +263,14 @@ func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 			if err != nil {
 				finalStatus = "failed"
 				finalError = fmt.Sprintf("kimi session/new failed: %v", err)
-				resCh <- Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()}
+				sendResult(Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()})
 				return
 			}
 			sessionID = extractACPSessionID(result)
 			if sessionID == "" {
 				finalStatus = "failed"
 				finalError = "kimi session/new returned no session ID"
-				resCh <- Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()}
+				sendResult(Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()})
 				return
 			}
 		}
@@ -304,13 +308,13 @@ func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 					sessionID = ""
 					resumeRejected = true
 				}
-				resCh <- Result{
+				sendResult(Result{
 					Status:         finalStatus,
 					Error:          finalError,
 					DurationMs:     time.Since(startTime).Milliseconds(),
 					SessionID:      sessionID,
 					ResumeRejected: resumeRejected,
-				}
+				})
 				return
 			}
 			b.cfg.Logger.Info("kimi session model set", "model", opts.Model)
@@ -375,8 +379,11 @@ func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 		stdin.Close()
 		cancel()
 		terminateCtx, terminateCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		_ = process.Terminate(terminateCtx)
+		processCleanup.Record("terminate", process.Terminate(terminateCtx))
 		terminateCancel()
+		if waitErr := process.Wait(); waitErr != nil {
+			b.cfg.Logger.Debug("kimi runtime leader exited during cleanup", "error", waitErr)
+		}
 
 		<-readerDone
 		// Ensure the stderr copier has drained before consulting the
@@ -408,7 +415,7 @@ func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 			usageMap = map[string]TokenUsage{model: u}
 		}
 
-		resCh <- Result{
+		sendResult(Result{
 			Status:         finalStatus,
 			Output:         finalOutput,
 			Error:          finalError,
@@ -416,7 +423,7 @@ func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 			SessionID:      sessionID,
 			ResumeRejected: resumeRejected,
 			Usage:          usageMap,
-		}
+		})
 	}()
 
 	return &Session{Messages: msgCh, Result: resCh}, nil

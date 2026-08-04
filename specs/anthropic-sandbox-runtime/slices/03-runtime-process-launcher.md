@@ -1,6 +1,6 @@
 # Slice 03 — Runtime process launcher seam
 
-**Status:** implemented; independent acceptance review pending
+**Status:** implemented; directed acceptance fixes complete
 
 **Depends on:** Slice 00 process vocabulary; can proceed in parallel with Slices 01, 02 and 04
 
@@ -93,3 +93,32 @@ The shared launcher is now the sole task-process lifecycle owner for the four pr
 Provider protocol ownership did not move: the backends still construct requests, attach pipes, parse streams and choose termination policy. Direct execution and the SRT bridge both preserve cleanup outcome through `Finish`, allowing Codex retry safety to depend on launcher-owned process-tree cleanup without exposing `exec.Cmd`.
 
 Focused lifecycle tests, a clean complete `pkg/agent` run, and the SRT bridge suite pass. The complete agent suite required its existing home-directory access because a Pi fixture writes under `~/.multica/pi-sessions`. A later loaded full-suite rerun hit two Codex timeout/reap timing failures; both passed together on immediate targeted rerun, so the handoff records them as load-sensitive rather than looping the suite. The required external Codex review session was unavailable: the approval boundary rejected sending the uncommitted diff to the authenticated external service. A fresh internal independent review remains the acceptance gate.
+
+The directed acceptance follow-up made lifecycle failure part of the protocol
+outcome rather than deferred best-effort cleanup. All four providers now finish
+the selected launcher before publishing `Result`; setup failures join `Finish`
+errors into the returned error, and Kimi/Grok explicitly complete
+`Terminate`/`Wait`/`Finish`. Codex records forced-termination errors and clears
+its retry-safety evidence whenever cleanup is not positively confirmed. Fake
+selected launchers now cover successful Claude stream-json, Codex app-server,
+Kimi ACP and Grok ACP exchanges as well as normal, early-protocol and forced
+cleanup failures.
+
+Direct execution now owns a platform-stable descendant identity. On Unix a
+readiness-confirmed marker leads the process group and ignores graceful TERM;
+the runtime joins that group, final cleanup actively SIGKILL-scrubs it while
+the marker remains unreaped, then reaps the marker. This removes the unsafe
+post-leader-reap signal to a reusable numeric PGID. The accepted residual risk
+is the extremely narrow descendant fork race around the active scrub passes;
+the marker keeps the PGID reserved throughout those passes. On Windows the
+leader starts suspended, is assigned to a `KILL_ON_JOB_CLOSE` Job Object, and
+is resumed only after assignment. Cleanup calls `TerminateJobObject`, polls
+Job accounting until `ActiveProcesses == 0`, and only then closes the handle;
+missing Job ownership, assignment, resume or positive cleanup evidence fails
+closed. The existing hidden-console flags remain intact.
+
+The follow-up passed the focused lifecycle command, complete `pkg/agent`, race
+coverage for lifecycle/provider identity paths, `go vet` for agent and SRT,
+the complete SRT package, and a Windows amd64 test-binary cross-compile on
+macOS. The same focused, complete agent+SRT, and race paths passed on the NUC
+Linux host, including the real marker-led normal-exit descendant regression.

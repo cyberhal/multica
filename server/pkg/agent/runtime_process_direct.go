@@ -5,10 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"os/exec"
 	"sync"
 	"syscall"
+	"time"
 )
 
 type directRuntimeProcessLauncher struct{}
@@ -32,7 +32,6 @@ func (directRuntimeProcessLauncher) Prepare(ctx context.Context, spec RuntimePro
 
 	cmd := exec.Command(spec.Executable, spec.Args...)
 	hideAgentWindow(cmd)
-	configureProcessGroup(cmd)
 	cmd.Dir = spec.Dir
 	cmd.Env = append([]string(nil), spec.Env...)
 	cmd.WaitDelay = spec.Termination.WaitDelay
@@ -40,8 +39,18 @@ func (directRuntimeProcessLauncher) Prepare(ctx context.Context, spec RuntimePro
 		cmd:         cmd,
 		termination: spec.Termination,
 		waitDone:    make(chan struct{}),
-		signalTree:  signalProcessGroup,
+		owner:       newDirectProcessOwner(),
 	}, nil
+}
+
+// directProcessOwner is the platform-specific stable identity for the whole
+// runtime process tree. Unix owns a marker-led process group; Windows owns a
+// Job Object. In both cases Start must fail before the runtime can execute if
+// descendant ownership cannot be established.
+type directProcessOwner interface {
+	Start(context.Context, *exec.Cmd) error
+	Signal(syscall.Signal) error
+	Cleanup(time.Duration) error
 }
 
 type directRuntimeProcess struct {
@@ -50,6 +59,7 @@ type directRuntimeProcess struct {
 
 	mu            sync.Mutex
 	terminateMu   sync.Mutex
+	startCalled   bool
 	started       bool
 	terminating   bool
 	stderrClaimed bool
@@ -57,10 +67,11 @@ type directRuntimeProcess struct {
 	waitStarted   bool
 	waitErr       error
 	cleanupErr    error
+	cleanupOnce   sync.Once
 	waitDone      chan struct{}
 	finishOnce    sync.Once
 	finishErr     error
-	signalTree    func(*os.Process, syscall.Signal)
+	owner         directProcessOwner
 }
 
 func (p *directRuntimeProcess) StdinPipe() (io.WriteCloser, error) {
@@ -96,7 +107,7 @@ func (p *directRuntimeProcess) StderrPipe() (io.ReadCloser, error) {
 func (p *directRuntimeProcess) SetStderr(writer io.Writer) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.started {
+	if p.startCalled {
 		return errors.New("direct process stderr must be configured before Start")
 	}
 	if p.stderrClaimed {
@@ -109,7 +120,7 @@ func (p *directRuntimeProcess) SetStderr(writer io.Writer) error {
 
 func (p *directRuntimeProcess) Start(ctx context.Context) error {
 	p.mu.Lock()
-	if p.started {
+	if p.startCalled {
 		p.mu.Unlock()
 		return errors.New("direct process Start called more than once")
 	}
@@ -117,11 +128,14 @@ func (p *directRuntimeProcess) Start(ctx context.Context) error {
 		p.mu.Unlock()
 		return err
 	}
-	p.started = true
+	p.startCalled = true
 	p.mu.Unlock()
-	if err := p.cmd.Start(); err != nil {
+	if err := p.owner.Start(ctx, p.cmd); err != nil {
 		return fmt.Errorf("start direct process: %w", err)
 	}
+	p.mu.Lock()
+	p.started = true
+	p.mu.Unlock()
 	return nil
 }
 
@@ -153,40 +167,36 @@ func (p *directRuntimeProcess) Terminate(ctx context.Context) error {
 	defer p.terminateMu.Unlock()
 	p.mu.Lock()
 	started := p.started
-	process := p.cmd.Process
 	p.terminating = true
 	p.mu.Unlock()
-	if !started || process == nil {
+	if !started {
 		return nil
 	}
 	p.startWait()
 	select {
 	case <-p.waitDone:
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		return p.cleanupErr
+		return p.cleanupAfterWait()
 	default:
 	}
 
 	switch p.termination.Mode {
 	case TerminationImmediateTreeKill:
-		p.signalTree(process, syscall.SIGKILL)
+		signalErr := p.owner.Signal(syscall.SIGKILL)
+		return errors.Join(signalErr, p.waitAndConfirmCleanup(ctx))
 	case TerminationGracefulThenTreeKill:
-		p.signalTree(process, syscall.SIGTERM)
-		graceDone := make(chan bool, 1)
-		go func() {
-			graceDone <- waitProcessGroupGone(process, p.termination.GracePeriod)
-		}()
+		signalErr := p.owner.Signal(syscall.SIGTERM)
+		graceTimer := time.NewTimer(p.termination.GracePeriod)
+		defer graceTimer.Stop()
 		select {
-		case gone := <-graceDone:
-			if gone {
-				return p.waitAndConfirmCleanup(ctx, process)
-			}
+		case <-p.waitDone:
+			return errors.Join(signalErr, p.cleanupAfterWait())
+		case <-graceTimer.C:
 		case <-ctx.Done():
 		}
-		p.signalTree(process, syscall.SIGKILL)
+		signalErr = errors.Join(signalErr, p.owner.Signal(syscall.SIGKILL))
+		return errors.Join(signalErr, p.waitAndConfirmCleanup(ctx))
 	}
-	return p.waitAndConfirmCleanup(ctx, process)
+	return nil
 }
 
 func (p *directRuntimeProcess) Finish() error {
@@ -197,8 +207,10 @@ func (p *directRuntimeProcess) Finish() error {
 		if started {
 			deadline := p.termination.GracePeriod + p.termination.WaitDelay
 			ctx, cancel := context.WithTimeout(context.Background(), deadline)
-			p.finishErr = p.Terminate(ctx)
+			p.finishErr = errors.Join(p.Terminate(ctx), p.cleanupOwner())
 			cancel()
+		} else {
+			p.finishErr = p.cleanupOwner()
 		}
 		p.closePipes()
 	})
@@ -218,30 +230,40 @@ func (p *directRuntimeProcess) startWait() {
 		p.mu.Lock()
 		terminating := p.terminating
 		p.mu.Unlock()
-		var cleanupErr error
 		if !terminating {
-			cleanupErr = cleanupDirectProcessTree(p.cmd.Process, p.termination.WaitDelay)
+			p.cleanupOwner()
 		}
 		p.mu.Lock()
 		p.waitErr = waitErr
-		p.cleanupErr = cleanupErr
 		p.mu.Unlock()
 		close(p.waitDone)
 	}()
 }
 
-func (p *directRuntimeProcess) waitAndConfirmCleanup(ctx context.Context, process *os.Process) error {
+func (p *directRuntimeProcess) waitAndConfirmCleanup(ctx context.Context) error {
 	select {
 	case <-p.waitDone:
-		cleanupErr := cleanupDirectProcessTree(process, p.termination.WaitDelay)
-		p.mu.Lock()
-		p.cleanupErr = errors.Join(p.cleanupErr, cleanupErr)
-		result := p.cleanupErr
-		p.mu.Unlock()
-		return result
+		return p.cleanupAfterWait()
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+func (p *directRuntimeProcess) cleanupAfterWait() error {
+	return p.cleanupOwner()
+}
+
+func (p *directRuntimeProcess) cleanupOwner() error {
+	p.cleanupOnce.Do(func() {
+		cleanupErr := p.owner.Cleanup(p.termination.WaitDelay)
+		p.mu.Lock()
+		p.cleanupErr = cleanupErr
+		p.mu.Unlock()
+	})
+	p.mu.Lock()
+	result := p.cleanupErr
+	p.mu.Unlock()
+	return result
 }
 
 func (p *directRuntimeProcess) trackPipe(pipe io.Closer) {

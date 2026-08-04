@@ -834,7 +834,7 @@ func (b *codexBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 	return &Session{Messages: msgCh, Result: resCh}, nil
 }
 
-func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts ExecOptions, attempt int) (*Session, error) {
+func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts ExecOptions, attempt int) (session *Session, retErr error) {
 	execPath := b.cfg.ExecutablePath
 	if execPath == "" {
 		execPath = "codex"
@@ -931,10 +931,11 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 		cancel()
 		return nil, fmt.Errorf("prepare codex runtime: %w", err)
 	}
+	processCleanup := newRuntimeProcessCleanup("codex", process)
 	processOwned := true
 	defer func() {
 		if processOwned {
-			_ = process.Finish()
+			retErr = finishRuntimeProcessOnReturn(processCleanup, retErr)
 		}
 	}()
 
@@ -974,7 +975,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 	}
 
 	pid := process.PID()
-	b.cfg.Logger.Info("codex lifecycle", "phase", "spawn", "task_id", b.cfg.TaskID, "runtime_id", b.cfg.RuntimeID, "pid", pid, "process_group", pid, "cwd", opts.Cwd, "attempt", attempt, "active_launches", activeLaunches, "codex_version", codexVersion, "daemon_version", b.cfg.DaemonVersion)
+	b.cfg.Logger.Info("codex lifecycle", "phase", "spawn", "task_id", b.cfg.TaskID, "runtime_id", b.cfg.RuntimeID, "pid", pid, "cwd", opts.Cwd, "attempt", attempt, "active_launches", activeLaunches, "codex_version", codexVersion, "daemon_version", b.cfg.DaemonVersion)
 
 	msgCh := make(chan Message, 256)
 	resCh := make(chan Result, 1)
@@ -1111,7 +1112,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 	var cleanupWaitErr error
 	forceTerminate := func() {
 		terminateCtx, terminateCancel := context.WithTimeout(context.Background(), codexProcessWaitDelay())
-		_ = process.Terminate(terminateCtx)
+		processCleanup.Record("terminate", process.Terminate(terminateCtx))
 		terminateCancel()
 	}
 	drainAndWait := func() {
@@ -1185,7 +1186,8 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 			}
 			// Wait plus a successful Finish is the launcher-owned process-tree
 			// cleanup boundary used by Codex's retry-safety decision.
-			cleanupConfirmed = waitReturned && process.Finish() == nil && codexInitializeRetrySupported()
+			cleanupErr := processCleanup.Finish()
+			cleanupConfirmed = waitReturned && cleanupErr == nil && codexInitializeRetrySupported()
 			if codexCleanupConfirmationOverride.Load() < 0 {
 				cleanupConfirmed = false
 			}
@@ -1194,12 +1196,12 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 				"task_id", b.cfg.TaskID,
 				"runtime_id", b.cfg.RuntimeID,
 				"pid", pid,
-				"process_group", pid,
 				"attempt", attempt,
 				"latency", time.Since(launchStarted).Round(time.Millisecond).String(),
 				"reaped", cleanupConfirmed,
 				"exit_status", codexProcessExitStatus(cleanupWaitErr),
 				"wait_error", cleanupWaitErr,
+				"cleanup_error", cleanupErr,
 				"stderr_bytes", stderrBuf.TotalBytes(),
 				"stderr_truncated", stderrBuf.TotalBytes() > codexStderrTailBytes,
 			)
@@ -1211,6 +1213,10 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 	// codex process exits → reader goroutine's scanner.Scan() returns false →
 	// readerDone closes → lifecycle goroutine collects final output and sends Result.
 	processOwned = false
+	sendResult := func(result Result) {
+		drainAndWait()
+		resCh <- processCleanup.Apply(result)
+	}
 	go func() {
 		defer activeCodexLaunches.Add(-1)
 		defer cancel()
@@ -1265,7 +1271,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 				finalError += "; retry suppressed: process-tree cleanup cannot be confirmed on this platform"
 			}
 			b.cfg.Logger.Warn("codex lifecycle", "phase", "initialize_failure", "task_id", b.cfg.TaskID, "runtime_id", b.cfg.RuntimeID, "pid", pid, "attempt", attempt, "latency", initializeLatency.Round(time.Millisecond).String(), "semantic_activity", semanticObserved.Load(), "cleanup_confirmed", cleanupConfirmed, "retry_safe", retrySafe)
-			resCh <- Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds(), codexInitializeRetrySafe: retrySafe}
+			sendResult(Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds(), codexInitializeRetrySafe: retrySafe})
 			return
 		}
 		b.cfg.Logger.Info("codex lifecycle", "phase", "initialize_response", "task_id", b.cfg.TaskID, "runtime_id", b.cfg.RuntimeID, "pid", pid, "attempt", attempt, "latency", time.Since(initializeStarted).Round(time.Millisecond).String())
@@ -1309,7 +1315,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 					"stderr_bare_timeout_count", classification.bareTimeout,
 				)
 			}
-			resCh <- Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()}
+			sendResult(Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()})
 			return
 		}
 		c.threadID = threadID
@@ -1338,7 +1344,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 		applyCodexReasoningEffort(turnParams, opts.ThinkingLevel)
 		applyCodexServiceTier(turnParams, opts.ServiceTier)
 		if err := applyCodexManagedTurnPolicy(turnParams, opts.CodexPermissionPolicy); err != nil {
-			resCh <- Result{Status: "failed", Error: err.Error(), DurationMs: time.Since(startTime).Milliseconds(), SessionID: threadID}
+			sendResult(Result{Status: "failed", Error: err.Error(), DurationMs: time.Since(startTime).Milliseconds(), SessionID: threadID})
 			return
 		}
 		waitingForTurn := true
@@ -1371,7 +1377,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 				drainAndWait() // flush os/exec stderr goroutine before sampling Tail
 				finalStatus = "failed"
 				finalError = withAgentStderr(fmt.Sprintf("codex turn/start failed: %v", err), "codex", sanitizeCodexDiagnostic(stderrBuf.Tail()))
-				resCh <- Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()}
+				sendResult(Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()})
 				return
 			}
 		}
@@ -1551,7 +1557,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 			usageMap = map[string]TokenUsage{model: u}
 		}
 
-		resCh <- Result{
+		sendResult(Result{
 			Status:                       finalStatus,
 			Output:                       finalOutput,
 			Error:                        finalError,
@@ -1559,7 +1565,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 			DurationMs:                   duration.Milliseconds(),
 			Usage:                        usageMap,
 			codexStartupRefreshRetrySafe: startupRefreshRetrySafe,
-		}
+		})
 	}()
 
 	return &Session{Messages: msgCh, Result: resCh}, nil

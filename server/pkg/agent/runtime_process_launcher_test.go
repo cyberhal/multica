@@ -7,12 +7,10 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -30,28 +28,6 @@ func TestSelectRuntimeProcessLauncherRejectsNil(t *testing.T) {
 	}
 	if _, prepareErr := selection.resolve().Prepare(context.Background(), RuntimeProcessSpec{}); prepareErr == nil {
 		t.Fatal("ignored selection error silently resolved to direct execution")
-	}
-}
-
-func TestDirectRuntimeProcessFinishAfterWaitDoesNotSignalReapedProcess(t *testing.T) {
-	waitDone := make(chan struct{})
-	close(waitDone)
-	signals := 0
-	process := &directRuntimeProcess{
-		cmd:         &exec.Cmd{Process: &os.Process{Pid: 424242}},
-		termination: TerminationPolicy{Mode: TerminationImmediateTreeKill, WaitDelay: time.Second},
-		started:     true,
-		waitStarted: true,
-		waitDone:    waitDone,
-		signalTree: func(*os.Process, syscall.Signal) {
-			signals++
-		},
-	}
-	if err := process.Finish(); err != nil {
-		t.Fatalf("Finish() error = %v", err)
-	}
-	if signals != 0 {
-		t.Fatalf("Finish() sent %d signals after Wait completed", signals)
 	}
 }
 
@@ -231,6 +207,67 @@ func TestProviderPrepareFailureDoesNotFallBackToDirectLaunch(t *testing.T) {
 	}
 }
 
+func TestProviderStartFailureIncludesFinishFailure(t *testing.T) {
+	executableName, _ := installCaptureExecutable(t)
+	startErr := errors.New("selected process start failed")
+	finishErr := errors.New("selected process finish failed")
+	for _, agentType := range []string{"claude", "codex", "kimi", "grok"} {
+		t.Run(agentType, func(t *testing.T) {
+			process := &captureRuntimeProcess{startErr: startErr, finishErr: finishErr}
+			selection, err := SelectRuntimeProcessLauncher(&captureRuntimeProcessLauncher{process: process})
+			if err != nil {
+				t.Fatal(err)
+			}
+			backend, err := New(agentType, Config{
+				ExecutablePath:         executableName,
+				Logger:                 slog.New(slog.NewTextHandler(io.Discard, nil)),
+				RuntimeProcessLauncher: selection,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = backend.Execute(context.Background(), "prompt", ExecOptions{Timeout: time.Second})
+			if !errors.Is(err, startErr) || !errors.Is(err, finishErr) {
+				t.Fatalf("Execute() error = %v, want start and finish failures", err)
+			}
+		})
+	}
+}
+
+func TestACPEarlyProtocolFailureIncludesFinishFailure(t *testing.T) {
+	executableName, _ := installCaptureExecutable(t)
+	finishErr := errors.New("selected early finish failed")
+	for _, agentType := range []string{"kimi", "grok"} {
+		t.Run(agentType, func(t *testing.T) {
+			process := &captureRuntimeProcess{finishErr: finishErr}
+			selection, err := SelectRuntimeProcessLauncher(&captureRuntimeProcessLauncher{process: process})
+			if err != nil {
+				t.Fatal(err)
+			}
+			backend, err := New(agentType, Config{
+				ExecutablePath:         executableName,
+				Logger:                 slog.New(slog.NewTextHandler(io.Discard, nil)),
+				RuntimeProcessLauncher: selection,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			session, err := backend.Execute(context.Background(), "prompt", ExecOptions{Timeout: time.Second})
+			if err != nil {
+				t.Fatal(err)
+			}
+			go func() {
+				for range session.Messages {
+				}
+			}()
+			result := <-session.Result
+			if result.Status != "failed" || !strings.Contains(result.Error, "initialize failed") || !strings.Contains(result.Error, finishErr.Error()) {
+				t.Fatalf("Result = %+v, want protocol and cleanup failures", result)
+			}
+		})
+	}
+}
+
 func installCaptureExecutable(t *testing.T) (string, string) {
 	t.Helper()
 	const name = "captured-agent"
@@ -270,8 +307,15 @@ func (l *captureRuntimeProcessLauncher) specsSnapshot() []RuntimeProcessSpec {
 }
 
 type captureRuntimeProcess struct {
-	startErr error
-	finished bool
+	mu           sync.Mutex
+	startErr     error
+	waitErr      error
+	terminateErr error
+	finishErr    error
+	finished     bool
+	waits        int
+	terminates   int
+	finishes     int
 }
 
 func (p *captureRuntimeProcess) StdinPipe() (io.WriteCloser, error) {
@@ -288,14 +332,25 @@ func (p *captureRuntimeProcess) StderrPipe() (io.ReadCloser, error) {
 
 func (p *captureRuntimeProcess) SetStderr(io.Writer) error   { return nil }
 func (p *captureRuntimeProcess) Start(context.Context) error { return p.startErr }
-func (p *captureRuntimeProcess) Wait() error                 { return nil }
-func (p *captureRuntimeProcess) PID() int                    { return 0 }
+func (p *captureRuntimeProcess) Wait() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.waits++
+	return p.waitErr
+}
+func (p *captureRuntimeProcess) PID() int { return 0 }
 func (p *captureRuntimeProcess) Terminate(context.Context) error {
-	return nil
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.terminates++
+	return p.terminateErr
 }
 func (p *captureRuntimeProcess) Finish() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	p.finished = true
-	return nil
+	p.finishes++
+	return p.finishErr
 }
 
 type nopWriteCloser struct{ io.Writer }

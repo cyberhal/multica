@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 // TestHideAgentWindowSetsCreateNewConsole guards against a regression where
@@ -72,9 +74,9 @@ func TestHideAgentWindowPreservesExistingSysProcAttr(t *testing.T) {
 	}
 }
 
-func TestCodexInitializeRetrySuppressedWithoutConfirmedTreeCleanup(t *testing.T) {
-	if codexInitializeRetrySupported() {
-		t.Fatal("Codex initialize retry must remain disabled until Windows descendant cleanup is positively confirmed")
+func TestCodexInitializeRetryEnabledWithJobObjectTreeCleanup(t *testing.T) {
+	if !codexInitializeRetrySupported() {
+		t.Fatal("Codex initialize retry should be enabled with confirmed Job Object cleanup")
 	}
 }
 
@@ -158,11 +160,29 @@ func main() {
 	}
 	entries := parseJSONLogEntries(t, logs.String())
 	failure := findCodexLifecyclePhase(t, entries, "thread_start_failure")
-	if failure["cleanup_confirmed"] != false || failure["reaped"] != false {
-		t.Fatalf("Windows tree cleanup must remain unconfirmed: %v", failure)
+	if failure["cleanup_confirmed"] != true || failure["reaped"] != true {
+		t.Fatalf("Windows Job Object tree cleanup was not confirmed: %v", failure)
 	}
 	if phaseCount(entries, "thread_start_response") != 0 {
 		t.Fatalf("unexpected thread_start_response: %v", entries)
+	}
+	rawPID, err := os.ReadFile(pidPath)
+	if err != nil {
+		t.Fatalf("read descendant pid: %v", err)
+	}
+	descendantPID, err := strconv.Atoi(strings.TrimSpace(string(rawPID)))
+	if err != nil {
+		t.Fatalf("parse descendant pid: %v", err)
+	}
+	if handle, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(descendantPID)); err == nil {
+		defer windows.CloseHandle(handle)
+		status, err := windows.WaitForSingleObject(handle, 0)
+		if err != nil {
+			t.Fatalf("query descendant exit: %v", err)
+		}
+		if status != windows.WAIT_OBJECT_0 {
+			t.Fatalf("descendant %d remains active after confirmed Job cleanup", descendantPID)
+		}
 	}
 }
 

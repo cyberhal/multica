@@ -108,7 +108,7 @@ func (s *grokMessageStream) close() {
 	close(s.ch)
 }
 
-func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptions) (*Session, error) {
+func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptions) (session *Session, retErr error) {
 	execPath := b.cfg.ExecutablePath
 	if execPath == "" {
 		execPath = "grok"
@@ -161,10 +161,11 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 		cancel()
 		return nil, fmt.Errorf("prepare grok runtime: %w", err)
 	}
+	processCleanup := newRuntimeProcessCleanup("grok", process)
 	processOwned := true
 	defer func() {
 		if processOwned {
-			_ = process.Finish()
+			retErr = finishRuntimeProcessOnReturn(processCleanup, retErr)
 		}
 	}()
 
@@ -206,6 +207,9 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 
 	msgStream := newGrokMessageStream(256)
 	resCh := make(chan Result, 1)
+	sendResult := func(result Result) {
+		resCh <- processCleanup.Apply(result)
+	}
 
 	// Grok streams interim narration and the final answer as the same
 	// agent_message_chunk type; the tracker keeps only the post-tool-call block
@@ -274,7 +278,7 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 		defer close(resCh)
 		defer func() {
 			_ = stdin.Close()
-			_ = process.Finish()
+			_ = processCleanup.Finish()
 		}()
 
 		startTime := time.Now()
@@ -298,7 +302,7 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 		if err != nil {
 			finalStatus = "failed"
 			finalError = fmt.Sprintf("grok initialize failed: %v", err)
-			resCh <- Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()}
+			sendResult(Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()})
 			return
 		}
 
@@ -315,7 +319,7 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 		if err != nil {
 			finalStatus = "failed"
 			finalError = fmt.Sprintf("grok authentication setup failed: %v", err)
-			resCh <- Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()}
+			sendResult(Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()})
 			return
 		}
 		if _, err := c.request(runCtx, "authenticate", map[string]any{
@@ -324,7 +328,7 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 		}); err != nil {
 			finalStatus = "failed"
 			finalError = fmt.Sprintf("grok authenticate (%s) failed: %v", methodID, err)
-			resCh <- Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()}
+			sendResult(Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()})
 			return
 		}
 		b.cfg.Logger.Info("grok authenticated", "method", methodID)
@@ -347,7 +351,7 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 			if err != nil {
 				finalStatus = "failed"
 				finalError = fmt.Sprintf("grok session/load failed: %v", err)
-				resCh <- Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()}
+				sendResult(Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()})
 				return
 			}
 			var changed bool
@@ -370,14 +374,14 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 			if err != nil {
 				finalStatus = "failed"
 				finalError = fmt.Sprintf("grok session/new failed: %v", err)
-				resCh <- Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()}
+				sendResult(Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()})
 				return
 			}
 			sessionID = extractACPSessionID(result)
 			if sessionID == "" {
 				finalStatus = "failed"
 				finalError = "grok session/new returned no session ID"
-				resCh <- Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()}
+				sendResult(Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()})
 				return
 			}
 			if effectiveModel == "" {
@@ -406,13 +410,13 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 					sessionID = ""
 					resumeRejected = true
 				}
-				resCh <- Result{
+				sendResult(Result{
 					Status:         finalStatus,
 					Error:          finalError,
 					DurationMs:     time.Since(startTime).Milliseconds(),
 					SessionID:      sessionID,
 					ResumeRejected: resumeRejected,
-				}
+				})
 				return
 			}
 			b.cfg.Logger.Info("grok session model set", "model", opts.Model)
@@ -487,8 +491,11 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 		stdin.Close()
 		cancel()
 		terminateCtx, terminateCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		_ = process.Terminate(terminateCtx)
+		processCleanup.Record("terminate", process.Terminate(terminateCtx))
 		terminateCancel()
+		if waitErr := process.Wait(); waitErr != nil {
+			b.cfg.Logger.Debug("grok runtime leader exited during cleanup", "error", waitErr)
+		}
 
 		// Grok ACP may keep the process — and the stdout/stderr pipes — open
 		// briefly after session/prompt returns. Bound the drain.
@@ -525,7 +532,7 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 			usageMap = map[string]TokenUsage{model: u}
 		}
 
-		resCh <- Result{
+		sendResult(Result{
 			Status:         finalStatus,
 			Output:         finalOutput,
 			Error:          finalError,
@@ -533,7 +540,7 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 			SessionID:      sessionID,
 			ResumeRejected: resumeRejected,
 			Usage:          usageMap,
-		}
+		})
 	}()
 
 	return &Session{Messages: msgStream.ch, Result: resCh}, nil
