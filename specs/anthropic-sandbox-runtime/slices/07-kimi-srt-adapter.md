@@ -1,6 +1,6 @@
 # Slice 07 — Kimi Code SRT adapter
 
-**Status:** implemented on slice branch; awaiting independent review and integration
+**Status:** reviewer findings fixed on slice branch; awaiting targeted re-review and integration
 
 **Depends on:** Slices 01–04
 
@@ -79,14 +79,17 @@ Supporting multiple Kimi state generations in the first release or changing unkn
 
 ## Implementation checkpoint — 2026-08-04
 
-- Pinned package contract: `@moonshot-ai/kimi-code@0.29.2`, upstream tag commit `8a45f10eddbb35c317047e82e567cdb59a220b4f`. Other versions fail before backend construction.
+- Pinned package contract: official npm artifact `@moonshot-ai/kimi-code@0.29.2` (`sha512-NmID/2+rCbZXvnQIBZxZlLzeUjETjb1BPzfkUoVs6AhQv9xuGKLzQvcUJB+yksRZnWE+ikLMWyIn75rVfMMP4w==`), exact bin mapping `kimi -> dist/main.mjs`, and 18,283,537-byte entrypoint with SHA-256 `2ee6e2f15d68bffdce532d1c8e50f8d40e0230090b3a0dd1dbcdb7c29bf532db`. The bounded probe resolves the real canonical executable, caps manifest input at 64 KiB, and checks the pinned content digest without executing Kimi. A caller version string or contract fixture cannot construct the capability.
 - `PrepareKimiTaskState` points exactly one `KIMI_CODE_HOME` at the issue state root when present and the task state root otherwise. It seeds only `config.toml` and `credentials/` with bounded writable-if-missing copies; session, log and cache output starts inside that same local root.
+- A missing or unspecified shared Kimi home is a valid clean first run and produces only the managed environment/root. If a configured shared home exists, a symlink, non-directory, unsafe path or inspection/copy error still fails closed.
 - The 0.29.2 source declares all Kimi-specific runtime data beneath `KIMI_CODE_HOME`; its ACP adapter emits the canonical `approve_once` / `approve_always` / `reject` option set, reports `agentInfo = Kimi Code CLI / 0.29.2`, and its local OS/process backends use ordinary Node child-process spawn rather than an additional mandatory OS sandbox.
-- The SRT policy binds the detected version, canonical state root and explicitly selected non-direct launcher. Initialize identity/capability drift fails before `session/new` or `session/resume`, and selected-launcher preparation errors have no direct fallback.
+- The SRT policy binds the probed canonical executable, official content digest, exact package identity, manifest digest and canonical state root. Backend construction and every launch revalidate the identity; the pinned canonical path, not a later PATH lookup, is sent to the launcher.
+- Kimi accepts an SRT policy only with the shared `ExternalSandboxRuntimeProcessLauncher` marker. Legacy Kimi rejects a marked external launcher, while SRT rejects direct, arbitrary non-direct and false-marker launchers; neither direction infers policy from a concrete launcher type.
+- Initialize requires exact ACP protocol/agent identity, exact stable version and `agentCapabilities.loadSession = true` before any session call. A resumed run additionally requires the protocol's `sessionCapabilities.resume` object because Multica calls `session/resume`; `sessionCapabilities.list` is recorded in the official fixture but is not required because Multica never calls `session/list`.
 - SRT Kimi uses only `kimi acp`; custom args are rejected because the pinned ACP command exposes only daemon-incompatible `--login`, not an unrestricted/permission/sandbox control. No `--yolo` family flag is synthesized.
 - The SRT-specific ACP selector grants only the exact canonical 0.29.2 shape using `approve_once`. An unexpected shape selects the exact canonical one-action `reject` when offered, otherwise returns a JSON-RPC error; both paths complete without an interactive wait. Legacy Kimi retains the shared historical selector and custom-arg behavior.
-- The default fake ACP fixture covers initialize, fresh session, resume, state write, canonical and unknown permission requests, a descendant sentinel, selected-launcher capture and pre-prompt capability failure. It never resolves or executes an ambient Kimi binary.
-- Local Kimi executable probe: skipped (`command -v kimi` exited 1). Installing or authenticating Kimi was explicitly out of scope; the authenticated dual-platform smoke remains Slice 09 work behind its real-agent gate.
+- The deterministic fake npm package/ACP fixture covers the real probe shape, canonical path and digest drift, initialize capability rejection, fresh session, resume, state write, canonical and unknown permission requests, a descendant sentinel, marked-launcher capture and pre-prompt failure. The production probe rejects that caller-authored fixture because its content digest is not the official artifact.
+- The real installed-package identity smoke is isolated behind `agentintegration` plus `MULTICA_RUN_REAL_KIMI_SRT_SMOKE=1`; it compiles and reports an explicit skip by default. The authenticated dual-platform execution smoke remains Slice 09 work.
 
 Verification evidence:
 
@@ -95,6 +98,8 @@ go test ./internal/daemon/execenv ./pkg/agent -run 'Kimi.*SRT|KimiTaskState|Kimi
   PASS
 go test ./pkg/agent ./internal/daemon/execenv ./internal/daemon -count=1
   PASS
+go test -tags agentintegration ./pkg/agent -run '^TestKimiSRTRealPackageIdentitySmoke$' -count=1 -v
+  PASS (explicitly SKIP without MULTICA_RUN_REAL_KIMI_SRT_SMOKE=1)
 go test -race ./pkg/agent ./internal/daemon/execenv ./internal/daemon -run 'Kimi.*SRT|KimiTaskState|KimiCodeHome|Kimi029Permission|RequestPermission|LayerCustomEnvLegacyVersusManaged' -count=1
   PASS
 go vet ./pkg/agent ./internal/daemon/execenv ./internal/daemon
@@ -112,8 +117,8 @@ review:
   lane: subagent
   effort_class: critical
   session_id: null
-  initial_verdict: not-run
+  initial_verdict: findings
   recheck_count: 0
 ```
 
-The integrating agent owns the independent high-risk review and updates this row with its verdict/recheck.
+The original Codex reviewer owns the targeted recheck of the four corrected findings; the integrating agent updates this row with its verdict/recheck.

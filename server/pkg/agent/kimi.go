@@ -37,9 +37,18 @@ func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 	if execPath == "" {
 		execPath = "kimi"
 	}
-	resolvedExecPath, err := exec.LookPath(execPath)
-	if err != nil {
-		return nil, fmt.Errorf("kimi executable not found at %q: %w", execPath, err)
+	var resolvedExecPath string
+	var err error
+	if b.cfg.KimiSRTRuntimePolicy != nil {
+		resolvedExecPath, err = b.cfg.KimiSRTRuntimePolicy.capability.revalidate(b.cfg.ExecutablePath)
+		if err != nil {
+			return nil, fmt.Errorf("Kimi Code SRT executable verification failed: %w", err)
+		}
+	} else {
+		resolvedExecPath, err = exec.LookPath(execPath)
+		if err != nil {
+			return nil, fmt.Errorf("kimi executable not found at %q: %w", execPath, err)
+		}
 	}
 
 	// Translate the agent's mcp_config (Claude-style object of objects)
@@ -222,7 +231,7 @@ func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 			sendResult(Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()})
 			return
 		}
-		if err := b.cfg.KimiSRTRuntimePolicy.verifyInitialize(initResult); err != nil {
+		if err := b.cfg.KimiSRTRuntimePolicy.verifyInitialize(initResult, opts.ResumeSessionID != ""); err != nil {
 			finalStatus = "failed"
 			finalError = fmt.Sprintf("kimi SRT capability verification failed: %v", err)
 			sendResult(Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()})

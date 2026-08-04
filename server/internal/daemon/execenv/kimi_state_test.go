@@ -36,7 +36,7 @@ func TestKimiTaskStateUsesPinned029Contract(t *testing.T) {
 	}
 
 	state, err := PrepareKimiTaskState(KimiTaskStateInput{
-		Paths: paths, SharedHome: sharedHome, CLIVersion: "Kimi Code CLI 0.29.2",
+		Paths: paths, SharedHome: sharedHome, CLIVersion: "0.29.2",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -73,10 +73,9 @@ func TestKimiTaskStateUsesPinned029Contract(t *testing.T) {
 }
 
 func TestKimiTaskStateFallsBackToTaskRoot(t *testing.T) {
-	sharedHome := t.TempDir()
 	paths := mustPrepareTaskSandboxPathsForProvider(t, "kimi")
 	state, err := PrepareKimiTaskState(KimiTaskStateInput{
-		Paths: paths, SharedHome: sharedHome, CLIVersion: "0.29.2",
+		Paths: paths, SharedHome: filepath.Join(t.TempDir(), "not-created"), CLIVersion: "0.29.2",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -84,10 +83,13 @@ func TestKimiTaskStateFallsBackToTaskRoot(t *testing.T) {
 	if state.Home != paths.TaskStateDir() {
 		t.Fatalf("Kimi state home = %q, want task root %q", state.Home, paths.TaskStateDir())
 	}
+	if state.Env["KIMI_CODE_HOME"] != paths.TaskStateDir() {
+		t.Fatalf("Kimi state env = %#v", state.Env)
+	}
 }
 
 func TestKimiTaskStateRejectsUnpinnedVersionAndUnsafeSeed(t *testing.T) {
-	for _, version := range []string{"", "Kimi Code CLI", "0.28.9", "0.29.0", "0.29.3", "0.30.0", "1.29.0"} {
+	for _, version := range []string{"", "Kimi Code CLI", "Kimi Code CLI 0.29.2", "v0.29.2", "0.29.2-rc.1", "0.29.2+local", "0.29.2 trailing", "0.28.9", "0.29.0", "0.29.3", "0.30.0", "1.29.0"} {
 		t.Run(strings.ReplaceAll(version, " ", "_"), func(t *testing.T) {
 			_, err := PrepareKimiTaskState(KimiTaskStateInput{CLIVersion: version})
 			if err == nil || !strings.Contains(err.Error(), "0.29") {
@@ -111,6 +113,59 @@ func TestKimiTaskStateRejectsUnpinnedVersionAndUnsafeSeed(t *testing.T) {
 			t.Fatalf("PrepareKimiTaskState() error = %v, want symlink rejection", err)
 		}
 	})
+
+	t.Run("shared home symlink", func(t *testing.T) {
+		sharedParent := t.TempDir()
+		sharedHome := filepath.Join(sharedParent, "kimi-home")
+		if err := os.Symlink(t.TempDir(), sharedHome); err != nil {
+			t.Fatal(err)
+		}
+		_, err := PrepareKimiTaskState(KimiTaskStateInput{
+			Paths:      mustPrepareTaskSandboxPathsForProvider(t, "kimi"),
+			SharedHome: sharedHome,
+			CLIVersion: "0.29.2",
+		})
+		if err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("PrepareKimiTaskState() error = %v, want shared-home symlink rejection", err)
+		}
+	})
+
+	t.Run("shared home wrong type", func(t *testing.T) {
+		sharedHome := filepath.Join(t.TempDir(), "kimi-home")
+		if err := os.WriteFile(sharedHome, []byte("not a directory"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := PrepareKimiTaskState(KimiTaskStateInput{
+			Paths:      mustPrepareTaskSandboxPathsForProvider(t, "kimi"),
+			SharedHome: sharedHome,
+			CLIVersion: "0.29.2",
+		})
+		if err == nil || !strings.Contains(err.Error(), "not a directory") {
+			t.Fatalf("PrepareKimiTaskState() error = %v, want shared-home type rejection", err)
+		}
+	})
+
+	t.Run("relative missing shared home", func(t *testing.T) {
+		_, err := PrepareKimiTaskState(KimiTaskStateInput{
+			Paths:      mustPrepareTaskSandboxPathsForProvider(t, "kimi"),
+			SharedHome: "missing-relative-home",
+			CLIVersion: "0.29.2",
+		})
+		if err == nil || !strings.Contains(err.Error(), "must be absolute") {
+			t.Fatalf("PrepareKimiTaskState() error = %v, want relative path rejection", err)
+		}
+	})
+}
+
+func TestKimiTaskStateAllowsEmptySharedHomeOnFirstRun(t *testing.T) {
+	paths := mustPrepareTaskSandboxPathsForProvider(t, "kimi")
+	state, err := PrepareKimiTaskState(KimiTaskStateInput{Paths: paths, CLIVersion: "0.29.2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.Home != paths.TaskStateDir() || state.Env["KIMI_CODE_HOME"] != paths.TaskStateDir() {
+		t.Fatalf("Kimi first-run state = %#v", state)
+	}
 }
 
 func TestKimiCodeHomeIsManagedEnvironmentKey(t *testing.T) {

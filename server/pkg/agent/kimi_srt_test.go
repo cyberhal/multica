@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"io"
@@ -46,17 +47,22 @@ func TestKimiSRTRuntimePolicyPins029Contract(t *testing.T) {
 	}
 
 	home := canonicalKimiTestDir(t)
-	policy, err := NewKimiSRTRuntimePolicy(fixture.Version, home)
+	executablePath, capability := newKimiTestCapability(t, []byte("#!/bin/sh\nexit 0\n"))
+	if _, err := ProbeKimiSRTCapability(executablePath); err == nil || !strings.Contains(err.Error(), "pinned") {
+		t.Fatalf("production probe accepted caller-authored fixture: %v", err)
+	}
+	policy, err := NewKimiSRTRuntimePolicy(capability, home)
 	if err != nil {
 		t.Fatal(err)
 	}
-	launcher := &captureRuntimeProcessLauncher{process: &captureRuntimeProcess{}}
+	launcher := &kimiTestExternalCaptureLauncher{captureRuntimeProcessLauncher: &captureRuntimeProcessLauncher{process: &captureRuntimeProcess{}}}
 	selection, err := SelectRuntimeProcessLauncher(launcher)
 	if err != nil {
 		t.Fatal(err)
 	}
 	backend, err := New("kimi", Config{
-		CLIVersion: fixture.Version,
+		ExecutablePath: executablePath,
+		CLIVersion:     fixture.Version,
 		Env: map[string]string{
 			kimiSRTStateEnv: home,
 		},
@@ -69,18 +75,29 @@ func TestKimiSRTRuntimePolicyPins029Contract(t *testing.T) {
 	if _, ok := backend.(*kimiBackend); !ok {
 		t.Fatalf("New(kimi) = %T", backend)
 	}
-	if err := policy.verifyInitialize(fixture.Initialize); err != nil {
+	if err := policy.verifyInitialize(fixture.Initialize, true); err != nil {
 		t.Fatalf("verify fixture initialize: %v", err)
 	}
 }
 
 func TestKimiSRTRuntimePolicyFailsClosedBeforeLaunch(t *testing.T) {
 	home := canonicalKimiTestDir(t)
-	policy, err := NewKimiSRTRuntimePolicy("0.29.2", home)
+	executablePath, capability := newKimiTestCapability(t, []byte("#!/bin/sh\nexit 0\n"))
+	otherExecutablePath, _ := newKimiTestCapability(t, []byte("#!/bin/sh\nexit 0\n"))
+	policy, err := NewKimiSRTRuntimePolicy(capability, home)
 	if err != nil {
 		t.Fatal(err)
 	}
-	selectedLauncher, err := SelectRuntimeProcessLauncher(&captureRuntimeProcessLauncher{process: &captureRuntimeProcess{}})
+	externalLauncher := &kimiTestExternalCaptureLauncher{captureRuntimeProcessLauncher: &captureRuntimeProcessLauncher{process: &captureRuntimeProcess{}}}
+	selectedLauncher, err := SelectRuntimeProcessLauncher(externalLauncher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonDirectLauncher, err := SelectRuntimeProcessLauncher(&captureRuntimeProcessLauncher{process: &captureRuntimeProcess{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	falseMarkerLauncher, err := SelectRuntimeProcessLauncher(&kimiFalseExternalLauncher{captureRuntimeProcessLauncher: &captureRuntimeProcessLauncher{process: &captureRuntimeProcess{}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,12 +109,12 @@ func TestKimiSRTRuntimePolicyFailsClosedBeforeLaunch(t *testing.T) {
 	}{
 		{
 			name: "unsupported version",
-			cfg:  Config{CLIVersion: "0.30.0", Env: map[string]string{kimiSRTStateEnv: home}, RuntimeProcessLauncher: selectedLauncher, KimiSRTRuntimePolicy: policy},
-			want: "version changed",
+			cfg:  Config{ExecutablePath: executablePath, CLIVersion: "0.30.0", Env: map[string]string{kimiSRTStateEnv: home}, RuntimeProcessLauncher: selectedLauncher, KimiSRTRuntimePolicy: policy},
+			want: "want exact",
 		},
 		{
 			name: "implicit direct launcher",
-			cfg:  Config{CLIVersion: "0.29.2", Env: map[string]string{kimiSRTStateEnv: home}, KimiSRTRuntimePolicy: policy},
+			cfg:  Config{ExecutablePath: executablePath, CLIVersion: "0.29.2", Env: map[string]string{kimiSRTStateEnv: home}, KimiSRTRuntimePolicy: policy},
 			want: "explicitly selected",
 		},
 		{
@@ -107,13 +124,28 @@ func TestKimiSRTRuntimePolicyFailsClosedBeforeLaunch(t *testing.T) {
 				if selectErr != nil {
 					t.Fatal(selectErr)
 				}
-				return Config{CLIVersion: "0.29.2", Env: map[string]string{kimiSRTStateEnv: home}, RuntimeProcessLauncher: selection, KimiSRTRuntimePolicy: policy}
+				return Config{ExecutablePath: executablePath, CLIVersion: "0.29.2", Env: map[string]string{kimiSRTStateEnv: home}, RuntimeProcessLauncher: selection, KimiSRTRuntimePolicy: policy}
 			}(),
-			want: "direct runtime",
+			want: "external sandbox",
+		},
+		{
+			name: "selected non-direct launcher without external marker",
+			cfg:  Config{ExecutablePath: executablePath, CLIVersion: "0.29.2", Env: map[string]string{kimiSRTStateEnv: home}, RuntimeProcessLauncher: nonDirectLauncher, KimiSRTRuntimePolicy: policy},
+			want: "external sandbox",
+		},
+		{
+			name: "selected launcher returns false marker",
+			cfg:  Config{ExecutablePath: executablePath, CLIVersion: "0.29.2", Env: map[string]string{kimiSRTStateEnv: home}, RuntimeProcessLauncher: falseMarkerLauncher, KimiSRTRuntimePolicy: policy},
+			want: "external sandbox",
+		},
+		{
+			name: "configured executable differs from probed identity",
+			cfg:  Config{ExecutablePath: otherExecutablePath, CLIVersion: "0.29.2", Env: map[string]string{kimiSRTStateEnv: home}, RuntimeProcessLauncher: selectedLauncher, KimiSRTRuntimePolicy: policy},
+			want: "does not match the probed capability",
 		},
 		{
 			name: "missing state owner",
-			cfg:  Config{CLIVersion: "0.29.2", RuntimeProcessLauncher: selectedLauncher, KimiSRTRuntimePolicy: policy},
+			cfg:  Config{ExecutablePath: executablePath, CLIVersion: "0.29.2", RuntimeProcessLauncher: selectedLauncher, KimiSRTRuntimePolicy: policy},
 			want: "exactly one",
 		},
 		{
@@ -121,7 +153,7 @@ func TestKimiSRTRuntimePolicyFailsClosedBeforeLaunch(t *testing.T) {
 			cfg: Config{CLIVersion: "0.29.2", Env: map[string]string{
 				kimiSRTStateEnv:  home,
 				"kimi_code_home": home,
-			}, RuntimeProcessLauncher: selectedLauncher, KimiSRTRuntimePolicy: policy},
+			}, ExecutablePath: executablePath, RuntimeProcessLauncher: selectedLauncher, KimiSRTRuntimePolicy: policy},
 			want: "exactly one",
 		},
 	}
@@ -133,10 +165,122 @@ func TestKimiSRTRuntimePolicyFailsClosedBeforeLaunch(t *testing.T) {
 		})
 	}
 
-	for _, version := range []string{"", "0.28.9", "0.29.0", "0.29.3", "0.30.0", "1.29.0"} {
-		if _, err := NewKimiSRTRuntimePolicy(version, home); err == nil {
-			t.Fatalf("NewKimiSRTRuntimePolicy(%q) succeeded", version)
+	if _, err := NewKimiSRTRuntimePolicy(KimiSRTCapability{}, home); err == nil {
+		t.Fatal("NewKimiSRTRuntimePolicy accepted an unprobed capability")
+	}
+	if _, err := New("kimi", Config{RuntimeProcessLauncher: selectedLauncher}); err == nil || !strings.Contains(err.Error(), "legacy Kimi Code") {
+		t.Fatalf("legacy Kimi with external launcher error = %v", err)
+	}
+}
+
+func TestKimiSRTCapabilityRejectsIdentityAndDigestDrift(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		manifest string
+		want     string
+	}{
+		{name: "package name", manifest: `{"name":"@moonshot-ai/not-kimi","version":"0.29.2","bin":{"kimi":"dist/main.mjs"}}`, want: "exact package"},
+		{name: "package prerelease version", manifest: `{"name":"@moonshot-ai/kimi-code","version":"0.29.2-rc.1","bin":{"kimi":"dist/main.mjs"}}`, want: "exact package"},
+		{name: "package bin", manifest: `{"name":"@moonshot-ai/kimi-code","version":"0.29.2","bin":{"kimi":"dist/other.mjs"}}`, want: "bin contract"},
+		{name: "manifest snapshot", manifest: `{"name":"@moonshot-ai/kimi-code","version":"0.29.2","bin":{"kimi":"dist/main.mjs"},"description":"changed"}`, want: "manifest changed"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			executablePath, capability := newKimiTestCapability(t, []byte("#!/bin/sh\nexit 0\n"))
+			packageRoot := filepath.Dir(filepath.Dir(capability.executablePath))
+			if err := os.WriteFile(filepath.Join(packageRoot, "package.json"), []byte(test.manifest), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := capability.revalidate(executablePath); err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("revalidate identity drift error = %v, want %q", err, test.want)
+			}
+		})
+	}
+
+	t.Run("oversized manifest", func(t *testing.T) {
+		executablePath, capability := newKimiTestCapability(t, []byte("#!/bin/sh\nexit 0\n"))
+		packageRoot := filepath.Dir(filepath.Dir(capability.executablePath))
+		if err := os.WriteFile(filepath.Join(packageRoot, "package.json"), []byte(strings.Repeat(" ", int(kimiSRTManifestMaxBytes+1))), 0o600); err != nil {
+			t.Fatal(err)
 		}
+		if _, err := capability.revalidate(executablePath); err == nil || !strings.Contains(err.Error(), "exceeds") {
+			t.Fatalf("revalidate oversized manifest error = %v", err)
+		}
+	})
+
+	t.Run("executable content", func(t *testing.T) {
+		executablePath, capability := newKimiTestCapability(t, []byte("#!/bin/sh\nexit 0\n"))
+		if err := os.WriteFile(capability.executablePath, []byte("#!/bin/sh\nexit 7\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := capability.revalidate(executablePath); err == nil || !strings.Contains(err.Error(), "content") {
+			t.Fatalf("revalidate executable drift error = %v", err)
+		}
+	})
+}
+
+func TestKimiSRTRevalidatesExecutableBeforeLauncher(t *testing.T) {
+	home := canonicalKimiTestDir(t)
+	executablePath, capability := newKimiTestCapability(t, []byte("#!/bin/sh\nexit 0\n"))
+	policy, err := NewKimiSRTRuntimePolicy(capability, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	launcher := &kimiTestExternalCaptureLauncher{captureRuntimeProcessLauncher: &captureRuntimeProcessLauncher{process: &captureRuntimeProcess{}}}
+	selection, err := SelectRuntimeProcessLauncher(launcher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend, err := New("kimi", Config{
+		ExecutablePath:         executablePath,
+		CLIVersion:             "0.29.2",
+		Env:                    map[string]string{kimiSRTStateEnv: home},
+		RuntimeProcessLauncher: selection,
+		KimiSRTRuntimePolicy:   policy,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(capability.executablePath, []byte("#!/bin/sh\nexit 9\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := backend.Execute(context.Background(), "must not launch", ExecOptions{}); err == nil || !strings.Contains(err.Error(), "content") {
+		t.Fatalf("Execute() error = %v, want executable drift rejection", err)
+	}
+	if got := len(launcher.specsSnapshot()); got != 0 {
+		t.Fatalf("launcher Prepare calls = %d, want 0", got)
+	}
+}
+
+func TestKimiSRTInitializeCapabilities(t *testing.T) {
+	_, capability := newKimiTestCapability(t, []byte("#!/bin/sh\nexit 0\n"))
+	policy, err := NewKimiSRTRuntimePolicy(capability, canonicalKimiTestDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name          string
+		initialize    string
+		requireResume bool
+		want          string
+	}{
+		{name: "empty capabilities", initialize: `{"protocolVersion":1,"agentInfo":{"name":"Kimi Code CLI","version":"0.29.2"},"agentCapabilities":{}}`, want: "loadSession"},
+		{name: "load false", initialize: `{"protocolVersion":1,"agentInfo":{"name":"Kimi Code CLI","version":"0.29.2"},"agentCapabilities":{"loadSession":false}}`, want: "loadSession"},
+		{name: "prerelease", initialize: `{"protocolVersion":1,"agentInfo":{"name":"Kimi Code CLI","version":"0.29.2-rc.1"},"agentCapabilities":{"loadSession":true}}`, want: "want exact"},
+		{name: "resume missing", initialize: `{"protocolVersion":1,"agentInfo":{"name":"Kimi Code CLI","version":"0.29.2"},"agentCapabilities":{"loadSession":true}}`, requireResume: true, want: "sessionCapabilities.resume"},
+		{name: "resume wrong type", initialize: `{"protocolVersion":1,"agentInfo":{"name":"Kimi Code CLI","version":"0.29.2"},"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":true}}}`, requireResume: true, want: "sessionCapabilities.resume"},
+		{name: "fresh does not require unused optional methods", initialize: `{"protocolVersion":1,"agentInfo":{"name":"Kimi Code CLI","version":"0.29.2"},"agentCapabilities":{"loadSession":true}}`},
+		{name: "resume supported", initialize: `{"protocolVersion":1,"agentInfo":{"name":"Kimi Code CLI","version":"0.29.2"},"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{}}}}`, requireResume: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			err := policy.verifyInitialize(json.RawMessage(test.initialize), test.requireResume)
+			if test.want == "" && err != nil {
+				t.Fatal(err)
+			}
+			if test.want != "" && (err == nil || !strings.Contains(err.Error(), test.want)) {
+				t.Fatalf("verifyInitialize() error = %v, want %q", err, test.want)
+			}
+		})
 	}
 }
 
@@ -191,17 +335,18 @@ func TestKimi029PermissionSelectorRecognizesOnlyPinnedShape(t *testing.T) {
 
 func TestKimiSRTRejectsCustomArgsBeforePreparingProcess(t *testing.T) {
 	home := canonicalKimiTestDir(t)
-	policy, err := NewKimiSRTRuntimePolicy("0.29.2", home)
+	executablePath, capability := newKimiTestCapability(t, []byte("#!/bin/sh\nexit 0\n"))
+	policy, err := NewKimiSRTRuntimePolicy(capability, home)
 	if err != nil {
 		t.Fatal(err)
 	}
-	launcher := &captureRuntimeProcessLauncher{prepareErr: errors.New("must not prepare")}
+	launcher := &kimiTestExternalCaptureLauncher{captureRuntimeProcessLauncher: &captureRuntimeProcessLauncher{prepareErr: errors.New("must not prepare")}}
 	selection, err := SelectRuntimeProcessLauncher(launcher)
 	if err != nil {
 		t.Fatal(err)
 	}
 	backend, err := New("kimi", Config{
-		ExecutablePath:         filepath.Join(t.TempDir(), "missing-kimi"),
+		ExecutablePath:         executablePath,
 		CLIVersion:             "0.29.2",
 		Env:                    map[string]string{kimiSRTStateEnv: home},
 		Logger:                 slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -222,8 +367,7 @@ func TestKimiSRTRejectsCustomArgsBeforePreparingProcess(t *testing.T) {
 
 func TestKimiSRTInitializeMismatchFailsBeforeSession(t *testing.T) {
 	home := canonicalKimiTestDir(t)
-	fakePath := filepath.Join(t.TempDir(), "kimi")
-	writeTestExecutable(t, fakePath, []byte(`#!/bin/sh
+	fakePath, capability := newKimiTestCapability(t, []byte(`#!/bin/sh
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
   case "$line" in
@@ -237,7 +381,7 @@ while IFS= read -r line; do
 done
 `))
 	unexpected := filepath.Join(t.TempDir(), "unexpected.jsonl")
-	policy, err := NewKimiSRTRuntimePolicy("0.29.2", home)
+	policy, err := NewKimiSRTRuntimePolicy(capability, home)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -286,6 +430,22 @@ type kimiTestDelegatingLauncher struct {
 	specs []RuntimeProcessSpec
 }
 
+func (l *kimiTestDelegatingLauncher) IsExternalSandboxRuntimeProcessLauncher() bool { return true }
+
+type kimiFalseExternalLauncher struct {
+	*captureRuntimeProcessLauncher
+}
+
+func (l *kimiFalseExternalLauncher) IsExternalSandboxRuntimeProcessLauncher() bool { return false }
+
+type kimiTestExternalCaptureLauncher struct {
+	*captureRuntimeProcessLauncher
+}
+
+func (l *kimiTestExternalCaptureLauncher) IsExternalSandboxRuntimeProcessLauncher() bool {
+	return true
+}
+
 func canonicalKimiTestDir(t *testing.T) string {
 	t.Helper()
 	path, err := filepath.EvalSymlinks(t.TempDir())
@@ -297,6 +457,35 @@ func canonicalKimiTestDir(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return path
+}
+
+func newKimiTestCapability(t *testing.T, executable []byte) (string, KimiSRTCapability) {
+	t.Helper()
+	root := t.TempDir()
+	packageRoot := filepath.Join(root, "node_modules", "@moonshot-ai", "kimi-code")
+	distDir := filepath.Join(packageRoot, "dist")
+	if err := os.MkdirAll(distDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	manifest := []byte(`{"name":"@moonshot-ai/kimi-code","version":"0.29.2","bin":{"kimi":"dist/main.mjs"}}`)
+	if err := os.WriteFile(filepath.Join(packageRoot, "package.json"), manifest, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	entrypoint := filepath.Join(distDir, "main.mjs")
+	writeTestExecutable(t, entrypoint, executable)
+	binDir := filepath.Join(root, "bin")
+	if err := os.Mkdir(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	executablePath := filepath.Join(binDir, "kimi")
+	if err := os.Symlink(entrypoint, executablePath); err != nil {
+		t.Fatal(err)
+	}
+	capability, err := probeKimiSRTCapability(executablePath, sha256.Sum256(executable), int64(len(executable)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return executablePath, capability
 }
 
 func (l *kimiTestDelegatingLauncher) Prepare(ctx context.Context, spec RuntimeProcessSpec) (RuntimeProcess, error) {

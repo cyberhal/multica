@@ -2,21 +2,17 @@ package execenv
 
 import (
 	"fmt"
-	"regexp"
-	"strconv"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/multica-ai/multica/server/pkg/sandbox"
 )
 
 const (
-	kimiCodeStateEnv       = "KIMI_CODE_HOME"
-	kimiCodeSupportedMajor = 0
-	kimiCodeSupportedMinor = 29
-	kimiCodeSupportedPatch = 2
+	kimiCodeStateEnv         = "KIMI_CODE_HOME"
+	kimiCodeSupportedVersion = "0.29.2"
 )
-
-var kimiCodeVersionPattern = regexp.MustCompile(`v?(\d+)\.(\d+)\.(\d+)`)
 
 // KimiTaskState is the daemon-owned state projection for the supported Kimi
 // Code generation. Home is issue-persistent when TaskPaths provides an issue
@@ -70,7 +66,7 @@ func PrepareKimiTaskState(input KimiTaskStateInput) (KimiTaskState, error) {
 			optional:            true,
 		},
 	}}
-	if err := seedRuntimeState(input.SharedHome, home, manifest); err != nil {
+	if err := seedKimiRuntimeStateIfPresent(input.SharedHome, home, manifest); err != nil {
 		return KimiTaskState{}, fmt.Errorf("prepare Kimi Code 0.29.2 state: %w", err)
 	}
 
@@ -81,15 +77,35 @@ func PrepareKimiTaskState(input KimiTaskStateInput) (KimiTaskState, error) {
 }
 
 func validateKimiCodeStateVersion(raw string) error {
-	match := kimiCodeVersionPattern.FindStringSubmatch(strings.TrimSpace(raw))
-	if match == nil {
-		return fmt.Errorf("Kimi Code SRT requires version 0.29.2, got %q", raw)
-	}
-	major, _ := strconv.Atoi(match[1])
-	minor, _ := strconv.Atoi(match[2])
-	patch, _ := strconv.Atoi(match[3])
-	if major != kimiCodeSupportedMajor || minor != kimiCodeSupportedMinor || patch != kimiCodeSupportedPatch {
-		return fmt.Errorf("Kimi Code SRT supports version 0.29.2, got %q", raw)
+	if raw != kimiCodeSupportedVersion {
+		return fmt.Errorf("Kimi Code SRT requires exact version %s, got %q", kimiCodeSupportedVersion, raw)
 	}
 	return nil
+}
+
+// seedKimiRuntimeStateIfPresent permits a clean first run when the daemon's
+// shared Kimi home has never been created. Any configured source that does
+// exist still goes through the common fail-closed ownership, symlink, type and
+// bounded-copy validation.
+func seedKimiRuntimeStateIfPresent(sharedHome, destinationHome string, manifest stateSeedManifest) error {
+	if strings.TrimSpace(sharedHome) == "" {
+		return nil
+	}
+	if !filepath.IsAbs(sharedHome) {
+		return fmt.Errorf("Kimi Code shared home must be absolute when configured")
+	}
+	info, err := os.Lstat(filepath.Clean(sharedHome))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("inspect Kimi Code shared home: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("Kimi Code shared home must not be a symlink")
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("Kimi Code shared home is not a directory")
+	}
+	return seedRuntimeState(sharedHome, destinationHome, manifest)
 }

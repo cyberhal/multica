@@ -15,14 +15,13 @@ import (
 
 func TestKimiSRTFakeACPStatePermissionChildAndResume(t *testing.T) {
 	home := canonicalKimiTestDir(t)
-	fakePath := filepath.Join(t.TempDir(), "kimi")
-	writeTestExecutable(t, fakePath, []byte(fakeKimi029SRTScript()))
+	fakePath, capability := newKimiTestCapability(t, []byte(fakeKimi029SRTScript()))
 	permissionRecord := filepath.Join(t.TempDir(), "permission.jsonl")
 	methodRecord := filepath.Join(t.TempDir(), "methods.txt")
 	resumeRecord := filepath.Join(t.TempDir(), "resume-state.txt")
 	sentinel := filepath.Join(t.TempDir(), "grandchild.txt")
 
-	policy, err := NewKimiSRTRuntimePolicy("0.29.2", home)
+	policy, err := NewKimiSRTRuntimePolicy(capability, home)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,10 +102,9 @@ func TestKimiSRTFakeACPStatePermissionChildAndResume(t *testing.T) {
 
 func TestKimiSRTUnknownPermissionFailsWithoutHanging(t *testing.T) {
 	home := canonicalKimiTestDir(t)
-	fakePath := filepath.Join(t.TempDir(), "kimi")
-	writeTestExecutable(t, fakePath, []byte(fakeKimi029SRTScript()))
+	fakePath, capability := newKimiTestCapability(t, []byte(fakeKimi029SRTScript()))
 	permissionRecord := filepath.Join(t.TempDir(), "permission.jsonl")
-	policy, err := NewKimiSRTRuntimePolicy("0.29.2", home)
+	policy, err := NewKimiSRTRuntimePolicy(capability, home)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +195,7 @@ while IFS= read -r line; do
   case "$line" in
     *'"method":"initialize"'*)
       printf '%s\n' 'initialize' >> "$KIMI_METHOD_RECORD"
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"agentInfo":{"name":"Kimi Code CLI","version":"0.29.2"}}}\n' "$id"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"list":{},"resume":{}}},"agentInfo":{"name":"Kimi Code CLI","version":"0.29.2"}}}\n' "$id"
       ;;
     *'"method":"session/new"'*)
       printf '%s\n' 'session/new' >> "$KIMI_METHOD_RECORD"
