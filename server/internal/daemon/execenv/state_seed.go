@@ -56,7 +56,7 @@ func seedRuntimeState(sourceRoot, destinationRoot string, manifest stateSeedMani
 	if err != nil {
 		return err
 	}
-	destination, err := canonicalOwnedDirectory("state seed destination root", destinationRoot)
+	destination, destinationIdentity, err := canonicalOwnedStateSeedDirectory("state seed destination root", destinationRoot)
 	if err != nil {
 		return err
 	}
@@ -70,15 +70,39 @@ func seedRuntimeState(sourceRoot, destinationRoot string, manifest stateSeedMani
 	if err := validateStateSeedManifest(manifest); err != nil {
 		return err
 	}
+	destinationHandle, err := openStateSeedDestination(destination, destinationIdentity)
+	if err != nil {
+		return err
+	}
+	defer destinationHandle.Close()
 
 	budget := &stateSeedBudget{}
 	destinationBudget := &stateSeedBudget{}
 	for index, entry := range manifest.entries {
-		if err := seedRuntimeStateEntry(source, destination, entry, budget, destinationBudget); err != nil {
+		if err := seedRuntimeStateEntry(source, destinationHandle, entry, budget, destinationBudget); err != nil {
 			return fmt.Errorf("state seed entry %d: %w", index, err)
 		}
 	}
 	return nil
+}
+
+func canonicalOwnedStateSeedDirectory(label, path string) (string, os.FileInfo, error) {
+	before, err := os.Lstat(filepath.Clean(path))
+	if err != nil {
+		return "", nil, fmt.Errorf("stat sandbox %s: %w", label, err)
+	}
+	canonical, err := canonicalOwnedDirectory(label, path)
+	if err != nil {
+		return "", nil, err
+	}
+	after, err := os.Stat(canonical)
+	if err != nil {
+		return "", nil, fmt.Errorf("restat sandbox %s: %w", label, err)
+	}
+	if !os.SameFile(before, after) {
+		return "", nil, fmt.Errorf("sandbox %s changed during canonicalization", label)
+	}
+	return canonical, before, nil
 }
 
 func validateStateSeedManifest(manifest stateSeedManifest) error {
@@ -114,7 +138,7 @@ func validateStateSeedManifest(manifest stateSeedManifest) error {
 	return nil
 }
 
-func seedRuntimeStateEntry(sourceRoot, destinationRoot string, entry stateSeedEntry, budget, destinationBudget *stateSeedBudget) error {
+func seedRuntimeStateEntry(sourceRoot string, destination *stateSeedDestination, entry stateSeedEntry, budget, destinationBudget *stateSeedBudget) error {
 	if err := validateStateSeedAncestors(sourceRoot, entry.sourceRelative, false); err != nil {
 		if entry.optional && os.IsNotExist(err) {
 			return nil
@@ -139,61 +163,7 @@ func seedRuntimeStateEntry(sourceRoot, destinationRoot string, entry stateSeedEn
 		return fmt.Errorf("source %q is not a directory", sourcePath)
 	}
 
-	destinationPath := filepath.Join(destinationRoot, entry.destinationRelative)
-	if err := ensureStateSeedDestinationParents(destinationRoot, entry.destinationRelative); err != nil {
-		return err
-	}
-	if destinationInfo, statErr := os.Lstat(destinationPath); statErr == nil {
-		if err := validateStateSeedDestinationNode(destinationPath, destinationInfo, 0, destinationBudget); err != nil {
-			return err
-		}
-		if entry.kind == stateSeedFile && !destinationInfo.Mode().IsRegular() {
-			return fmt.Errorf("state seed destination %q is not a regular file", destinationPath)
-		}
-		if entry.kind == stateSeedDirectory && !destinationInfo.IsDir() {
-			return fmt.Errorf("state seed destination %q is not a directory", destinationPath)
-		}
-		if entry.behavior == stateSeedWritableIfMissing {
-			return nil
-		}
-	} else if !os.IsNotExist(statErr) {
-		return fmt.Errorf("stat destination: %w", statErr)
-	}
-
-	stageRoot, err := os.MkdirTemp(destinationRoot, ".multica-state-seed-")
-	if err != nil {
-		return fmt.Errorf("create state seed staging directory: %w", err)
-	}
-	defer os.RemoveAll(stageRoot)
-	if err := os.Chmod(stageRoot, 0o700); err != nil {
-		return fmt.Errorf("secure state seed staging directory: %w", err)
-	}
-	staged := filepath.Join(stageRoot, "entry")
-	readOnly := entry.behavior == stateSeedReadOnlyReplace
-	if err := copyStateSeedSource(sourceRoot, entry.sourceRelative, staged, entry.kind, budget); err != nil {
-		return err
-	}
-	if _, err := os.Lstat(destinationPath); err == nil {
-		if err := makeStateSeedTreeWritable(destinationPath); err != nil {
-			return fmt.Errorf("prepare state seed destination for replacement: %w", err)
-		}
-		if err := os.RemoveAll(destinationPath); err != nil {
-			return fmt.Errorf("replace state seed destination: %w", err)
-		}
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("stat state seed destination before publish: %w", err)
-	}
-	if err := os.Rename(staged, destinationPath); err != nil {
-		return fmt.Errorf("publish state seed destination: %w", err)
-	}
-	if readOnly {
-		if err := setStateSeedTreeReadOnly(destinationPath); err != nil {
-			_ = makeStateSeedTreeWritable(destinationPath)
-			_ = os.RemoveAll(destinationPath)
-			return err
-		}
-	}
-	return nil
+	return destination.seed(sourceRoot, entry, budget, destinationBudget)
 }
 
 func cleanStateSeedRelativePath(path string) (string, error) {
@@ -262,6 +232,13 @@ func validateStateSeedDestinationNode(path string, info os.FileInfo, depth int, 
 		return fmt.Errorf("state seed destination file count exceeds %d", maxStateSeedFiles)
 	}
 	if info.Mode().IsRegular() {
+		if info.Size() > maxStateSeedFileBytes {
+			return fmt.Errorf("state seed destination exceeds file byte limit %d", maxStateSeedFileBytes)
+		}
+		budget.bytes += info.Size()
+		if budget.bytes > maxStateSeedTotalBytes {
+			return fmt.Errorf("state seed destinations exceed total byte limit %d", maxStateSeedTotalBytes)
+		}
 		return nil
 	}
 	if !info.IsDir() {
@@ -320,6 +297,9 @@ func makeStateSeedTreeWritable(path string) error {
 	}
 	if err != nil {
 		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("state seed destination %q is a symlink", path)
 	}
 	if info.IsDir() {
 		if err := os.Chmod(path, 0o700); err != nil {

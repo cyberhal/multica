@@ -5194,9 +5194,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		if err != nil {
 			return TaskResult{}, fmt.Errorf("configure Codex permission-profile task environment: %w", err)
 		}
-		for key, value := range managedTaskEnv {
-			agentEnv[key] = value
-		}
+		layerManagedTaskEnvironment(agentEnv, managedTaskEnv)
 		includeOnly := execenv.CodexShellEnvAllowlist(os.Environ(), agentEnv, codexShellAuthorizedCustomEnvNames(agentCustomEnv))
 		materialized, err := d.materializeCodexPermissionProfileConfig(prepareCtx, execenv.CodexPermissionProfileConfigInput{
 			SharedConfigPath:            execenv.SharedCodexConfigPath(),
@@ -6621,11 +6619,8 @@ func isBlockedEnvKey(key string) bool {
 	if strings.HasPrefix(upper, "MULTICA_") {
 		return true
 	}
-	if execenv.IsManagedTaskEnvironmentKey(key) {
-		return true
-	}
 	switch upper {
-	case "PATH", "USER", "SHELL", "TERM", "CODEX_HOME", "CURSOR_DATA_DIR", execenv.CursorMcpAuthSourceEnv, "OPENCLAW_CONFIG_PATH", "OPENCLAW_INCLUDE_ROOTS":
+	case "HOME", "PATH", "USER", "SHELL", "TERM", "TMPDIR", "TMP", "TEMP", "CODEX_HOME", "CURSOR_DATA_DIR", execenv.CursorMcpAuthSourceEnv, "OPENCLAW_CONFIG_PATH", "OPENCLAW_INCLUDE_ROOTS":
 		return true
 	}
 	return false
@@ -6685,6 +6680,18 @@ func layerCustomEnvAndHermesHome(agentEnv, customEnv map[string]string, overlayH
 	}
 	if overlayHome != "" {
 		agentEnv["HERMES_HOME"] = overlayHome
+	}
+}
+
+// layerManagedTaskEnvironment is deliberately a later, policy-selected layer:
+// legacy launches retain their historical custom XDG/npm/runtime temp values,
+// while a named or SRT-managed policy owns exactly the environment keys it
+// materialized for the task.
+func layerManagedTaskEnvironment(agentEnv, managedEnv map[string]string) {
+	for key, value := range managedEnv {
+		if execenv.IsManagedTaskEnvironmentKey(key) {
+			agentEnv[key] = value
+		}
 	}
 }
 

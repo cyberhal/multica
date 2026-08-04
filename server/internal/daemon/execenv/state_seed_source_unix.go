@@ -13,8 +13,12 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func copyStateSeedSource(sourceRoot, relative, destination string, kind stateSeedKind, budget *stateSeedBudget) error {
-	rootFD, err := openStateSeedAbsoluteDirectory(sourceRoot)
+// copyStateSeedSourceAt copies a manifest-selected source into a name beneath
+// an already-pinned destination directory. Both sides are traversed without
+// following symlinks; no destination mutation is addressed by an absolute
+// pathname.
+func copyStateSeedSourceAt(sourceRoot, relative string, destinationParentFD int, destinationName string, kind stateSeedKind, budget *stateSeedBudget) error {
+	rootFD, err := openStateSeedAbsoluteDirectory(sourceRoot, "source root")
 	if err != nil {
 		return err
 	}
@@ -24,8 +28,11 @@ func copyStateSeedSource(sourceRoot, relative, destination string, kind stateSee
 	components := strings.Split(filepath.Clean(relative), string(filepath.Separator))
 	for index, component := range components {
 		wantDirectory := index < len(components)-1
-		childFD, err := openStateSeedChild(currentFD, component, wantDirectory, true)
+		childFD, _, err := openStateSeedChild(currentFD, component, wantDirectory, true, "source")
 		if err != nil {
+			if currentFD != rootFD {
+				_ = unix.Close(currentFD)
+			}
 			return err
 		}
 		if currentFD != rootFD {
@@ -36,24 +43,24 @@ func copyStateSeedSource(sourceRoot, relative, destination string, kind stateSee
 	if currentFD == rootFD {
 		return errors.New("state seed source relative path resolves to its root")
 	}
-	return copyStateSeedFD(currentFD, destination, kind, 0, budget)
+	return copyStateSeedFDAt(currentFD, destinationParentFD, destinationName, kind, 0, budget)
 }
 
-func openStateSeedAbsoluteDirectory(path string) (int, error) {
+func openStateSeedAbsoluteDirectory(path, label string) (int, error) {
 	clean := filepath.Clean(path)
 	if !filepath.IsAbs(clean) {
-		return -1, errors.New("state seed source root must be absolute")
+		return -1, fmt.Errorf("state seed %s must be absolute", label)
 	}
 	fd, err := unix.Open(string(filepath.Separator), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return -1, fmt.Errorf("open filesystem root for state seed: %w", err)
+		return -1, fmt.Errorf("open filesystem root for state seed %s: %w", label, err)
 	}
 	components := strings.Split(strings.TrimPrefix(clean, string(filepath.Separator)), string(filepath.Separator))
 	for _, component := range components {
 		if component == "" {
 			continue
 		}
-		next, err := openStateSeedChild(fd, component, true, false)
+		next, _, err := openStateSeedChild(fd, component, true, false, label)
 		if err != nil {
 			_ = unix.Close(fd)
 			return -1, err
@@ -64,22 +71,22 @@ func openStateSeedAbsoluteDirectory(path string) (int, error) {
 	var rootStat unix.Stat_t
 	if err := unix.Fstat(fd, &rootStat); err != nil {
 		_ = unix.Close(fd)
-		return -1, fmt.Errorf("inspect opened state seed source root: %w", err)
+		return -1, fmt.Errorf("inspect opened state seed %s: %w", label, err)
 	}
 	if rootStat.Uid != uint32(os.Geteuid()) {
 		_ = unix.Close(fd)
-		return -1, fmt.Errorf("state seed source root owner uid %d does not match daemon uid %d", rootStat.Uid, os.Geteuid())
+		return -1, fmt.Errorf("state seed %s owner uid %d does not match daemon uid %d", label, rootStat.Uid, os.Geteuid())
 	}
 	return fd, nil
 }
 
-func openStateSeedChild(parentFD int, name string, requireDirectory, requireOwner bool) (int, error) {
+func openStateSeedChild(parentFD int, name string, requireDirectory, requireOwner bool, label string) (int, unix.Stat_t, error) {
 	var before unix.Stat_t
 	if err := unix.Fstatat(parentFD, name, &before, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		return -1, fmt.Errorf("inspect state seed source child %q: %w", name, err)
+		return -1, unix.Stat_t{}, fmt.Errorf("inspect state seed %s child %q: %w", label, name, err)
 	}
 	if before.Mode&unix.S_IFMT == unix.S_IFLNK {
-		return -1, fmt.Errorf("state seed source child %q is a symlink", name)
+		return -1, unix.Stat_t{}, fmt.Errorf("state seed %s child %q is a symlink", label, name)
 	}
 	flags := unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK
 	if requireDirectory {
@@ -88,36 +95,40 @@ func openStateSeedChild(parentFD int, name string, requireDirectory, requireOwne
 	fd, err := unix.Openat(parentFD, name, flags, 0)
 	if err != nil {
 		if errors.Is(err, unix.ELOOP) {
-			return -1, fmt.Errorf("state seed source child %q is a symlink", name)
+			return -1, unix.Stat_t{}, fmt.Errorf("state seed %s child %q is a symlink", label, name)
 		}
-		return -1, fmt.Errorf("open state seed source child %q: %w", name, err)
+		return -1, unix.Stat_t{}, fmt.Errorf("open state seed %s child %q: %w", label, name, err)
 	}
 	var opened unix.Stat_t
 	if err := unix.Fstat(fd, &opened); err != nil {
 		_ = unix.Close(fd)
-		return -1, fmt.Errorf("inspect opened state seed source child %q: %w", name, err)
+		return -1, unix.Stat_t{}, fmt.Errorf("inspect opened state seed %s child %q: %w", label, name, err)
 	}
-	if before.Dev != opened.Dev || before.Ino != opened.Ino {
+	if !sameStateSeedNode(before, opened) {
 		_ = unix.Close(fd)
-		return -1, fmt.Errorf("state seed source child %q changed while opening", name)
+		return -1, unix.Stat_t{}, fmt.Errorf("state seed %s child %q changed while opening", label, name)
 	}
 	if requireOwner && opened.Uid != uint32(os.Geteuid()) {
 		_ = unix.Close(fd)
-		return -1, fmt.Errorf("state seed source child %q owner uid %d does not match daemon uid %d", name, opened.Uid, os.Geteuid())
+		return -1, unix.Stat_t{}, fmt.Errorf("state seed %s child %q owner uid %d does not match daemon uid %d", label, name, opened.Uid, os.Geteuid())
 	}
-	return fd, nil
+	return fd, opened, nil
 }
 
-func copyStateSeedFD(fd int, destination string, kind stateSeedKind, depth int, budget *stateSeedBudget) error {
-	file := os.NewFile(uintptr(fd), "state-seed-source")
+func copyStateSeedFDAt(sourceFD, destinationParentFD int, destinationName string, kind stateSeedKind, depth int, budget *stateSeedBudget) error {
+	if depth > maxStateSeedDepth {
+		_ = unix.Close(sourceFD)
+		return fmt.Errorf("state seed tree depth exceeds %d", maxStateSeedDepth)
+	}
+	file := os.NewFile(uintptr(sourceFD), "state-seed-source")
 	if file == nil {
-		_ = unix.Close(fd)
+		_ = unix.Close(sourceFD)
 		return errors.New("wrap state seed source descriptor")
 	}
 	defer file.Close()
 
 	var stat unix.Stat_t
-	if err := unix.Fstat(fd, &stat); err != nil {
+	if err := unix.Fstat(sourceFD, &stat); err != nil {
 		return fmt.Errorf("inspect state seed source descriptor: %w", err)
 	}
 	if stat.Uid != uint32(os.Geteuid()) {
@@ -132,27 +143,32 @@ func copyStateSeedFD(fd int, destination string, kind stateSeedKind, depth int, 
 		if kind == stateSeedFile {
 			return errors.New("state seed source is not a regular file")
 		}
-		if depth > maxStateSeedDepth {
-			return fmt.Errorf("state seed tree depth exceeds %d", maxStateSeedDepth)
-		}
-		if err := os.Mkdir(destination, 0o700); err != nil {
+		if err := unix.Mkdirat(destinationParentFD, destinationName, 0o700); err != nil {
 			return fmt.Errorf("create state seed directory: %w", err)
 		}
+		destinationFD, _, err := openStateSeedChild(destinationParentFD, destinationName, true, true, "staging destination")
+		if err != nil {
+			return err
+		}
+		defer unix.Close(destinationFD)
 		entries, err := file.ReadDir(-1)
 		if err != nil {
 			return fmt.Errorf("read state seed directory: %w", err)
 		}
 		for _, entry := range entries {
-			childFD, err := openStateSeedChild(fd, entry.Name(), false, true)
+			childFD, _, err := openStateSeedChild(sourceFD, entry.Name(), false, true, "source")
 			if err != nil {
 				return err
 			}
-			if err := copyStateSeedFD(childFD, filepath.Join(destination, entry.Name()), 0, depth+1, budget); err != nil {
+			if err := copyStateSeedFDAt(childFD, destinationFD, entry.Name(), 0, depth+1, budget); err != nil {
 				return err
 			}
 		}
 		return nil
 	case unix.S_IFREG:
+		if kind == stateSeedDirectory {
+			return errors.New("state seed source is not a directory")
+		}
 		if stat.Size > maxStateSeedFileBytes {
 			return fmt.Errorf("state seed source exceeds file byte limit %d", maxStateSeedFileBytes)
 		}
@@ -160,9 +176,14 @@ func copyStateSeedFD(fd int, destination string, kind stateSeedKind, depth int, 
 		if budget.bytes > maxStateSeedTotalBytes {
 			return fmt.Errorf("state seed sources exceed total byte limit %d", maxStateSeedTotalBytes)
 		}
-		destinationFile, err := os.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		destinationFD, err := unix.Openat(destinationParentFD, destinationName, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
 		if err != nil {
 			return fmt.Errorf("create state seed file: %w", err)
+		}
+		destinationFile := os.NewFile(uintptr(destinationFD), "state-seed-destination")
+		if destinationFile == nil {
+			_ = unix.Close(destinationFD)
+			return errors.New("wrap state seed destination descriptor")
 		}
 		written, copyErr := io.Copy(destinationFile, io.LimitReader(file, maxStateSeedFileBytes+1))
 		closeErr := destinationFile.Close()
@@ -179,4 +200,8 @@ func copyStateSeedFD(fd int, destination string, kind stateSeedKind, depth int, 
 	default:
 		return errors.New("state seed source is neither a regular file nor directory")
 	}
+}
+
+func sameStateSeedNode(left, right unix.Stat_t) bool {
+	return left.Dev == right.Dev && left.Ino == right.Ino
 }

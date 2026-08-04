@@ -1,6 +1,7 @@
 package execenv
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -171,6 +172,143 @@ func TestSeedRuntimeStateRejectsUnboundedOrEscapingInputs(t *testing.T) {
 		}
 		manifest := stateSeedManifest{}
 		if err := seedRuntimeState(source, destination, manifest); err == nil || !strings.Contains(err.Error(), "overlap") {
+			t.Fatalf("seedRuntimeState() error = %v", err)
+		}
+	})
+}
+
+func TestSeedRuntimeStateTightensAndBoundsExistingWritableDestinations(t *testing.T) {
+	t.Run("tightens existing file and directory modes", func(t *testing.T) {
+		source := t.TempDir()
+		destination := t.TempDir()
+		if err := os.WriteFile(filepath.Join(source, "file"), []byte("source"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(filepath.Join(source, "directory"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(destination, "file"), []byte("existing"), 0o666); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(filepath.Join(destination, "directory"), 0o777); err != nil {
+			t.Fatal(err)
+		}
+		child := filepath.Join(destination, "directory", "child")
+		if err := os.WriteFile(child, []byte("existing-child"), 0o666); err != nil {
+			t.Fatal(err)
+		}
+		manifest := stateSeedManifest{entries: []stateSeedEntry{
+			{sourceRelative: "file", destinationRelative: "file", kind: stateSeedFile, behavior: stateSeedWritableIfMissing},
+			{sourceRelative: "directory", destinationRelative: "directory", kind: stateSeedDirectory, behavior: stateSeedWritableIfMissing},
+		}}
+		if err := seedRuntimeState(source, destination, manifest); err != nil {
+			t.Fatal(err)
+		}
+		assertFileContents(t, filepath.Join(destination, "file"), "existing")
+		assertFileContents(t, child, "existing-child")
+		for _, path := range []string{filepath.Join(destination, "file"), child} {
+			if got := fileMode(t, path); got != 0o600 {
+				t.Fatalf("mode(%s) = %#o, want 0600", path, got)
+			}
+		}
+		if got := fileMode(t, filepath.Join(destination, "directory")); got != 0o700 {
+			t.Fatalf("directory mode = %#o, want 0700", got)
+		}
+	})
+
+	t.Run("rejects existing per-file byte overflow", func(t *testing.T) {
+		source := t.TempDir()
+		destination := t.TempDir()
+		if err := os.WriteFile(filepath.Join(source, "file"), []byte("source"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		file, err := os.Create(filepath.Join(destination, "file"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := file.Truncate(maxStateSeedFileBytes + 1); err != nil {
+			t.Fatal(err)
+		}
+		if err := file.Close(); err != nil {
+			t.Fatal(err)
+		}
+		manifest := stateSeedManifest{entries: []stateSeedEntry{{sourceRelative: "file", destinationRelative: "file", kind: stateSeedFile, behavior: stateSeedWritableIfMissing}}}
+		if err := seedRuntimeState(source, destination, manifest); err == nil || !strings.Contains(err.Error(), "file byte limit") {
+			t.Fatalf("seedRuntimeState() error = %v", err)
+		}
+	})
+
+	t.Run("rejects existing total byte overflow", func(t *testing.T) {
+		source := t.TempDir()
+		destination := t.TempDir()
+		if err := os.Mkdir(filepath.Join(source, "directory"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		existing := filepath.Join(destination, "directory")
+		if err := os.Mkdir(existing, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for index := 0; index < 5; index++ {
+			file, err := os.Create(filepath.Join(existing, fmt.Sprintf("file-%d", index)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := file.Truncate(maxStateSeedFileBytes); err != nil {
+				t.Fatal(err)
+			}
+			if err := file.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		manifest := stateSeedManifest{entries: []stateSeedEntry{{sourceRelative: "directory", destinationRelative: "directory", kind: stateSeedDirectory, behavior: stateSeedWritableIfMissing}}}
+		if err := seedRuntimeState(source, destination, manifest); err == nil || !strings.Contains(err.Error(), "total byte limit") {
+			t.Fatalf("seedRuntimeState() error = %v", err)
+		}
+	})
+}
+
+func TestSeedRuntimeStateDepthLimitIncludesRegularLeaves(t *testing.T) {
+	makeDeepTree := func(t *testing.T, root string) {
+		t.Helper()
+		current := root
+		for depth := 0; depth < maxStateSeedDepth; depth++ {
+			current = filepath.Join(current, fmt.Sprintf("d-%02d", depth))
+			if err := os.Mkdir(current, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(current, "leaf"), []byte("too-deep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("source leaf", func(t *testing.T) {
+		source := t.TempDir()
+		destination := t.TempDir()
+		root := filepath.Join(source, "directory")
+		if err := os.Mkdir(root, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		makeDeepTree(t, root)
+		manifest := stateSeedManifest{entries: []stateSeedEntry{{sourceRelative: "directory", destinationRelative: "directory", kind: stateSeedDirectory, behavior: stateSeedWritableReplace}}}
+		if err := seedRuntimeState(source, destination, manifest); err == nil || !strings.Contains(err.Error(), "tree depth") {
+			t.Fatalf("seedRuntimeState() error = %v", err)
+		}
+	})
+
+	t.Run("existing destination leaf", func(t *testing.T) {
+		source := t.TempDir()
+		destination := t.TempDir()
+		if err := os.Mkdir(filepath.Join(source, "directory"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		root := filepath.Join(destination, "directory")
+		if err := os.Mkdir(root, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		makeDeepTree(t, root)
+		manifest := stateSeedManifest{entries: []stateSeedEntry{{sourceRelative: "directory", destinationRelative: "directory", kind: stateSeedDirectory, behavior: stateSeedWritableIfMissing}}}
+		if err := seedRuntimeState(source, destination, manifest); err == nil || !strings.Contains(err.Error(), "destination depth") {
 			t.Fatalf("seedRuntimeState() error = %v", err)
 		}
 	})

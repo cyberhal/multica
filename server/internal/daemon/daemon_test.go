@@ -155,13 +155,13 @@ func TestIsBlockedEnvKey(t *testing.T) {
 		{key: "TMPDIR", want: true},
 		{key: "tmp", want: true},
 		{key: "TEMP", want: true},
-		{key: "CLAUDE_CODE_TMPDIR", want: true},
-		{key: "XDG_CACHE_HOME", want: true},
-		{key: "xdg_config_home", want: true},
-		{key: "XDG_DATA_HOME", want: true},
-		{key: "XDG_STATE_HOME", want: true},
-		{key: "XDG_RUNTIME_DIR", want: true},
-		{key: "npm_config_cache", want: true},
+		{key: "CLAUDE_CODE_TMPDIR", want: false},
+		{key: "XDG_CACHE_HOME", want: false},
+		{key: "xdg_config_home", want: false},
+		{key: "XDG_DATA_HOME", want: false},
+		{key: "XDG_STATE_HOME", want: false},
+		{key: "XDG_RUNTIME_DIR", want: false},
+		{key: "npm_config_cache", want: false},
 		{key: "CODEX_HOME", want: true},
 		{key: "CURSOR_DATA_DIR", want: true},
 		{key: "cursor_data_dir", want: true},
@@ -249,7 +249,7 @@ func TestLayerCustomEnvAndHermesHome(t *testing.T) {
 	}
 }
 
-func TestLayerCustomEnvPreservesManagedTaskSandboxEnvironment(t *testing.T) {
+func TestLayerCustomEnvLegacyVersusManagedTaskEnvironment(t *testing.T) {
 	t.Parallel()
 	managed := map[string]string{
 		"HOME": "/managed/home", "XDG_CACHE_HOME": "/managed/home/.cache",
@@ -259,12 +259,26 @@ func TestLayerCustomEnvPreservesManagedTaskSandboxEnvironment(t *testing.T) {
 		"TMPDIR":          "/managed/temp", "TMP": "/managed/temp", "TEMP": "/managed/temp",
 		"CLAUDE_CODE_TMPDIR": "/managed/temp",
 	}
-	agentEnv := maps.Clone(managed)
-	custom := map[string]string{"ANTHROPIC_API_KEY": "kept"}
-	for key := range managed {
-		custom[strings.ToLower(key)] = "/redirected"
+	custom := map[string]string{
+		"ANTHROPIC_API_KEY":  "kept",
+		"XDG_CACHE_HOME":     "/legacy/cache",
+		"XDG_CONFIG_HOME":    "/legacy/config",
+		"XDG_DATA_HOME":      "/legacy/data",
+		"XDG_STATE_HOME":     "/legacy/state",
+		"XDG_RUNTIME_DIR":    "/legacy/runtime",
+		"npm_config_cache":   "/legacy/npm",
+		"CLAUDE_CODE_TMPDIR": "/legacy/claude-temp",
 	}
-	layerCustomEnvAndHermesHome(agentEnv, custom, "", nil)
+	legacy := map[string]string{}
+	layerCustomEnvAndHermesHome(legacy, custom, "", nil)
+	for key, want := range custom {
+		if got := legacy[key]; got != want {
+			t.Fatalf("legacy custom %s = %q, want %q", key, got, want)
+		}
+	}
+
+	agentEnv := maps.Clone(legacy)
+	layerManagedTaskEnvironment(agentEnv, managed)
 	for key, want := range managed {
 		if got := agentEnv[key]; got != want {
 			t.Fatalf("managed %s = %q, want %q", key, got, want)

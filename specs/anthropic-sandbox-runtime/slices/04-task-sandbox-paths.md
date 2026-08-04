@@ -1,6 +1,6 @@
 # Slice 04 — Task sandbox paths
 
-**Status:** implementation complete; independent review pending at parent integration
+**Status:** implementation complete; review follow-up pending parent integration
 
 **Depends on:** Slice 00 path/control requirements; can proceed in parallel with Slices 01–03
 
@@ -45,7 +45,7 @@ Add one common bounded state-seeding primitive in `execenv`. Provider slices sup
 - Never grant all of `RootDir`. Context/config sidecars that are not intended as agent state remain read-only even when adjacent to writable roots.
 - Reuse recreates/validates the same canonical roots and fails on symlink/type/ownership drift; it never adds a root because a previous runtime wrote elsewhere.
 - Existing task-HOME credential symlinks remain read-only views. A provider credential that must refresh is copied into its task-local state by that provider slice, never made writable through a shared-home symlink.
-- Managed env values (`HOME`, XDG, npm cache, temp vars, provider state vars and all `MULTICA_SRT_*` controls) are layered after custom env. Extend the daemon security-env blocklist; custom env cannot redirect them.
+- Managed env values (`HOME`, XDG, npm cache, temp vars, provider state vars and all `MULTICA_SRT_*` controls) are layered after custom env only when a managed policy is selected. Legacy launches retain their historical custom-env behavior; selected managed values cannot be redirected.
 - Cleanup removes task temp/control artifacts with existing lifecycle rules and preserves only explicitly issue-persistent state. No DB/data migration is added.
 
 ## Runnable artifact
@@ -65,7 +65,7 @@ The fixture prepares and reuses managed and local-directory environments twice a
 - `WritableRoots()` contains WorkDir, TaskHome, TaskTemp, TaskStateDir and optional IssueStateDir exactly once; it excludes ControlDir, RootDir, source repo gitdir and real HOME.
 - Managed and local-directory flows yield the same HOME/temp/control/state policy without deleting or broadening the user's directory.
 - Fresh/reuse return the same issue-persistent root and refresh task-local roots deterministically.
-- Custom env attempts for HOME/temp/XDG/provider state/SRT controls are overwritten or rejected after layering; unrelated custom env remains available.
+- A selected managed policy overwrites custom HOME/temp/XDG/provider-state/SRT controls after layering; absent that selection, legacy custom-env behavior remains unchanged.
 - A task-HOME symlink to a real-home sentinel does not cause the target to be included in writable roots.
 - Creation/validation failure is fatal on an SRT-selected path; no best-effort warning followed by launch.
 - Legacy and named-profile paths retain their existing roots unless selected through their own typed policy.
@@ -86,9 +86,9 @@ Provider-specific credential filenames and state env names are deliberately **no
 
 - `TaskPaths` now accepts one closed input value and exposes optional issue state explicitly; construction rejects missing, symlinked, aliased, overlapping, filesystem-root and ownership-drifted roots before policy compilation.
 - `execenv` materializes deterministic sibling task roots, keeps `ControlDir` outside the writable projection, supports an exact external `local_directory` cwd, refreshes task-local data on reuse and preserves only issue state keyed by normalized profile plus workspace/agent/issue/provider identity. Preflight completes before destructive refresh.
-- Task HOME/XDG/npm/temp ownership is provider-neutral. The daemon reserves those names, including `XDG_RUNTIME_DIR` and `CLAUDE_CODE_TMPDIR`, against custom environment redirection while leaving unrelated credentials available.
-- The shared state-seeding engine accepts only package-private compile-time manifests, enforces entry/node/depth/per-file/total-byte bounds, copies through fd-relative `openat`/`O_NOFOLLOW` traversal on macOS/Linux, publishes through task-state staging, and supports fixed writable-if-missing, writable-replace and read-only-replace behavior without shared-home symlinks.
-- Focused and race suites passed on macOS and the Linux NUC; Windows compile boundaries passed. The repository-wide Go suite had one pre-existing timing-sensitive Codex initialize-retry test fail while another full agent suite was concurrently loading the host; its isolated rerun passed. The requested external Codex review lane was unavailable under the repository's approval policy, so the parent integration owns the fresh independent review.
+- Task HOME/XDG/npm/temp ownership is provider-neutral. Managed policies layer those exact task values after custom env, including `XDG_RUNTIME_DIR` and `CLAUDE_CODE_TMPDIR`; absent managed-policy selection, legacy XDG/npm/provider-temp overrides retain their prior behavior.
+- The shared state-seeding engine accepts only package-private compile-time manifests, enforces entry/node/depth/per-file/total-byte bounds on source and existing destination trees, and supports fixed writable-if-missing, writable-replace and read-only-replace behavior without shared-home symlinks. On macOS/Linux, source and destination traversal, staging, permission changes, removal and no-replace publication are fd-relative and no-follow, so a validated destination ancestor cannot be swapped into an external mutation path.
+- Focused and race suites passed on macOS and the Linux NUC; Windows compile boundaries passed. A deterministic ancestor-swap regression confirms that external symlink targets retain their content and mode. Parent integration owns the final independent review.
 
 ## Must stay green
 
