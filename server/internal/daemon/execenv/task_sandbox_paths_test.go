@@ -147,6 +147,55 @@ func TestPrepareTaskSandboxPathsWithoutIssueState(t *testing.T) {
 	}
 }
 
+func TestEnsureTaskSandboxIssueStorageRootCreatesAndRejectsUnsafeLeaf(t *testing.T) {
+	t.Run("create and reuse", func(t *testing.T) {
+		root := t.TempDir()
+		first, err := EnsureTaskSandboxIssueStorageRoot(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		second, err := EnsureTaskSandboxIssueStorageRoot(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		canonicalRoot, err := filepath.EvalSymlinks(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if first != second || filepath.Dir(first) != canonicalRoot {
+			t.Fatalf("storage roots = %q / %q, want exact child of %q", first, second, root)
+		}
+		info, err := os.Stat(first)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o700 {
+			t.Fatalf("storage mode = %o, want 700", info.Mode().Perm())
+		}
+	})
+
+	t.Run("symlink", func(t *testing.T) {
+		root := t.TempDir()
+		external := t.TempDir()
+		if err := os.Symlink(external, filepath.Join(root, taskSandboxIssueStoreName)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := EnsureTaskSandboxIssueStorageRoot(root); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("error = %v, want symlink rejection", err)
+		}
+	})
+
+	t.Run("file", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.WriteFile(filepath.Join(root, taskSandboxIssueStoreName), []byte("not a directory"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := EnsureTaskSandboxIssueStorageRoot(root); err == nil || !strings.Contains(err.Error(), "not a directory") {
+			t.Fatalf("error = %v, want file rejection", err)
+		}
+	})
+}
+
 func TestPrepareTaskSandboxPathsKeysIssueStateByDaemonIdentity(t *testing.T) {
 	base := t.TempDir()
 	root := filepath.Join(base, "env")

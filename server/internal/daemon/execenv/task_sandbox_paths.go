@@ -17,10 +17,47 @@ import (
 const (
 	taskSandboxHomeDirName    = "home"
 	taskSandboxControlDirName = "sandbox-control"
+	taskSandboxIssueStoreName = ".sandbox-state"
 	taskSandboxStatePrefix    = "runtime-state-"
 	taskSandboxIssuePrefix    = "sandbox-issue-"
 	taskSandboxTempPrefix     = "multica-task-"
 )
+
+// EnsureTaskSandboxIssueStorageRoot creates or validates the daemon-owned
+// persistent state namespace beside task environments. It never follows a
+// caller-created leaf symlink and returns the canonical exact directory that
+// PrepareTaskSandboxPaths may use as IssueStateStorageRoot.
+func EnsureTaskSandboxIssueStorageRoot(workspacesRoot string) (string, error) {
+	root, err := canonicalOwnedDirectory("workspaces root", workspacesRoot)
+	if err != nil {
+		return "", err
+	}
+	storage := filepath.Join(root, taskSandboxIssueStoreName)
+	info, err := os.Lstat(storage)
+	switch {
+	case os.IsNotExist(err):
+		if err := os.Mkdir(storage, 0o700); err != nil {
+			return "", fmt.Errorf("create sandbox issue state storage: %w", err)
+		}
+	case err != nil:
+		return "", fmt.Errorf("stat sandbox issue state storage: %w", err)
+	case info.Mode()&os.ModeSymlink != 0:
+		return "", errors.New("sandbox issue state storage is a symlink")
+	case !info.IsDir():
+		return "", errors.New("sandbox issue state storage is not a directory")
+	}
+	storage, err = canonicalOwnedDirectory("issue state storage root", storage)
+	if err != nil {
+		return "", err
+	}
+	if filepath.Dir(storage) != root {
+		return "", errors.New("sandbox issue state storage escaped the workspaces root")
+	}
+	if err := os.Chmod(storage, 0o700); err != nil {
+		return "", fmt.Errorf("secure sandbox issue state storage: %w", err)
+	}
+	return storage, nil
+}
 
 // TaskSandboxPathInput is the complete daemon-owned identity and storage input
 // needed to materialize one provider-neutral task sandbox projection.
