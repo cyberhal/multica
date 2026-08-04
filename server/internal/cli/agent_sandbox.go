@@ -22,6 +22,31 @@ const (
 type AgentSandboxConfig struct {
 	Default   SandboxPolicy            `json:"default,omitempty"`
 	Providers map[string]SandboxPolicy `json:"providers,omitempty"`
+
+	unknownFields map[string]json.RawMessage
+}
+
+type agentSandboxConfigJSON AgentSandboxConfig
+
+func (c *AgentSandboxConfig) UnmarshalJSON(data []byte) error {
+	var decoded agentSandboxConfigJSON
+	unknown, err := unmarshalObjectPreservingUnknown(data, &decoded)
+	if err != nil {
+		return err
+	}
+	*c = AgentSandboxConfig(decoded)
+	c.unknownFields = unknown
+	return nil
+}
+
+func (c AgentSandboxConfig) MarshalJSON() ([]byte, error) {
+	return marshalObjectPreservingUnknown(agentSandboxConfigJSON(c), c.unknownFields)
+}
+
+// Empty reports whether omitting agent_sandbox would discard neither a known
+// setting nor a future field this binary does not understand.
+func (c AgentSandboxConfig) Empty() bool {
+	return c.Default == "" && len(c.Providers) == 0 && len(c.unknownFields) == 0
 }
 
 // ParseSandboxPolicy validates a serialized policy name. The empty value is

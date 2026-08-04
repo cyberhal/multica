@@ -26,7 +26,11 @@ type SandboxPolicySet struct {
 	providers     map[string]SandboxPolicy
 }
 
-type sandboxPolicySelection struct {
+// SandboxPolicySelection describes the normalized configured value and the
+// precedence layer that supplied it. Platform/provider validation remains in
+// Resolve so config inspection can still explain a default that only some
+// tasks can use.
+type SandboxPolicySelection struct {
 	Policy SandboxPolicy
 	Source string
 }
@@ -76,7 +80,10 @@ func (s SandboxPolicySet) Resolve(provider, goos string) (SandboxPolicy, error) 
 	return selection.Policy, err
 }
 
-func (s SandboxPolicySet) resolve(provider, goos string) (sandboxPolicySelection, error) {
+// ConfiguredSelection applies override/default/implicit precedence without
+// provider or platform validation. Resolve applies those task-specific gates
+// to this exact normalized value.
+func (s SandboxPolicySet) ConfiguredSelection(provider string) SandboxPolicySelection {
 	policy := s.defaultPolicy
 	source := "default"
 	if override, ok := s.providers[provider]; ok {
@@ -87,21 +94,28 @@ func (s SandboxPolicySet) resolve(provider, goos string) (sandboxPolicySelection
 		policy = SandboxLegacy
 		source = "implicit"
 	}
+	return SandboxPolicySelection{Policy: policy, Source: source}
+}
+
+func (s SandboxPolicySet) resolve(provider, goos string) (SandboxPolicySelection, error) {
+	selection := s.ConfiguredSelection(provider)
+	policy := selection.Policy
+	source := selection.Source
 	if err := validateSandboxProviderPolicy(provider, policy, source); err != nil {
-		return sandboxPolicySelection{}, err
+		return SandboxPolicySelection{}, err
 	}
 
 	switch policy {
 	case SandboxAnthropicSRT:
 		if goos != "darwin" && goos != "linux" {
-			return sandboxPolicySelection{}, fmt.Errorf("agent sandbox policy %q from %s is unsupported for provider %q on %s (supported platforms: darwin, linux)", policy, source, provider, displayGOOS(goos))
+			return SandboxPolicySelection{}, fmt.Errorf("agent sandbox policy %q from %s is unsupported for provider %q on %s (supported platforms: darwin, linux)", policy, source, provider, displayGOOS(goos))
 		}
 	case SandboxCodexPermissionProfile:
 		if goos != "darwin" {
-			return sandboxPolicySelection{}, fmt.Errorf("agent sandbox policy %q from %s is only supported for provider %q on darwin (host=%s)", policy, source, provider, displayGOOS(goos))
+			return SandboxPolicySelection{}, fmt.Errorf("agent sandbox policy %q from %s is only supported for provider %q on darwin (host=%s)", policy, source, provider, displayGOOS(goos))
 		}
 	}
-	return sandboxPolicySelection{Policy: policy, Source: source}, nil
+	return selection, nil
 }
 
 func validateSandboxProviderPolicy(provider string, policy SandboxPolicy, source string) error {

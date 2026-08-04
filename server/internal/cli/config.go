@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 )
 
 const defaultCLIConfigPath = ".multica/config.json"
@@ -134,16 +136,20 @@ type CLIConfig struct {
 	// intentionally local-only (it is never sent to the server) because the
 	// path is a property of this machine, not of the shared profile.
 	ProfileCommandOverrides map[string]string `json:"profile_command_overrides,omitempty"`
+
+	unknownFields map[string]json.RawMessage
 }
 
 // BackendOverrides holds per-backend configuration overrides. Each field is
 // optional; nil means "no override for this backend". Keep new fields additive
 // and tagged with `json:",omitempty"` so empty values do not change the saved
-// config shape. Unknown-key preservation is a separate forward-compat concern:
-// Go's encoding/json drops fields that are not represented in this struct on
-// load/save round-trip (see TestCLIConfig_UnknownFieldsArePreserved).
+// config shape. The custom JSON methods below retain unknown keys at every
+// represented object boundary so an older CLI cannot erase future backend
+// settings during a load/save round-trip.
 type BackendOverrides struct {
 	OpenClaw *OpenClawOverride `json:"openclaw,omitempty"`
+
+	unknownFields map[string]json.RawMessage
 }
 
 // OpenClawOverride configures the OpenClaw backend. All fields are optional;
@@ -177,6 +183,114 @@ type BackendOverrides struct {
 type OpenClawOverride struct {
 	BinaryPath string `json:"binary_path,omitempty"`
 	StateDir   string `json:"state_dir,omitempty"`
+
+	unknownFields map[string]json.RawMessage
+}
+
+type cliConfigJSON CLIConfig
+
+func (c *CLIConfig) UnmarshalJSON(data []byte) error {
+	var decoded cliConfigJSON
+	unknown, err := unmarshalObjectPreservingUnknown(data, &decoded)
+	if err != nil {
+		return err
+	}
+	*c = CLIConfig(decoded)
+	c.unknownFields = unknown
+	return nil
+}
+
+func (c CLIConfig) MarshalJSON() ([]byte, error) {
+	return marshalObjectPreservingUnknown(cliConfigJSON(c), c.unknownFields)
+}
+
+type backendOverridesJSON BackendOverrides
+
+func (b *BackendOverrides) UnmarshalJSON(data []byte) error {
+	var decoded backendOverridesJSON
+	unknown, err := unmarshalObjectPreservingUnknown(data, &decoded)
+	if err != nil {
+		return err
+	}
+	*b = BackendOverrides(decoded)
+	b.unknownFields = unknown
+	return nil
+}
+
+func (b BackendOverrides) MarshalJSON() ([]byte, error) {
+	return marshalObjectPreservingUnknown(backendOverridesJSON(b), b.unknownFields)
+}
+
+type openClawOverrideJSON OpenClawOverride
+
+func (o *OpenClawOverride) UnmarshalJSON(data []byte) error {
+	var decoded openClawOverrideJSON
+	unknown, err := unmarshalObjectPreservingUnknown(data, &decoded)
+	if err != nil {
+		return err
+	}
+	*o = OpenClawOverride(decoded)
+	o.unknownFields = unknown
+	return nil
+}
+
+func (o OpenClawOverride) MarshalJSON() ([]byte, error) {
+	return marshalObjectPreservingUnknown(openClawOverrideJSON(o), o.unknownFields)
+}
+
+func unmarshalObjectPreservingUnknown[T any](data []byte, decoded *T) (map[string]json.RawMessage, error) {
+	if err := json.Unmarshal(data, decoded); err != nil {
+		return nil, err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return nil, err
+	}
+	for name := range knownJSONFields(reflect.TypeOf(*decoded)) {
+		delete(fields, name)
+	}
+	if len(fields) == 0 {
+		return nil, nil
+	}
+	return fields, nil
+}
+
+func marshalObjectPreservingUnknown(value any, unknown map[string]json.RawMessage) ([]byte, error) {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
+	}
+	if len(unknown) == 0 {
+		return data, nil
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return nil, err
+	}
+	for name, raw := range unknown {
+		if _, owned := fields[name]; !owned {
+			fields[name] = raw
+		}
+	}
+	return json.Marshal(fields)
+}
+
+func knownJSONFields(t reflect.Type) map[string]struct{} {
+	fields := make(map[string]struct{}, t.NumField())
+	for i := 0; i < t.NumField(); i++ {
+		field := t.Field(i)
+		if !field.IsExported() {
+			continue
+		}
+		name := strings.Split(field.Tag.Get("json"), ",")[0]
+		if name == "" {
+			name = field.Name
+		}
+		if name != "-" {
+			fields[name] = struct{}{}
+		}
+	}
+	return fields
 }
 
 // CLIConfigPath returns the default path for the CLI config file.

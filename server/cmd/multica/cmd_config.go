@@ -91,7 +91,8 @@ func runConfigShow(cmd *cobra.Command, _ []string) error {
 	if cfg.AgentSandbox != nil {
 		agentSandboxConfig = *cfg.AgentSandbox
 	}
-	if _, err := daemon.NewSandboxPolicySet(agentSandboxConfig); err != nil {
+	sandboxPolicies, err := daemon.NewSandboxPolicySet(agentSandboxConfig)
+	if err != nil {
 		return fmt.Errorf("load agent sandbox config: %w", err)
 	}
 
@@ -113,7 +114,7 @@ func runConfigShow(cmd *cobra.Command, _ []string) error {
 	fmt.Fprintf(os.Stdout, "%-34s %s\n", "codex_handshake_timeout:", valueOrDefault(cfg.CodexHandshakeTimeout, "(not set)"))
 	fmt.Fprintf(os.Stdout, "%-34s %t\n", "disable_auto_update:", cfg.DisableAutoUpdate)
 	fmt.Fprintf(os.Stdout, "%-34s %s\n", "auto_update_check_interval:", valueOrDefault(cfg.AutoUpdateCheckInterval, "(not set)"))
-	writeAgentSandboxConfig(os.Stdout, cfg.AgentSandbox)
+	writeAgentSandboxConfig(os.Stdout, sandboxPolicies)
 	return nil
 }
 
@@ -249,7 +250,7 @@ func applyConfigSet(cfg *cli.CLIConfig, key, value string) error {
 func applyAgentSandboxConfigSet(cfg *cli.CLIConfig, key, value string) error {
 	candidate := cli.AgentSandboxConfig{}
 	if cfg.AgentSandbox != nil {
-		candidate.Default = cfg.AgentSandbox.Default
+		candidate = *cfg.AgentSandbox
 		if len(cfg.AgentSandbox.Providers) > 0 {
 			candidate.Providers = make(map[string]cli.SandboxPolicy, len(cfg.AgentSandbox.Providers))
 			for provider, policy := range cfg.AgentSandbox.Providers {
@@ -295,7 +296,7 @@ func applyAgentSandboxConfigSet(cfg *cli.CLIConfig, key, value string) error {
 	if value == "" && strings.HasPrefix(key, "agent_sandbox.providers.") {
 		delete(candidate.Providers, strings.TrimPrefix(key, "agent_sandbox.providers."))
 	}
-	if candidate.Default == "" && len(candidate.Providers) == 0 {
+	if candidate.Empty() {
 		cfg.AgentSandbox = nil
 		return nil
 	}
@@ -303,24 +304,12 @@ func applyAgentSandboxConfigSet(cfg *cli.CLIConfig, key, value string) error {
 	return nil
 }
 
-func writeAgentSandboxConfig(out io.Writer, config *cli.AgentSandboxConfig) {
-	defaultPolicy := cli.SandboxLegacy
-	defaultSource := "implicit"
-	if config != nil && config.Default != "" {
-		defaultPolicy = config.Default
-		defaultSource = "default"
-	}
-	fmt.Fprintf(out, "%-34s %s (%s)\n", "agent_sandbox.default:", defaultPolicy, defaultSource)
+func writeAgentSandboxConfig(out io.Writer, policies daemon.SandboxPolicySet) {
+	selection := policies.ConfiguredSelection("")
+	fmt.Fprintf(out, "%-34s %s (%s)\n", "agent_sandbox.default:", selection.Policy, selection.Source)
 	for _, provider := range daemon.ConfigurableSandboxProviders() {
-		policy := defaultPolicy
-		source := defaultSource
-		if config != nil {
-			if override, ok := config.Providers[provider]; ok {
-				policy = override
-				source = "override"
-			}
-		}
-		fmt.Fprintf(out, "%-34s %s (%s)\n", "agent_sandbox.providers."+provider+":", policy, source)
+		selection := policies.ConfiguredSelection(provider)
+		fmt.Fprintf(out, "%-34s %s (%s)\n", "agent_sandbox.providers."+provider+":", selection.Policy, selection.Source)
 	}
 }
 

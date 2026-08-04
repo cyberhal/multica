@@ -252,18 +252,7 @@ func TestCLIConfig_ProfileCommandOverrides_OmittedWhenEmpty(t *testing.T) {
 	}
 }
 
-// TestCLIConfig_UnknownFieldsArePreserved verifies forward-compat: a future
-// daemon that adds, say, a `backends.codex` key should not have its data
-// destroyed when an older daemon (without knowledge of that key) reads and
-// re-saves the file. Today Go's encoding/json silently DROPS unknown fields
-// on round-trip. This test documents the gap so future maintainers know.
-//
-// Skipped today (encoding/json does not preserve unknown fields), but the
-// test is written so a future change to a preserve-unknown encoder
-// (json.RawMessage, mapstructure, etc.) will pick it up.
 func TestCLIConfig_UnknownFieldsArePreserved(t *testing.T) {
-	t.Skip("documenting known limitation: encoding/json drops unknown fields on round-trip; future PR can switch to a preserving encoder")
-
 	tmp := t.TempDir()
 	t.Setenv("HOME", tmp)
 
@@ -275,9 +264,17 @@ func TestCLIConfig_UnknownFieldsArePreserved(t *testing.T) {
   "server_url": "https://api.multica.ai",
   "token": "mul_xyz",
   "backends": {
-    "openclaw": {"state_dir": "/x"},
+	"openclaw": {
+	  "state_dir": "/x",
+	  "future_openclaw_option": {"mode": "strict"}
+	},
     "future_backend_xyz": {"some_setting": "preserve me"}
-  }
+	},
+	"agent_sandbox": {
+	  "default": "legacy",
+	  "future_policy_metadata": {"revision": 7}
+	},
+	"future_top_level": {"enabled": true}
 }`
 	if err := os.WriteFile(filepath.Join(cfgDir, "config.json"), []byte(withFutureField), 0o600); err != nil {
 		t.Fatal(err)
@@ -291,10 +288,28 @@ func TestCLIConfig_UnknownFieldsArePreserved(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// After round-trip, future_backend_xyz should still be in the file.
-	data, _ := os.ReadFile(filepath.Join(cfgDir, "config.json"))
-	if !strings.Contains(string(data), "future_backend_xyz") {
-		t.Error("unknown field future_backend_xyz was dropped on round-trip")
+	data, err := os.ReadFile(filepath.Join(cfgDir, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved map[string]any
+	if err := json.Unmarshal(data, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if got := saved["future_top_level"].(map[string]any)["enabled"]; got != true {
+		t.Fatalf("future_top_level.enabled = %#v, want true", got)
+	}
+	backends := saved["backends"].(map[string]any)
+	if got := backends["future_backend_xyz"].(map[string]any)["some_setting"]; got != "preserve me" {
+		t.Fatalf("future backend setting = %#v, want preserved value", got)
+	}
+	openclaw := backends["openclaw"].(map[string]any)
+	if got := openclaw["future_openclaw_option"].(map[string]any)["mode"]; got != "strict" {
+		t.Fatalf("future OpenClaw mode = %#v, want strict", got)
+	}
+	agentSandbox := saved["agent_sandbox"].(map[string]any)
+	if got := agentSandbox["future_policy_metadata"].(map[string]any)["revision"]; got != float64(7) {
+		t.Fatalf("future policy revision = %#v, want 7", got)
 	}
 }
 

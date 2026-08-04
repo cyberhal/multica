@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/multica-ai/multica/server/internal/cli"
+	"github.com/multica-ai/multica/server/internal/daemon"
 )
 
 func newConfigTestCmd() *cobra.Command {
@@ -427,6 +429,88 @@ func TestAgentSandboxConfigSetRejectsBeforeSave(t *testing.T) {
 	}
 }
 
+func TestConfigSetPreservesUnknownFieldsAcrossKnownUpdates(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	profile := "future"
+	configDir := filepath.Join(home, ".multica", "profiles", profile)
+	if err := os.MkdirAll(configDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(configDir, "config.json")
+	seed := `{
+  "server_url": "https://api.example.test",
+  "future_top_level": {"enabled": true},
+  "backends": {
+    "openclaw": {
+      "state_dir": "/state",
+      "future_openclaw_option": {"mode": "strict"}
+    }
+  },
+  "agent_sandbox": {
+    "default": "legacy",
+    "future_policy_metadata": {"revision": 7}
+  }
+}`
+	if err := os.WriteFile(path, []byte(seed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := newConfigTestCmd()
+	_ = cmd.Flags().Set("profile", profile)
+	stderr := captureStderr(t)
+	defer stderr.restore()
+	if err := runConfigSet(cmd, []string{"poll_interval", "10s"}); err != nil {
+		t.Fatalf("set ordinary key: %v", err)
+	}
+	if err := runConfigSet(cmd, []string{"agent_sandbox.default", "anthropic-srt"}); err != nil {
+		t.Fatalf("set nested sandbox key: %v", err)
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved map[string]any
+	if err := json.Unmarshal(data, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if got := saved["future_top_level"].(map[string]any)["enabled"]; got != true {
+		t.Fatalf("future top-level value = %#v, want true", got)
+	}
+	openclaw := saved["backends"].(map[string]any)["openclaw"].(map[string]any)
+	if got := openclaw["future_openclaw_option"].(map[string]any)["mode"]; got != "strict" {
+		t.Fatalf("future nested backend value = %#v, want strict", got)
+	}
+	agentSandbox := saved["agent_sandbox"].(map[string]any)
+	if got := agentSandbox["default"]; got != "anthropic-srt" {
+		t.Fatalf("updated sandbox default = %#v, want anthropic-srt", got)
+	}
+	if got := agentSandbox["future_policy_metadata"].(map[string]any)["revision"]; got != float64(7) {
+		t.Fatalf("future nested sandbox value = %#v, want 7", got)
+	}
+
+	if err := runConfigSet(cmd, []string{"agent_sandbox.default", ""}); err != nil {
+		t.Fatalf("clear final known sandbox key: %v", err)
+	}
+	_ = stderr.read()
+	data, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved = nil
+	if err := json.Unmarshal(data, &saved); err != nil {
+		t.Fatal(err)
+	}
+	agentSandbox = saved["agent_sandbox"].(map[string]any)
+	if _, exists := agentSandbox["default"]; exists {
+		t.Fatalf("cleared sandbox default was still persisted: %#v", agentSandbox)
+	}
+	if got := agentSandbox["future_policy_metadata"].(map[string]any)["revision"]; got != float64(7) {
+		t.Fatalf("future nested sandbox value after clear = %#v, want 7", got)
+	}
+}
+
 func TestAgentSandboxDefaultAllowsCodexOnlyPolicy(t *testing.T) {
 	cfg := cli.CLIConfig{}
 	if err := applyConfigSet(&cfg, "agent_sandbox.default", "codex-permission-profile"); err != nil {
@@ -439,9 +523,32 @@ func TestAgentSandboxDefaultAllowsCodexOnlyPolicy(t *testing.T) {
 
 func TestAgentSandboxConfigShowReportsImplicitLegacy(t *testing.T) {
 	var out strings.Builder
-	writeAgentSandboxConfig(&out, nil)
+	writeAgentSandboxConfig(&out, daemon.SandboxPolicySet{})
 	text := out.String()
 	if !strings.Contains(text, "agent_sandbox.default:") || !strings.Contains(text, "legacy (implicit)") {
 		t.Fatalf("implicit config output:\n%s", text)
 	}
+}
+
+func TestAgentSandboxConfigShowNormalizesEmptyOverride(t *testing.T) {
+	policies, err := daemon.NewSandboxPolicySet(cli.AgentSandboxConfig{
+		Default: cli.SandboxAnthropicSRT,
+		Providers: map[string]cli.SandboxPolicy{
+			"codex": "",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	writeAgentSandboxConfig(&out, policies)
+	for _, line := range strings.Split(out.String(), "\n") {
+		if strings.Contains(line, "agent_sandbox.providers.codex:") {
+			if !strings.Contains(line, "anthropic-srt (default)") {
+				t.Fatalf("empty override display = %q, want normalized default selection", line)
+			}
+			return
+		}
+	}
+	t.Fatalf("config output missing codex provider line:\n%s", out.String())
 }

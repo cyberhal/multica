@@ -1,6 +1,6 @@
 # Slice 02 — Daemon-local sandbox selection
 
-**Status:** implemented; integration review pending
+**Status:** implemented; directed integration recheck pending
 
 **Depends on:** Slice 00 public policy names; can proceed in parallel with Slices 01, 03 and 04
 
@@ -106,7 +106,7 @@ Feedback changes this slice if the operator wants a flag/env override, server-ma
 Verification:
 
 ```text
-go test ./internal/cli ./internal/daemon ./cmd/multica -run 'AgentSandbox|SandboxPolicy|ConfigSet|ConfigShow' -count=1
+go test ./internal/cli ./internal/daemon ./cmd/multica -run 'UnknownFields|AgentSandbox|SandboxPolicy|ConfigSet|ConfigShow' -count=1
 go test ./internal/cli ./internal/daemon ./cmd/multica -count=1
 go vet ./internal/cli ./internal/daemon ./cmd/multica
 go test -race ./internal/cli ./internal/daemon ./cmd/multica -run 'AgentSandbox|SandboxPolicy|ConfigSet|ConfigShow' -count=1
@@ -114,3 +114,5 @@ git diff --check
 ```
 
 The required initial external Codex review did not start: the approval boundary rejected sending the uncommitted diff and writing review metadata before a session was created. The integrating agent will run one fresh internal independent review lane before accepting this slice.
+
+That internal lane returned two findings: config writes dropped unknown JSON fields, and `config show` treated a present empty override differently from task resolution. The follow-up implementation now retains unknown fields recursively at every represented config object, including when the final known `agent_sandbox` field is cleared, and both show and task resolution consume `SandboxPolicySet.ConfiguredSelection`. Regression tests cover both findings; the integrating agent owns the directed recheck.
