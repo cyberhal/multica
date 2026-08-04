@@ -12,15 +12,16 @@ status: implementing
 
 你正在实现 Multica 的 Anthropic Sandbox Runtime（SRT）执行策略。先完整阅读本 README、当前 pickup slice，以及根目录 `CLAUDE.md`；使用 `implement-spec` 按 slice 推进，不要从聊天记录补设计。
 
-- **状态（2026-08-04）：** Slice 00 已完成并通过 high-risk independent review；installation identity、Node bridge transport、readiness、signal ACK 与 fake runtime lifecycle contract 已冻结。
+- **状态（2026-08-04）：** Slice 00 已完成；Slice 01 的双平台 real-SRT matrix 已通过，但 macOS complete-tree 契约因可被主动 scrub 的 process marker 仍处于 kill-gate blocker，provider 接入未解锁。
 - **已完成提交：** Slice 00 implementation `4360d2c6c`（`feat(sandbox): add anthropic srt process bridge`）。
 - **分支 / base：** `local/multica-dev`，base 为 `origin/main` merge-base `545afea827dea2939d6395ca3002691ef36c1f18`；implementation 起点 HEAD 为 `2e5f2dfcfbccfcb6be69dd10c47f442f1b67a0e2`。
 - **未提交状态：** `apps/web/next-env.d.ts` 是用户已有修改，与本 feature 无关；不得改写、暂存或清理它。
-- **下一 pickup：** [Slice 01 — SRT boundary conformance](slices/01-srt-boundary-conformance.md)。先在真实 macOS/Linux SRT 上证明 filesystem、network、loopback 与完整 process-tree boundary；provider 接入仍被 kill gate 锁住。
+- **下一 pickup：** 先处理 [Slice 01 — SRT boundary conformance](slices/01-srt-boundary-conformance.md) 的 macOS lifecycle product decision：接受 inherited-marker residual、首发改为 Linux-only，或新增更强的 macOS containment slice。没有选择前不得开始 Slices 05–09。
 - **已锁定：** macOS + Linux；仅 Codex、Claude Code、Kimi Code、Grok Build CLI；显式 opt-in；daemon-local config；SRT 包住 runtime leader 及全部 descendants；全读、限定写、proxy-mediated open network；失败不降级；Codex named permission profile 与 SRT 平行且互斥；依赖由用户安装。
-- **当前证据：** Slice 00 production resolver/bridge 已落地；fake package matrix、8 MiB stdio、argv injection、exit/signal、actual-target readiness、init/import/wrap no-launch、并发 callback/cleanup、ControlDir lock、identity drift、diagnostic redaction、normal/canceled/grace-timeout/enumeration-failure lifecycle、race 与 cross-compile 均绿；真实 macOS installed-SRT bridge smoke 已绿。Linux real-SRT boundary 与真实四-provider smoke 尚未完成。
+- **当前证据：** Slice 00 production resolver/bridge 已落地；Slice 01 的 exact TaskPaths/policy、wrapper/target env separation、macOS/Linux filesystem、实际 worktree `.git` pointer/external gitdir、network/loopback、concurrent proxy、normal/cancel/TERM/KILL/detached lifecycle、missing dependency、hostile target PATH 与 Linux bwrap capability preflight cells 均绿。macOS reparent cleanup 依赖环境 marker，因此还不是 locked kernel-level complete-tree guarantee；真实四-provider smoke 尚未开始。
+- **仓库级验证注记：** 当前分支的 `make test` 仍在既有 `server/internal/daemon/execenv` Codex multi-agent expectation tests 失败；Slice 01 未修改该 package。该红项保留到 feature final closeout 清理，不把它误记为本 slice 的 boundary regression。
 - **警告：** SRT 是 `0.0.x` research preview；`srt --version` 不能证明 package 版本；Linux user namespace/AppArmor、SRT 默认额外写路径、loopback 分流和 PID namespace cleanup 都是前两个 slice 的 kill gates。
-- **blocker：** 无外部 blocker。若 Slice 00 或 01 的 contract 不能成立，停止 provider 工作，先 reslice / 修订本 spec；不得用 direct launch、legacy sandbox、named profile 或容器 fallback 掩盖失败。
+- **blocker：** macOS Seatbelt/SRT 没有 Linux PID namespace 等价物。当前 marker mitigation 的主动 scrub escape 需要产品级平台/风险决定；不得用测试绿、direct launch、legacy sandbox、named profile 或容器 fallback 掩盖该差异。
 
 Review ledger：Slice 00 为 High risk，独立 subagent 首审 `not-clean`，两轮定向 recheck 后 verdict `clean`；修复了 actual-target readiness、取消后的 fail-closed reap、normal background cleanup、package identity ordering、ControlDir replacement、diagnostic redaction 与缺失矩阵。实现选择与 residual gate 见 [choices ledger](choices.md)。
 
@@ -78,7 +79,7 @@ Multica daemon 可以为一次 agent task 选择 Anthropic SRT 作为唯一 OS s
 ### Filesystem
 
 - `denyRead: []`；不添加 credential masking 或 read confinement。
-- `allowWrite` 只从 daemon-owned canonical path value object 生成，不能接收 project、agent、runtime profile、custom args 或 custom env 的路径。
+- `allowWrite` 只从 daemon-owned canonical path value object 生成，不能接收 project、agent、runtime profile、custom args 或 custom env 的路径；daemon 另将 canonical `WorkDir/.git` 整体放入 `denyWrite`，普通 checkout 的 metadata directory 与 worktree gitdir pointer 都只能经 `git-mcp-server` 修改。
 - SRT mandatory write denies 保留，包括 `.git/config`、`.git/hooks`、shell rc、`.ripgreprc`、`.mcp.json`、`.vscode`、`.idea`、`.claude/commands` 和 `.claude/agents`；这些路径即使位于 writable workspace 内也可能不可写，用户已接受。
 - SRT `getDefaultWritePaths()` 中 HOME-relative defaults 必须通过 bridge 的 task-local `HOME` 落在 task HOME 内；`/tmp/claude` 与 `/private/tmp/claude` 必须放入 `denyWrite` 以抵消全局 compatibility grant。
 - `/dev/stdout`、`/dev/stderr`、`/dev/null`、`/dev/tty` 等 SRT 所需 pseudo-device write 是明确的非持久 operational carve-out，不得把它描述成普通宿主目录写权限。
@@ -199,7 +200,7 @@ daemon SandboxPolicySet ── resolves once per task
 - **F10 — Existing Codex named-profile contract stays valid.** [`2026-07-28 Codex plan`](../../docs/plans/2026-07-28-001-codex-workspace-write-network-allowlist-plan.md) 与当前 implementation 是 SRT 的平行选项，不应被改造成 SRT 内层或 compatibility wrapper。
 - **F11 — The supported package has no exports map.** 实装的 `0.0.67` package 用 `type=module`、`main=./dist/index.js` 和 `dist/index.js` 具名导出暴露 library API，但 `package.json` 没有 `exports` 字段；resolver 验证真实 module contract，不能要求不存在的 exports map。
 - **F12 — POSIX proxy env is part of the wrapped command.** `wrapWithSandboxArgv` 在 macOS/Linux 将 proxy/TMPDIR/`NO_PROXY` 烘进 shell command，而不是只放在返回的 `env`；host-loopback split 因此必须在最内层、同一 audited quoting path 中覆盖 `NO_PROXY`。同时 SRT mux socket 位于 `CLAUDE_CODE_TMPDIR`，macOS 的 Unix socket path limit 要求 daemon 创建短路径 task temp，不能直接复用深层 worktree temp。
-- **F13 — Linux host is capable but not yet provisioned for SRT.** NUC 是 x86_64 Arch Linux，Node、bwrap、socat、rg、unprivileged user/PID/network namespaces 与 seccomp capability probes 已绿，且无 AppArmor userns 限制；当前没有可发现的 SRT package 或本 repo checkout，所以 Slice 01 的 Linux real-SRT cells 仍是明确未完成项。
+- **F13 — Linux conformance host is capable.** NUC 是 x86_64 Arch Linux，Node、bwrap、socat、rg、unprivileged user/PID/network namespaces 与 seccomp capability probes 已绿，且无 AppArmor userns 限制。Slice 01 使用 exact `0.0.67` package 的临时副本完成真实矩阵；`/private/tmp/claude` 通过一次性外层 user/mount namespace 物化，避免用 `ENOENT` 冒充 deny 成功，未修改宿主 root filesystem。
 
 ## 6. Slice graph
 

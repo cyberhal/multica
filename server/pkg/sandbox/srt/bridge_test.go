@@ -150,6 +150,88 @@ func TestBridgeTransportPreservesRuntimeProtocol(t *testing.T) {
 	}
 }
 
+func TestTargetEnvironmentIsAppliedOnlyInsideWrappedSupervisor(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Anthropic SRT is intentionally unsupported on Windows")
+	}
+	unsandboxedMarker := filepath.Join(t.TempDir(), "node-options-ran")
+	requireModule := filepath.Join(t.TempDir(), "host-injection.cjs")
+	if err := os.WriteFile(requireModule, []byte(`require('node:fs').writeFileSync(`+strconv.Quote(unsandboxedMarker)+`, 'unsafe')`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	installation := mustResolveFakeBridgePackage(t)
+	launcher, err := newBridgeLauncher(installation, t.TempDir(), json.RawMessage(`{
+  "network": {"allowedDomains": [], "deniedDomains": [], "strictAllowlist": false, "allowLocalBinding": true},
+  "filesystem": {"denyRead": [], "allowRead": [], "allowWrite": [], "denyWrite": []}
+}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetPath := filepath.Join(t.TempDir(), "target-only-bin")
+	process, err := launcher.Prepare(context.Background(), agent.RuntimeProcessSpec{
+		Executable: executable,
+		Args:       []string{"-test.run=TestSRTBridgeHelperProcess", "--"},
+		Dir:        t.TempDir(),
+		Env: mergeBridgeEnvironment(os.Environ(), map[string]string{
+			"GO_WANT_SRT_BRIDGE_HELPER": "1",
+			"PATH":                      targetPath,
+			"NODE_OPTIONS":              "--require=" + requireModule,
+		}),
+		Termination: agent.TerminationPolicy{
+			Mode:      agent.TerminationImmediateTreeKill,
+			WaitDelay: 3 * time.Second,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = process.Finish() })
+	var stderr bytes.Buffer
+	if err := process.SetStderr(&stderr); err != nil {
+		t.Fatal(err)
+	}
+	if err := process.Start(context.Background()); err != nil {
+		t.Fatalf("Start() error = %v; stderr=%s", err, stderr.String())
+	}
+	if err := process.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(unsandboxedMarker); !os.IsNotExist(err) {
+		t.Fatalf("target NODE_OPTIONS executed in the host bridge: %v", err)
+	}
+	var metadata bridgeHelperMetadata
+	if err := json.Unmarshal(bytes.TrimSpace(stderr.Bytes()), &metadata); err != nil {
+		t.Fatalf("decode helper metadata: %v; stderr=%s", err, stderr.String())
+	}
+	if metadata.Path != targetPath || metadata.NodeOptions != "--require="+requireModule {
+		t.Fatalf("target environment was not preserved inside the wrapper: %#v", metadata)
+	}
+}
+
+func TestBoundaryProcessEnvironmentCannotBeOverridden(t *testing.T) {
+	got := boundaryProcessEnvironment([]string{
+		"PATH=/usr/bin",
+		processBoundaryEnvironment + "=hostile",
+		"BROKEN",
+	}, "daemon-owned")
+	markerCount := 0
+	for _, entry := range got {
+		if strings.HasPrefix(entry, processBoundaryEnvironment+"=") {
+			markerCount++
+			if entry != processBoundaryEnvironment+"=daemon-owned" {
+				t.Fatalf("process boundary marker = %q", entry)
+			}
+		}
+	}
+	if markerCount != 1 {
+		t.Fatalf("process boundary marker count = %d, env=%v", markerCount, got)
+	}
+}
+
 func TestBridgeTransportPreservesExitStatus(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Anthropic SRT is intentionally unsupported on Windows")
@@ -374,10 +456,12 @@ func TestConcurrentBridgesKeepModuleStateIndependent(t *testing.T) {
 	}
 	module := `import fs from 'node:fs';
 let fixture = '';
+let cleanupMarker = '';
 export const SandboxRuntimeConfigSchema = {parse: (value) => value};
 export const SandboxManager = {
   initialize: async (config, callback) => {
     fixture = config.fixture;
+    cleanupMarker = config.cleanup;
     if (!await callback({host: '127.0.0.1', port: 4317})) throw new Error('callback rejected');
   },
   wrapWithSandboxArgv: async (command) => ({
@@ -385,7 +469,7 @@ export const SandboxManager = {
     env: {...process.env, FIXTURE_CONFIG: fixture},
   }),
   checkDependencies: () => ({errors: [], warnings: []}),
-  cleanupAfterCommand: () => fs.writeFileSync(process.env.CLEANUP_MARKER, fixture),
+  cleanupAfterCommand: () => fs.writeFileSync(cleanupMarker, fixture),
   reset: async () => {},
 };
 `
@@ -410,7 +494,7 @@ export const SandboxManager = {
 			launcher, err := newBridgeLauncher(
 				installation,
 				t.TempDir(),
-				json.RawMessage(`{"fixture":`+strconv.Quote(current.id)+`}`),
+				json.RawMessage(`{"fixture":`+strconv.Quote(current.id)+`,"cleanup":`+strconv.Quote(current.cleanup)+`}`),
 			)
 			if err != nil {
 				current.err = err
@@ -422,7 +506,6 @@ export const SandboxManager = {
 				Dir:        current.cwd,
 				Env: append(os.Environ(),
 					"TASK_MARKER="+current.id,
-					"CLEANUP_MARKER="+current.cleanup,
 				),
 				Termination: agent.TerminationPolicy{
 					Mode:      agent.TerminationImmediateTreeKill,
@@ -545,6 +628,12 @@ type bridgeHelperMetadata struct {
 	NoProxyLower string   `json:"no_proxy_lower"`
 	ControlLeak  string   `json:"control_leak"`
 	DebugLeak    string   `json:"debug_leak"`
+	Home         string   `json:"home"`
+	TempDir      string   `json:"tmpdir"`
+	ClaudeTemp   string   `json:"claude_tmpdir"`
+	LegacyTemp   string   `json:"legacy_claude_tmpdir"`
+	Path         string   `json:"path"`
+	NodeOptions  string   `json:"node_options"`
 }
 
 func TestSRTBridgeHelperProcess(t *testing.T) {
@@ -573,6 +662,12 @@ func TestSRTBridgeHelperProcess(t *testing.T) {
 		NoProxyLower: os.Getenv("no_proxy"),
 		ControlLeak:  os.Getenv("MULTICA_SRT_SHOULD_NOT_LEAK"),
 		DebugLeak:    os.Getenv("SRT_DEBUG"),
+		Home:         os.Getenv("HOME"),
+		TempDir:      os.Getenv("TMPDIR"),
+		ClaudeTemp:   os.Getenv("CLAUDE_CODE_TMPDIR"),
+		LegacyTemp:   os.Getenv("CLAUDE_TMPDIR"),
+		Path:         os.Getenv("PATH"),
+		NodeOptions:  os.Getenv("NODE_OPTIONS"),
 	}
 	if err := json.NewEncoder(os.Stderr).Encode(metadata); err != nil {
 		os.Exit(93)
@@ -611,6 +706,7 @@ func mustResolveFakePackageWithModule(t *testing.T, module string) Installation 
 	}
 	mustSymlink(t, nodePath, filepath.Join(binDir, "node"))
 	mustSymlink(t, filepath.Join(packageRoot, "dist", "cli.js"), filepath.Join(binDir, "srt"))
+	mustWriteFakePlatformDependencies(t, binDir)
 	installation, err := NewInstallationResolver().Resolve(context.Background(), binDir)
 	if err != nil {
 		t.Fatalf("resolve fake bridge package: %v", err)

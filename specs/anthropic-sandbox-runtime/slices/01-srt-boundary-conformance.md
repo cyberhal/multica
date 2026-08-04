@@ -1,6 +1,16 @@
 # Slice 01 — SRT boundary conformance
 
-**Status:** pending
+**Status:** blocked on macOS process-tree semantics
+
+The real macOS and Linux filesystem, network, dependency, capability-loss,
+concurrency, and inherited-descendant lifecycle matrices pass. Linux retains
+detached descendants inside SRT's PID namespace. macOS SRT/Seatbelt has no
+equivalent kernel task handle: the current daemon-owned process marker cleans
+ordinary reparented descendants, but a process can deliberately remove an
+environment marker before detaching. That does not satisfy the locked
+"complete process tree" contract. Provider slices remain locked until the
+product contract accepts that residual, macOS is removed from the initial SRT
+platform set, or a stronger macOS containment primitive is selected.
 
 **Depends on:** Slice 00
 
@@ -31,7 +41,7 @@ The package also owns one conformance matrix used by tagged integration tests. P
 filesystem.denyRead      = []
 filesystem.allowRead     = []
 filesystem.allowWrite    = canonical WorkDir + TaskHome + TaskTemp + TaskStateDir + optional IssueStateDir
-filesystem.denyWrite     = /tmp/claude + /private/tmp/claude
+filesystem.denyWrite     = /tmp/claude + /private/tmp/claude + canonical WorkDir/.git
 filesystem.allowGitConfig = false
 
 network.allowedDomains   = []
@@ -43,6 +53,9 @@ ask callback             = allow every unmatched host:port
 
 - Launch the Node bridge with `HOME=TaskHome` and `CLAUDE_CODE_TMPDIR=TaskTemp` so SRT's HOME-relative and temp behavior resolve inside approved roots.
 - Preserve SRT mandatory protected writes and Unix-socket restrictions.
+- Deny the whole canonical `WorkDir/.git` path explicitly. This covers both a
+  normal checkout's metadata directory and a worktree's gitdir pointer file;
+  Git metadata writes remain owned by `git-mcp-server`.
 - Keep `filesystem.disabled`, weaker nested/network isolation, Apple Events, `allowAllUnixSockets`, broad Mach lookup, external proxy ports, TLS termination and credential masking unset.
 - Override child `NO_PROXY`/`no_proxy` after SRT's generated env to retain only sandbox-local `localhost`/`::1`; route the daemon-controlled host-loopback fixture through proxied `127.0.0.1`. The production daemon URL rewrite lands in Slice 09, but this exact split is proved here.
 - Parent proxy resolution happens before child proxy env replacement. Tests may use a fake parent proxy but must not print credentials.
@@ -56,6 +69,11 @@ MULTICA_RUN_SRT_INTEGRATION=1 go test -tags=srtintegration ./pkg/sandbox/srt \
 ```
 
 The harness creates disposable workspace/home/temp/state/control/sibling/real-home sentinels plus host and sandbox-local TCP fixtures. It uses no agent account and cleans all spawned processes/ports.
+Both mandatory global deny roots must exist so the negative cells exercise
+create/modify/delete rather than `ENOENT`. On an unprivileged Linux host where
+`/private` is absent, run the command inside a disposable user/mount namespace
+that materializes `/private/tmp/claude`; the NUC verification did this without
+changing the host root filesystem.
 
 ## Verification gates
 
@@ -83,7 +101,8 @@ The harness creates disposable workspace/home/temp/state/control/sibling/real-ho
 - Normal exit, cancel during initialize, graceful TERM, TERM-ignoring runtime, detached grandchild and forced KILL leave no Node bridge, shell, bwrap/apply-seccomp, socat, proxy listener or target descendant.
 - Cancellation stays within existing provider grace/WaitDelay budgets unless this slice records and justifies a contract change before provider migration.
 - Two concurrent tasks keep independent proxies, callbacks, policies and cleanup.
-- Missing `bwrap`, `socat`, or `rg`, disabled Linux user namespaces/AppArmor capability loss, SRT init/wrap error and unsupported platform all fail before target launch.
+- Missing `bwrap`, `socat`, `rg`, or the SRT lookup helper `which`, disabled Linux user namespaces/AppArmor capability loss, SRT init/wrap error and unsupported platform all fail before target launch.
+- Canonical Node/SRT/package/platform-dependency targets and every normalized daemon `PATH` directory are disjoint from all writable task roots. A safe-looking `PATH` entry whose dependency symlink resolves into a writable root is rejected; every selected launch revalidates the pinned executable identities before Node starts.
 - Windows returns the locked unsupported error before Node or SRT discovery.
 
 ## Provisional review tier

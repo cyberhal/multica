@@ -2,10 +2,12 @@ package srt
 
 import (
 	"context"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -25,6 +27,7 @@ func TestResolverAcceptsSupportedNPMSymlinkLayout(t *testing.T) {
 	mustWriteSupportedPackage(t, packageRoot)
 	mustSymlink(t, nodePath, filepath.Join(binDir, "node"))
 	mustSymlink(t, filepath.Join(packageRoot, "dist", "cli.js"), filepath.Join(binDir, "srt"))
+	mustWriteFakePlatformDependencies(t, binDir)
 
 	installation, err := NewInstallationResolver().Resolve(context.Background(), binDir)
 	if err != nil {
@@ -41,11 +44,139 @@ func TestResolverAcceptsSupportedNPMSymlinkLayout(t *testing.T) {
 	if installation.Version != SupportedVersion {
 		t.Fatalf("Version = %q, want %q", installation.Version, SupportedVersion)
 	}
-	if installation.NodeSHA256 == "" || installation.PackageSHA256 == "" {
+	canonicalBin, err := filepath.EvalSymlinks(binDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if installation.DaemonPath != canonicalBin {
+		t.Fatalf("DaemonPath = %q, want canonical %q", installation.DaemonPath, canonicalBin)
+	}
+	if installation.NodeSHA256 == "" || installation.PackageSHA256 == "" ||
+		len(installation.Dependencies) != len(platformDependencyPaths(runtime.GOOS)) {
 		t.Fatalf("installation identity is incomplete: %#v", installation)
+	}
+	for name, identity := range installation.Dependencies {
+		if identity.Path == "" || identity.SHA256 == "" {
+			t.Fatalf("dependency %q identity is incomplete: %#v", name, identity)
+		}
 	}
 	if err := installation.Revalidate(); err != nil {
 		t.Fatalf("Revalidate() error = %v", err)
+	}
+}
+
+func TestResolverCanonicalizesRelativeAndEmptyDaemonPATHEntries(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Anthropic SRT is intentionally unsupported on Windows")
+	}
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("repository test environment does not provide Node.js")
+	}
+	binDir := t.TempDir()
+	packageRoot := filepath.Join(t.TempDir(), "lib", "node_modules", "@anthropic-ai", "sandbox-runtime")
+	mustWriteSupportedPackage(t, packageRoot)
+	mustSymlink(t, nodePath, filepath.Join(binDir, "node"))
+	mustSymlink(t, filepath.Join(packageRoot, "dist", "cli.js"), filepath.Join(binDir, "srt"))
+	mustWriteFakePlatformDependencies(t, binDir)
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	relativeBin, err := filepath.Rel(cwd, binDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pathEnv := string(os.PathListSeparator) + string(os.PathListSeparator) + relativeBin
+	installation, err := NewInstallationResolver().Resolve(context.Background(), pathEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonicalCWD, err := filepath.EvalSymlinks(cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonicalBin, err := filepath.EvalSymlinks(binDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries := filepath.SplitList(installation.DaemonPath)
+	if len(entries) != 2 || entries[0] != canonicalCWD || entries[1] != canonicalBin {
+		t.Fatalf("normalized DaemonPath = %#v, want [%q %q]", entries, canonicalCWD, canonicalBin)
+	}
+	for _, entry := range entries {
+		if !filepath.IsAbs(entry) {
+			t.Fatalf("normalized DaemonPath retained relative entry %q", entry)
+		}
+	}
+}
+
+func TestValidateSupportedPlatformUsesAllowlist(t *testing.T) {
+	for _, supported := range []string{"darwin", "linux"} {
+		if err := validateSupportedPlatform(supported); err != nil {
+			t.Fatalf("validateSupportedPlatform(%q) = %v", supported, err)
+		}
+	}
+	for _, unsupported := range []string{"windows", "freebsd", "plan9"} {
+		if err := validateSupportedPlatform(unsupported); err == nil || !strings.Contains(err.Error(), unsupported) {
+			t.Fatalf("validateSupportedPlatform(%q) = %v", unsupported, err)
+		}
+	}
+}
+
+func TestPlatformDependencySurfacePinsHostBoundaryExecutables(t *testing.T) {
+	for _, test := range []struct {
+		goos  string
+		names []string
+	}{
+		{goos: "darwin", names: []string{"outer-shell", "which", "rg", "env", "sandbox-exec"}},
+		{goos: "linux", names: []string{"outer-shell", "which", "rg", "bwrap", "socat"}},
+	} {
+		dependencies := platformDependencyPaths(test.goos)
+		for _, name := range test.names {
+			if _, ok := dependencies[name]; !ok {
+				t.Fatalf("platformDependencyPaths(%q) omitted host executable %q", test.goos, name)
+			}
+		}
+	}
+}
+
+func TestLinuxSeccompArchitectureUsesExplicitAllowlist(t *testing.T) {
+	for goarch, want := range map[string]string{"amd64": "x64", "arm64": "arm64"} {
+		got, supported := linuxSeccompArchitecture(goarch)
+		if !supported || got != want {
+			t.Fatalf("linuxSeccompArchitecture(%q) = %q, %v; want %q, true", goarch, got, supported, want)
+		}
+	}
+	for _, goarch := range []string{"386", "riscv64", "ppc64le"} {
+		if got, supported := linuxSeccompArchitecture(goarch); supported || got != "" {
+			t.Fatalf("linuxSeccompArchitecture(%q) = %q, %v; want unsupported", goarch, got, supported)
+		}
+	}
+}
+
+func TestResolverRejectsMissingLinuxSeccompAssetBeforeModuleProbe(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux package asset contract")
+	}
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("repository test environment does not provide Node.js")
+	}
+	binDir := t.TempDir()
+	packageRoot := filepath.Join(t.TempDir(), "lib", "node_modules", "@anthropic-ai", "sandbox-runtime")
+	mustWriteSupportedPackage(t, packageRoot)
+	architecture, _ := linuxSeccompArchitecture(runtime.GOARCH)
+	asset := filepath.Join(packageRoot, "vendor", "seccomp", architecture, "apply-seccomp")
+	if err := os.Remove(asset); err != nil {
+		t.Fatal(err)
+	}
+	mustSymlink(t, nodePath, filepath.Join(binDir, "node"))
+	mustSymlink(t, filepath.Join(packageRoot, "dist", "cli.js"), filepath.Join(binDir, "srt"))
+	mustWriteFakePlatformDependencies(t, binDir)
+	_, err = NewInstallationResolver().Resolve(context.Background(), binDir)
+	if err == nil || !strings.Contains(err.Error(), "requires packaged Linux seccomp asset") {
+		t.Fatalf("Resolve() error = %v, want packaged seccomp asset failure", err)
 	}
 }
 
@@ -74,6 +205,37 @@ func TestInstallationRevalidateRejectsPackageIdentityDrift(t *testing.T) {
 	}
 }
 
+func TestModuleProbeUsesResolvedDaemonPATH(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Anthropic SRT is intentionally unsupported on Windows")
+	}
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("repository test environment does not provide Node.js")
+	}
+	probePath := t.TempDir()
+	modulePath := filepath.Join(t.TempDir(), "index.mjs")
+	module := `
+export const SandboxManager = {
+  initialize: async () => {},
+  wrapWithSandboxArgv: async () => ({argv: [], env: {}}),
+  checkDependencies: () => process.env.PATH === ` + strconv.Quote(probePath) + `
+    ? {errors: [], warnings: []}
+    : {errors: ['unexpected probe PATH'], warnings: []},
+  cleanupAfterCommand: () => {},
+  reset: async () => {},
+};
+export const SandboxRuntimeConfigSchema = {parse: (value) => value};
+`
+	if err := os.WriteFile(modulePath, []byte(module), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	moduleURL := (&url.URL{Scheme: "file", Path: filepath.ToSlash(modulePath)}).String()
+	if err := probeModule(context.Background(), nodePath, moduleURL, probePath); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestInstallationRevalidateRejectsNodeIdentityDrift(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Anthropic SRT is intentionally unsupported on Windows")
@@ -91,6 +253,7 @@ func TestInstallationRevalidateRejectsNodeIdentityDrift(t *testing.T) {
 		t.Fatal(err)
 	}
 	mustSymlink(t, filepath.Join(packageRoot, "dist", "cli.js"), filepath.Join(binDir, "srt"))
+	mustWriteFakePlatformDependencies(t, binDir)
 	installation, err := NewInstallationResolver().Resolve(context.Background(), binDir)
 	if err != nil {
 		t.Fatal(err)
@@ -101,6 +264,50 @@ func TestInstallationRevalidateRejectsNodeIdentityDrift(t *testing.T) {
 	err = installation.Revalidate()
 	if err == nil || !strings.Contains(err.Error(), "Node.js identity drift") {
 		t.Fatalf("Revalidate() error = %v, want Node.js identity drift", err)
+	}
+}
+
+func TestInstallationRevalidateRejectsDaemonPATHDrift(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Anthropic SRT is intentionally unsupported on Windows")
+	}
+	installation := mustResolveFakeBridgePackage(t)
+	installation.DaemonPath = "." + string(os.PathListSeparator) + installation.DaemonPath
+	err := installation.Revalidate()
+	if err == nil || !strings.Contains(err.Error(), "daemon PATH identity drifted") {
+		t.Fatalf("Revalidate() error = %v, want daemon PATH identity drift", err)
+	}
+}
+
+func TestInstallationRevalidateRejectsPlatformDependencyDrift(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Anthropic SRT is intentionally unsupported on Windows")
+	}
+	installation := mustResolveFakeBridgePackage(t)
+	var dependencyPath string
+	for _, identity := range installation.Dependencies {
+		if strings.Contains(identity.Path, installation.DaemonPath) {
+			dependencyPath = identity.Path
+			break
+		}
+	}
+	if dependencyPath == "" {
+		t.Fatal("fixture has no mutable daemon PATH dependency")
+	}
+	file, err := os.OpenFile(dependencyPath, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteString("# drift\n"); err != nil {
+		_ = file.Close()
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	err = installation.Revalidate()
+	if err == nil || !strings.Contains(err.Error(), "platform dependency identity drifted") {
+		t.Fatalf("Revalidate() error = %v, want platform dependency identity drift", err)
 	}
 }
 
@@ -257,6 +464,7 @@ func TestResolverRejectsUnsupportedInstallationsActionably(t *testing.T) {
 			mustWriteSupportedPackage(t, packageRoot)
 			mustSymlink(t, realNode, filepath.Join(binDir, "node"))
 			mustSymlink(t, filepath.Join(packageRoot, "dist", "cli.js"), filepath.Join(binDir, "srt"))
+			mustWriteFakePlatformDependencies(t, binDir)
 			test.mutate(t, binDir, packageRoot)
 
 			_, err := NewInstallationResolver().Resolve(context.Background(), binDir)
@@ -285,7 +493,12 @@ func replaceManifestText(t *testing.T, packageRoot, old, replacement string) {
 
 func mustWriteSupportedPackage(t *testing.T, root string) {
 	t.Helper()
-	for _, dir := range []string{filepath.Join(root, "dist"), filepath.Join(root, "vendor", "seccomp")} {
+	directories := []string{filepath.Join(root, "dist"), filepath.Join(root, "vendor", "seccomp")}
+	if runtime.GOOS == "linux" {
+		architecture, _ := linuxSeccompArchitecture(runtime.GOARCH)
+		directories = append(directories, filepath.Join(root, "vendor", "seccomp", architecture))
+	}
+	for _, dir := range directories {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -311,10 +524,14 @@ export const SandboxRuntimeConfigSchema = {parse: (value) => value};
 `,
 		filepath.Join("vendor", "seccomp", "fixture.txt"): "fixture\n",
 	}
+	if runtime.GOOS == "linux" {
+		architecture, _ := linuxSeccompArchitecture(runtime.GOARCH)
+		files[filepath.Join("vendor", "seccomp", architecture, "apply-seccomp")] = "#!/bin/sh\nexit 0\n"
+	}
 	for name, contents := range files {
 		path := filepath.Join(root, name)
 		mode := os.FileMode(0o644)
-		if filepath.Base(path) == "cli.js" {
+		if filepath.Base(path) == "cli.js" || filepath.Base(path) == "apply-seccomp" {
 			mode = 0o755
 		}
 		if err := os.WriteFile(path, []byte(contents), mode); err != nil {
@@ -327,5 +544,18 @@ func mustSymlink(t *testing.T, oldname, newname string) {
 	t.Helper()
 	if err := os.Symlink(oldname, newname); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func mustWriteFakePlatformDependencies(t *testing.T, binDir string) {
+	t.Helper()
+	for name, fixedPath := range platformDependencyPaths(runtime.GOOS) {
+		if fixedPath != "" {
+			continue
+		}
+		path := filepath.Join(binDir, name)
+		if err := os.WriteFile(path, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

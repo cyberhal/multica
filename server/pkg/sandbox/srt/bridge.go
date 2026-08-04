@@ -3,6 +3,7 @@ package srt
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	_ "embed"
 	"encoding/hex"
@@ -14,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -23,31 +25,38 @@ import (
 )
 
 const (
-	bridgeFilename    = "bridge.mjs"
-	statusOutputLimit = 64 << 10
+	bridgeFilename             = "bridge.mjs"
+	statusOutputLimit          = 64 << 10
+	processBoundaryEnvironment = "MULTICA_PROCESS_BOUNDARY_ID"
 )
 
 //go:embed bridge.mjs
 var embeddedBridge []byte
 
 type bridgeLauncher struct {
-	installation  Installation
-	bridgePath    string
-	bridgeSHA256  string
-	runtimeConfig json.RawMessage
-	controlGuard  *controlDirectoryGuard
+	installation          Installation
+	bridgePath            string
+	bridgeSHA256          string
+	runtimeConfig         json.RawMessage
+	controlGuard          *controlDirectoryGuard
+	allowUnmatchedNetwork bool
+	cleanupMarked         func(string, time.Duration) error
+	wrapperEnvironment    map[string]string
 }
 
 type bridgeLaunchContract struct {
-	ModuleURL string          `json:"moduleURL"`
-	Config    json.RawMessage `json:"config"`
-	Target    bridgeTarget    `json:"target"`
+	ModuleURL             string          `json:"moduleURL"`
+	Config                json.RawMessage `json:"config"`
+	AllowUnmatchedNetwork bool            `json:"allowUnmatchedNetwork"`
+	Target                bridgeTarget    `json:"target"`
 }
 
 type bridgeTarget struct {
 	Executable string   `json:"executable"`
 	Args       []string `json:"args"`
 	Dir        string   `json:"dir"`
+	Env        []string `json:"env"`
+	BaseEnv    []string `json:"baseEnv"`
 }
 
 type bridgeStatus struct {
@@ -59,8 +68,20 @@ type bridgeStatus struct {
 }
 
 func newBridgeLauncher(installation Installation, controlDir string, runtimeConfig json.RawMessage) (agent.RuntimeProcessLauncher, error) {
-	if runtime.GOOS == "windows" {
-		return nil, errors.New("anthropic-srt is unsupported on Windows; refusing to create bridge launcher")
+	return newBridgeLauncherConfigured(installation, controlDir, runtimeConfig, true, func(string, time.Duration) error { return nil })
+}
+
+func newBridgeLauncherWithNetworkCallback(installation Installation, controlDir string, runtimeConfig json.RawMessage, allowUnmatchedNetwork bool) (agent.RuntimeProcessLauncher, error) {
+	return newBridgeLauncherConfigured(installation, controlDir, runtimeConfig, allowUnmatchedNetwork, cleanupMarkedProcesses)
+}
+
+func newBridgeLauncherConfigured(installation Installation, controlDir string, runtimeConfig json.RawMessage, allowUnmatchedNetwork bool, cleanupMarked func(string, time.Duration) error) (agent.RuntimeProcessLauncher, error) {
+	return newBridgeLauncherConfiguredWithEnvironment(installation, controlDir, runtimeConfig, allowUnmatchedNetwork, cleanupMarked, nil)
+}
+
+func newBridgeLauncherConfiguredWithEnvironment(installation Installation, controlDir string, runtimeConfig json.RawMessage, allowUnmatchedNetwork bool, cleanupMarked func(string, time.Duration) error, wrapperEnvironment map[string]string) (agent.RuntimeProcessLauncher, error) {
+	if err := validateSupportedPlatform(runtime.GOOS); err != nil {
+		return nil, err
 	}
 	if err := installation.Revalidate(); err != nil {
 		return nil, err
@@ -76,12 +97,16 @@ func newBridgeLauncher(installation Installation, controlDir string, runtimeConf
 	if err != nil {
 		return nil, err
 	}
+	installation.Dependencies = cloneExecutableIdentities(installation.Dependencies)
 	return &bridgeLauncher{
-		installation:  installation,
-		bridgePath:    bridgePath,
-		bridgeSHA256:  bridgeSHA,
-		runtimeConfig: append(json.RawMessage(nil), runtimeConfig...),
-		controlGuard:  &controlDirectoryGuard{path: canonicalDir},
+		installation:          installation,
+		bridgePath:            bridgePath,
+		bridgeSHA256:          bridgeSHA,
+		runtimeConfig:         append(json.RawMessage(nil), runtimeConfig...),
+		controlGuard:          &controlDirectoryGuard{path: canonicalDir},
+		allowUnmatchedNetwork: allowUnmatchedNetwork,
+		cleanupMarked:         cleanupMarked,
+		wrapperEnvironment:    cloneEnvironmentMap(wrapperEnvironment),
 	}, nil
 }
 
@@ -110,6 +135,10 @@ func (l *bridgeLauncher) Prepare(ctx context.Context, spec agent.RuntimeProcessS
 	if err != nil {
 		return nil, fmt.Errorf("resolve anthropic-srt target cwd %q: %w", spec.Dir, err)
 	}
+	boundaryID, err := newProcessBoundaryID()
+	if err != nil {
+		return nil, err
+	}
 
 	controlRead, controlWrite, err := os.Pipe()
 	if err != nil {
@@ -127,18 +156,23 @@ func (l *bridgeLauncher) Prepare(ctx context.Context, spec agent.RuntimeProcessS
 		return nil, fmt.Errorf("create anthropic-srt signal pipe: %w", err)
 	}
 
+	targetEnvironment := boundaryProcessEnvironment(spec.Env, boundaryID)
+	wrapperEnvironment := trustedBridgeEnvironment(os.Environ(), l.installation.DaemonPath, l.wrapperEnvironment, boundaryID)
 	contract := bridgeLaunchContract{
-		ModuleURL: l.installation.ModuleURL,
-		Config:    append(json.RawMessage(nil), l.runtimeConfig...),
+		ModuleURL:             l.installation.ModuleURL,
+		Config:                append(json.RawMessage(nil), l.runtimeConfig...),
+		AllowUnmatchedNetwork: l.allowUnmatchedNetwork,
 		Target: bridgeTarget{
 			Executable: executable,
 			Args:       append([]string{}, spec.Args...),
 			Dir:        dir,
+			Env:        targetEnvironment,
+			BaseEnv:    append([]string(nil), wrapperEnvironment...),
 		},
 	}
 	cmd := exec.Command(l.installation.NodePath, l.bridgePath)
 	cmd.Dir = dir
-	cmd.Env = sanitizeBridgeEnvironment(spec.Env)
+	cmd.Env = wrapperEnvironment
 	cmd.ExtraFiles = []*os.File{controlRead, statusWrite, signalRead}
 	cmd.WaitDelay = spec.Termination.WaitDelay
 	configureBridgeProcess(cmd)
@@ -164,7 +198,11 @@ func (l *bridgeLauncher) Prepare(ctx context.Context, spec agent.RuntimeProcessS
 		cmd:            cmd,
 		contract:       contract,
 		termination:    spec.Termination,
+		boundaryID:     boundaryID,
+		cleanupMarked:  l.cleanupMarked,
 		signalTree:     signalBridgeTree,
+		snapshotTree:   snapshotBridgeTree,
+		signalSnapshot: signalProcessSnapshot,
 		controlRead:    controlRead,
 		controlWrite:   controlWrite,
 		statusRead:     statusRead,
@@ -212,13 +250,17 @@ func (g *controlDirectoryGuard) acquire() (func() error, error) {
 }
 
 type bridgeProcess struct {
-	installation Installation
-	bridgePath   string
-	bridgeSHA256 string
-	cmd          *exec.Cmd
-	contract     bridgeLaunchContract
-	termination  agent.TerminationPolicy
-	signalTree   func(int, syscall.Signal) error
+	installation   Installation
+	bridgePath     string
+	bridgeSHA256   string
+	cmd            *exec.Cmd
+	contract       bridgeLaunchContract
+	termination    agent.TerminationPolicy
+	boundaryID     string
+	cleanupMarked  func(string, time.Duration) error
+	signalTree     func(int, syscall.Signal) error
+	snapshotTree   func(int) ([]processIdentity, error)
+	signalSnapshot func([]processIdentity, syscall.Signal) error
 
 	controlRead    *os.File
 	controlWrite   *os.File
@@ -430,7 +472,10 @@ func (p *bridgeProcess) startWait() {
 	go func() {
 		err := p.cmd.Wait()
 		if p.cmd.Process != nil {
-			err = errors.Join(err, cleanupBridgeProcessGroup(p.cmd.Process.Pid, p.termination.WaitDelay))
+			err = errors.Join(
+				err,
+				p.cleanupMarked(p.boundaryID, p.termination.WaitDelay),
+			)
 		}
 		p.mu.Lock()
 		p.waitErr = err
@@ -480,16 +525,13 @@ func (p *bridgeProcess) terminate(ctx context.Context) error {
 	var cleanupErrors []error
 	switch p.termination.Mode {
 	case agent.TerminationImmediateTreeKill:
-		if err := p.signalTarget(syscall.SIGKILL); err != nil {
-			cleanupErrors = append(cleanupErrors, err)
-		}
-		if err := p.signalTree(bridgePID, syscall.SIGKILL); err != nil {
+		if err := p.killReadyTree(bridgePID); err != nil {
 			cleanupErrors = append(cleanupErrors, err)
 		}
 	case agent.TerminationGracefulThenTreeKill:
 		gracefulDelivered := true
-		if err := p.signalTarget(syscall.SIGTERM); err != nil {
-			cleanupErrors = append(cleanupErrors, err)
+		gracefulSignalErr := p.signalTarget(syscall.SIGTERM)
+		if gracefulSignalErr != nil {
 			gracefulDelivered = false
 		}
 		if gracefulDelivered {
@@ -510,11 +552,12 @@ func (p *bridgeProcess) terminate(ctx context.Context) error {
 				}
 			}
 		}
-		if err := p.signalTarget(syscall.SIGKILL); err != nil {
-			cleanupErrors = append(cleanupErrors, err)
+		killErr := p.killReadyTree(bridgePID)
+		if killErr != nil {
+			cleanupErrors = append(cleanupErrors, killErr)
 		}
-		if err := p.signalTree(bridgePID, syscall.SIGKILL); err != nil {
-			cleanupErrors = append(cleanupErrors, err)
+		if gracefulSignalErr != nil && !(killErr == nil && isSignalChannelClosed(gracefulSignalErr)) {
+			cleanupErrors = append(cleanupErrors, gracefulSignalErr)
 		}
 	}
 
@@ -530,6 +573,55 @@ func (p *bridgeProcess) terminate(ctx context.Context) error {
 		cleanupErrors = append(cleanupErrors, err)
 	}
 	return errors.Join(cleanupErrors...)
+}
+
+func (p *bridgeProcess) killReadyTree(bridgePID int) error {
+	// Snapshot before signaling the target leader. A detached descendant can
+	// otherwise be reparented between the inner private-group KILL and the
+	// daemon's later PPID walk.
+	pids, snapshotErr := p.snapshotTree(bridgePID)
+	targetErr := p.signalTarget(syscall.SIGKILL)
+	// Kill the identity-checked pre-signal descendants immediately. The outer
+	// bridge stays alive so SandboxManager can observe wrapper exit and remove
+	// its sockets. Delaying signals to bare PIDs risks killing unrelated
+	// processes after PID reuse.
+	descendants := make([]processIdentity, 0, len(pids))
+	for _, process := range pids {
+		if process.PID != bridgePID {
+			descendants = append(descendants, process)
+		}
+	}
+	snapshotSignalErr := p.signalSnapshot(descendants, syscall.SIGKILL)
+	// Give the bridge a bounded opportunity to observe target exit and run
+	// SandboxManager cleanup. Killing the outer group immediately strands SRT
+	// proxy sockets even though every process is gone.
+	cleanupWindow := min(p.termination.WaitDelay, time.Second)
+	cleanupTimer := time.NewTimer(cleanupWindow)
+	cleanedNaturally := false
+	select {
+	case <-p.waitDone:
+		cleanedNaturally = true
+		if !cleanupTimer.Stop() {
+			<-cleanupTimer.C
+		}
+	case <-cleanupTimer.C:
+	}
+	var treeErr error
+	if !cleanedNaturally {
+		treeErr = p.signalTree(bridgePID, syscall.SIGKILL)
+	}
+	// A real SRT wrapper may close the forwarded acknowledgement channel as
+	// soon as SIGKILL takes effect. A successful pre-KILL host snapshot still
+	// gives the daemon a complete cleanup set; only suppress those expected
+	// channel-close diagnostics, not protocol errors.
+	if snapshotErr == nil && isSignalChannelClosed(targetErr) {
+		targetErr = nil
+	}
+	return errors.Join(snapshotErr, targetErr, snapshotSignalErr, treeErr)
+}
+
+func isSignalChannelClosed(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, syscall.EPIPE)
 }
 
 func (p *bridgeProcess) signalTarget(signal syscall.Signal) error {
@@ -699,6 +791,75 @@ func sanitizeBridgeEnvironment(env []string) []string {
 		clean = append(clean, entry)
 	}
 	return clean
+}
+
+func boundaryProcessEnvironment(env []string, boundaryID string) []string {
+	return mergeBridgeEnvironment(
+		sanitizeBridgeEnvironment(env),
+		map[string]string{processBoundaryEnvironment: boundaryID},
+	)
+}
+
+func trustedBridgeEnvironment(daemonEnvironment []string, daemonPath string, policyEnvironment map[string]string, boundaryID string) []string {
+	overrides := map[string]string{
+		"PATH":                     daemonPath,
+		processBoundaryEnvironment: boundaryID,
+	}
+	for _, name := range []string{"HOME", "TMPDIR", "CLAUDE_CODE_TMPDIR"} {
+		if value, ok := policyEnvironment[name]; ok {
+			overrides[name] = value
+		}
+	}
+	return mergeBridgeEnvironment(sanitizeBridgeEnvironment(daemonEnvironment), overrides)
+}
+
+func mergeBridgeEnvironment(base []string, overrides map[string]string, remove ...string) []string {
+	dropped := make(map[string]struct{}, len(remove)+len(overrides))
+	for name := range overrides {
+		dropped[name] = struct{}{}
+	}
+	for _, name := range remove {
+		dropped[name] = struct{}{}
+	}
+	result := make([]string, 0, len(base)+len(overrides))
+	for _, entry := range base {
+		name, _, ok := strings.Cut(entry, "=")
+		if !ok || name == "" {
+			continue
+		}
+		if _, drop := dropped[name]; drop {
+			continue
+		}
+		result = append(result, entry)
+	}
+	names := make([]string, 0, len(overrides))
+	for name := range overrides {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		result = append(result, name+"="+overrides[name])
+	}
+	return result
+}
+
+func cloneEnvironmentMap(environment map[string]string) map[string]string {
+	if environment == nil {
+		return nil
+	}
+	clone := make(map[string]string, len(environment))
+	for name, value := range environment {
+		clone[name] = value
+	}
+	return clone
+}
+
+func newProcessBoundaryID() (string, error) {
+	buffer := make([]byte, 16)
+	if _, err := rand.Read(buffer); err != nil {
+		return "", fmt.Errorf("create anthropic-srt process boundary identity: %w", err)
+	}
+	return hex.EncodeToString(buffer), nil
 }
 
 func sanitizeBridgeError(message string) string {

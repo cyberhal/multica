@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/multica-ai/multica/server/pkg/agent"
+	tasksandbox "github.com/multica-ai/multica/server/pkg/sandbox"
 )
 
 func TestInstalledSRTBridge(t *testing.T) {
@@ -34,29 +35,15 @@ func TestInstalledSRTBridge(t *testing.T) {
 	taskTemp := mustCanonicalShortTempDir(t)
 	stateDir := mustCanonicalTempDir(t)
 	controlDir := mustCanonicalTempDir(t)
-	config, err := json.Marshal(map[string]any{
-		"network": map[string]any{
-			"allowedDomains":    []string{},
-			"deniedDomains":     []string{},
-			"strictAllowlist":   false,
-			"allowLocalBinding": true,
-		},
-		"filesystem": map[string]any{
-			"denyRead":  []string{},
-			"allowRead": []string{},
-			"allowWrite": []string{
-				workDir,
-				taskHome,
-				taskTemp,
-				stateDir,
-			},
-			"denyWrite": []string{"/tmp/claude", "/private/tmp/claude"},
-		},
-	})
+	paths, err := tasksandbox.NewTaskPaths(workDir, taskHome, taskTemp, controlDir, stateDir, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	launcher, err := newBridgeLauncher(installation, controlDir, config)
+	policy, err := NewPolicy(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	launcher, err := NewLauncher(installation, policy)
 	if err != nil {
 		t.Fatal(err)
 	}

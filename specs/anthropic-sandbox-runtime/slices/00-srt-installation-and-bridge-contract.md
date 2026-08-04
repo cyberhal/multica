@@ -56,8 +56,13 @@ Create `server/pkg/sandbox/srt` as the sole SRT adapter owner:
 
 ```go
 type Installation struct {
-    NodePath, SRTBinPath, PackageRoot, ModuleURL string
-    Version, NodeSHA256, PackageSHA256          string
+    NodePath, SRTBinPath, PackageRoot, ModuleURL, DaemonPath string
+    Version, NodeSHA256, PackageSHA256                      string
+    Dependencies map[string]ExecutableIdentity
+}
+
+type ExecutableIdentity struct {
+    Path, SHA256 string
 }
 
 type InstallationResolver interface {
@@ -65,20 +70,35 @@ type InstallationResolver interface {
 }
 ```
 
-The package embeds a small `bridge.mjs`. A daemon-owned, non-writable control directory materializes it; the target launch contract travels as JSON over a dedicated inherited fd (fd 3 on Unix), not stdin, argv, a writable file, or an env value. The Node process inherits the final child environment, reads and closes the control fd, removes all `MULTICA_SRT_*` controls before spawning the target, and reserves stdout exclusively for the runtime.
+The package embeds a small `bridge.mjs`. A daemon-owned, non-writable control
+directory materializes it; the target launch contract travels as JSON over a
+dedicated inherited fd (fd 3 on Unix), not stdin, argv, a writable file, or an
+env value. The unsandboxed Node process inherits only the trusted wrapper
+environment. Requested target env stays in the fd payload until the inner
+sandboxed supervisor removes `MULTICA_SRT_*` controls and spawns the target.
+Stdout remains exclusively reserved for the runtime.
 
 ## Locked implementation decisions
 
-- Resolve `node` and `srt` from the daemon PATH, canonicalize both, and require Node `>=20.11`.
+- Normalize every daemon PATH directory to an existing canonical absolute path
+  before resolving `node`, `srt`, or platform dependencies; store that trusted
+  PATH in the installation identity and require Node `>=20.11`.
 - Resolve `srt` to a package layout whose canonical target is the package `dist/cli.js`; locate and parse the adjacent `package.json`, require package name `@anthropic-ai/sandbox-runtime`, version `0.0.67`, and explicit `dist/index.js` exports.
 - Import the canonical file URL for `dist/index.js`; never use a bare global-package import and never trust `srt --version`.
-- Capture the canonical Node executable digest plus a deterministic SHA-256 identity over `package.json`, executable `dist/`, packaged `vendor/`, and the installed dependency closure under `node_modules/`, rejecting unexpected symlink escapes. Hashing only `index.js` is insufficient because it imports the rest of SRT, platform helpers, and JavaScript dependencies. Revalidate immediately before each selected launch (a metadata cache may avoid re-reading unchanged files); identity drift is terminal.
+- Capture the canonical Node executable digest plus a deterministic SHA-256 identity over `package.json`, executable `dist/`, packaged `vendor/`, and the installed dependency closure under `node_modules/`, rejecting unexpected symlink escapes. Also resolve and hash the canonical host executable surface of the pinned release: fixed outer `/bin/bash`, `which`, `rg`, plus PATH-resolved `env` and fixed `sandbox-exec` on macOS or `bwrap`/`socat` on Linux. Hashing only `index.js` is insufficient because it imports the rest of SRT, platform helpers, and JavaScript dependencies. Revalidate immediately before each selected launch (a metadata cache may avoid re-reading unchanged files); identity drift is terminal.
 - The bridge uses `SandboxManager.initialize(config, callback)` and `wrapWithSandboxArgv`. The callback is present in the private launch contract even though boundary behavior is proved in Slice 01.
 - Convert structured target argv to SRT's command string with one audited POSIX quoting function. Do not invoke `shell: true` around unquoted user strings.
-- Spawn the wrapped descriptor with `shell: false`, transparent stdio, exact cwd, and the environment returned by SRT after applying daemon-owned child overrides. `Start` waits on a separate bridge status fd and returns only after SRT initialize/wrap and target spawn have acknowledged readiness.
+- Launch the unsandboxed Node/SRT wrapper only with daemon-trusted env, the
+  normalized daemon PATH, and policy-owned HOME/temp. Carry the requested
+  target env in the control fd and apply it only inside the wrapped supervisor,
+  preserving SRT-generated proxy/CA variables. Spawn the wrapped descriptor
+  with `shell: false`, transparent stdio and exact cwd. `Start` waits on a
+  separate bridge status fd and returns only after SRT initialize/wrap and
+  target spawn have acknowledged readiness.
 - One Node bridge process per task. SRT's module-global manager/proxy state is never shared between concurrent tasks.
 - SRT/bridge diagnostics go only to stderr and must be bounded/sanitized. No prompt, token, full env, URL query, or control payload is logged.
 - Unsupported install layouts fail with the observed canonical paths and remediation, not a guessed alternate import. Support for another layout/version is a later explicit expansion backed by this slice's same test matrix.
+- Linux accepts only x86_64/arm64 when the matching executable package-local `vendor/seccomp/<arch>/apply-seccomp` asset is present and contained by the hashed package root. Reject an incomplete asset set before wrapping so SRT cannot enter its pre-boundary bare `npm root -g` fallback.
 
 ## Runnable artifact
 

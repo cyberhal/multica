@@ -245,12 +245,8 @@ func TestBridgePrivateTargetKillSurvivesEnumerationFailure(t *testing.T) {
 	if !ok {
 		t.Fatalf("prepared process type = %T, want *bridgeProcess", process)
 	}
-	bridge.signalTree = func(rootPID int, signal syscall.Signal) error {
-		groupErr := syscall.Kill(-rootPID, signal)
-		if errors.Is(groupErr, syscall.ESRCH) {
-			groupErr = nil
-		}
-		return errors.Join(errors.New("fixture process enumeration failed"), groupErr)
+	bridge.snapshotTree = func(_ int) ([]processIdentity, error) {
+		return nil, errors.New("fixture process enumeration failed")
 	}
 	t.Cleanup(func() { _ = process.Finish() })
 	if err := process.Start(context.Background()); err != nil {
@@ -263,6 +259,23 @@ func TestBridgePrivateTargetKillSurvivesEnumerationFailure(t *testing.T) {
 	}
 	if !waitForProcessExit(pid, 3*time.Second) {
 		t.Fatalf("private target pid %d survived enumeration failure fallback", pid)
+	}
+}
+
+func TestSignalProcessIdentityRejectsPIDReuse(t *testing.T) {
+	identity, exists, err := currentProcessIdentity(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !exists {
+		t.Fatal("current process identity was not found")
+	}
+	if err := signalProcessIdentity(identity, syscall.Signal(0)); err != nil {
+		t.Fatalf("matching process identity rejected: %v", err)
+	}
+	identity.Started += "-reused"
+	if err := signalProcessIdentity(identity, syscall.SIGKILL); err == nil || !strings.Contains(err.Error(), "identity changed") {
+		t.Fatalf("reused process identity error = %v", err)
 	}
 }
 

@@ -30,15 +30,25 @@ const (
 )
 
 // Installation is the canonical identity of one supported SRT installation.
-// Every selected launch revalidates both digests before starting the bridge.
+// Every selected launch revalidates its package and executable identities
+// before starting the bridge.
 type Installation struct {
 	NodePath      string
 	SRTBinPath    string
 	PackageRoot   string
 	ModuleURL     string
 	Version       string
+	DaemonPath    string
 	NodeSHA256    string
 	PackageSHA256 string
+	Dependencies  map[string]ExecutableIdentity
+}
+
+// ExecutableIdentity pins one host-side executable invoked before or while
+// constructing the SRT boundary.
+type ExecutableIdentity struct {
+	Path   string
+	SHA256 string
 }
 
 // InstallationResolver locates and validates one user-installed SRT package.
@@ -63,11 +73,15 @@ type packageManifest struct {
 }
 
 func (installationResolver) Resolve(ctx context.Context, pathEnv string) (Installation, error) {
-	if runtime.GOOS == "windows" {
-		return Installation{}, errors.New("anthropic-srt is unsupported on Windows; select legacy sandboxing")
+	if err := validateSupportedPlatform(runtime.GOOS); err != nil {
+		return Installation{}, err
 	}
 
-	nodeFound, err := lookPathIn(pathEnv, "node")
+	daemonPath, err := normalizeDaemonPath(pathEnv)
+	if err != nil {
+		return Installation{}, fmt.Errorf("normalize daemon PATH for anthropic-srt: %w", err)
+	}
+	nodeFound, err := lookPathIn(daemonPath, "node")
 	if err != nil {
 		return Installation{}, fmt.Errorf("anthropic-srt requires Node.js >=20.11 on daemon PATH: %w", err)
 	}
@@ -82,13 +96,12 @@ func (installationResolver) Resolve(ctx context.Context, pathEnv string) (Instal
 	if err := validateNodeVersion(ctx, nodePath); err != nil {
 		return Installation{}, err
 	}
-	if runtime.GOOS == "darwin" {
-		if info, statErr := os.Stat("/usr/bin/sandbox-exec"); statErr != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
-			return Installation{}, errors.New("anthropic-srt requires executable /usr/bin/sandbox-exec on macOS")
-		}
+	dependencies, err := resolvePlatformDependencies(daemonPath)
+	if err != nil {
+		return Installation{}, err
 	}
 
-	srtFound, err := lookPathIn(pathEnv, "srt")
+	srtFound, err := lookPathIn(daemonPath, "srt")
 	if err != nil {
 		return Installation{}, fmt.Errorf("anthropic-srt requires @anthropic-ai/sandbox-runtime@%s on daemon PATH: %w", SupportedVersion, err)
 	}
@@ -101,6 +114,9 @@ func (installationResolver) Resolve(ctx context.Context, pathEnv string) (Instal
 	}
 
 	packageRoot := filepath.Dir(filepath.Dir(srtBinPath))
+	if err := validateLinuxSeccompAsset(packageRoot); err != nil {
+		return Installation{}, err
+	}
 	packageSHA, err := hashPackageSurface(packageRoot)
 	if err != nil {
 		return Installation{}, fmt.Errorf("hash srt package %q before semantic probe: %w", packageRoot, err)
@@ -131,7 +147,7 @@ func (installationResolver) Resolve(ctx context.Context, pathEnv string) (Instal
 		return Installation{}, fmt.Errorf("reject srt module symlink escape: %q resolves outside package root %q", modulePath, packageRoot)
 	}
 	moduleURL := (&url.URL{Scheme: "file", Path: filepath.ToSlash(modulePath)}).String()
-	if err := probeModule(ctx, nodePath, moduleURL); err != nil {
+	if err := probeModule(ctx, nodePath, moduleURL, daemonPath); err != nil {
 		return Installation{}, fmt.Errorf("validate srt library %q: %w", modulePath, err)
 	}
 	nodeSHAAfter, err := hashFile(nodePath)
@@ -148,6 +164,13 @@ func (installationResolver) Resolve(ctx context.Context, pathEnv string) (Instal
 	if packageSHAAfter != packageSHA {
 		return Installation{}, fmt.Errorf("srt package identity changed while probing %q; retry from a stable installation", packageRoot)
 	}
+	dependenciesAfter, err := resolvePlatformDependencies(daemonPath)
+	if err != nil {
+		return Installation{}, fmt.Errorf("revalidate anthropic-srt platform dependencies after probe: %w", err)
+	}
+	if !sameExecutableIdentities(dependencies, dependenciesAfter) {
+		return Installation{}, errors.New("anthropic-srt platform dependency identity changed while probing; retry from stable daemon dependencies")
+	}
 
 	return Installation{
 		NodePath:      nodePath,
@@ -155,16 +178,190 @@ func (installationResolver) Resolve(ctx context.Context, pathEnv string) (Instal
 		PackageRoot:   packageRoot,
 		ModuleURL:     moduleURL,
 		Version:       manifest.Version,
+		DaemonPath:    daemonPath,
 		NodeSHA256:    nodeSHA,
 		PackageSHA256: packageSHA,
+		Dependencies:  cloneExecutableIdentities(dependencies),
 	}, nil
+}
+
+func platformDependencyPaths(goos string) map[string]string {
+	// This is the complete host-side executable surface used by the pinned
+	// @anthropic-ai/sandbox-runtime release. Keep it explicit so upgrades must
+	// re-audit and re-pin every command the library can invoke.
+	dependencies := map[string]string{
+		"outer-shell": "/bin/bash",
+		"which":       "",
+		"rg":          "",
+	}
+	switch goos {
+	case "darwin":
+		// macOS's generated outer command looks up bare `env` before
+		// sandbox-exec applies Seatbelt.
+		dependencies["env"] = ""
+		dependencies["sandbox-exec"] = "/usr/bin/sandbox-exec"
+	case "linux":
+		dependencies["bwrap"] = ""
+		dependencies["socat"] = ""
+	}
+	return dependencies
+}
+
+func resolvePlatformDependencies(daemonPath string) (map[string]ExecutableIdentity, error) {
+	dependencies := make(map[string]ExecutableIdentity)
+	required := platformDependencyPaths(runtime.GOOS)
+	names := make([]string, 0, len(required))
+	for name := range required {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		fixedPath := required[name]
+		found := fixedPath
+		var err error
+		if found == "" {
+			found, err = lookPathIn(daemonPath, name)
+			if err != nil {
+				return nil, fmt.Errorf("anthropic-srt requires executable %s on daemon PATH: %w", name, err)
+			}
+		}
+		path, err := canonicalFile(found)
+		if err != nil {
+			return nil, fmt.Errorf("resolve anthropic-srt dependency %s at %q: %w", name, found, err)
+		}
+		info, err := os.Stat(path)
+		if err != nil || info.Mode().Perm()&0o111 == 0 {
+			return nil, fmt.Errorf("anthropic-srt dependency %s at %q is not executable", name, path)
+		}
+		digest, err := hashFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("hash anthropic-srt dependency %s at %q: %w", name, path, err)
+		}
+		dependencies[name] = ExecutableIdentity{Path: path, SHA256: digest}
+	}
+	return dependencies, nil
+}
+
+func sameExecutableIdentities(left, right map[string]ExecutableIdentity) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for name, identity := range left {
+		if right[name] != identity {
+			return false
+		}
+	}
+	return true
+}
+
+func cloneExecutableIdentities(source map[string]ExecutableIdentity) map[string]ExecutableIdentity {
+	clone := make(map[string]ExecutableIdentity, len(source))
+	for name, identity := range source {
+		clone[name] = identity
+	}
+	return clone
+}
+
+func validateLinuxSeccompAsset(packageRoot string) error {
+	if runtime.GOOS != "linux" {
+		return nil
+	}
+	architecture, supported := linuxSeccompArchitecture(runtime.GOARCH)
+	if !supported {
+		return fmt.Errorf("anthropic-srt is unsupported on linux/%s; the pinned package requires x86_64 or arm64 seccomp assets", runtime.GOARCH)
+	}
+	assetPath := filepath.Join(packageRoot, "vendor", "seccomp", architecture, "apply-seccomp")
+	canonicalAsset, err := canonicalFile(assetPath)
+	if err != nil {
+		return fmt.Errorf("anthropic-srt requires packaged Linux seccomp asset %q: %w", assetPath, err)
+	}
+	if !pathWithin(packageRoot, canonicalAsset) {
+		return fmt.Errorf("reject Linux seccomp asset symlink escape: %q resolves outside package root %q", assetPath, packageRoot)
+	}
+	info, err := os.Stat(canonicalAsset)
+	if err != nil || info.Mode().Perm()&0o111 == 0 {
+		return fmt.Errorf("anthropic-srt Linux seccomp asset %q is not executable", canonicalAsset)
+	}
+	return nil
+}
+
+func linuxSeccompArchitecture(goarch string) (string, bool) {
+	switch goarch {
+	case "amd64":
+		return "x64", true
+	case "arm64":
+		return "arm64", true
+	default:
+		return "", false
+	}
+}
+
+func normalizeDaemonPath(pathEnv string) (string, error) {
+	base, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	seen := make(map[string]struct{})
+	paths := make([]string, 0, len(filepath.SplitList(pathEnv)))
+	for _, entry := range filepath.SplitList(pathEnv) {
+		if entry == "" {
+			entry = base
+		} else if !filepath.IsAbs(entry) {
+			entry = filepath.Join(base, entry)
+		}
+		entry, err = filepath.Abs(entry)
+		if err != nil {
+			return "", err
+		}
+		entry, err = filepath.EvalSymlinks(entry)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		info, err := os.Stat(entry)
+		if errors.Is(err, fs.ErrNotExist) || (err == nil && !info.IsDir()) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		entry = filepath.Clean(entry)
+		if _, duplicate := seen[entry]; duplicate {
+			continue
+		}
+		seen[entry] = struct{}{}
+		paths = append(paths, entry)
+	}
+	if len(paths) == 0 {
+		return "", errors.New("daemon PATH has no existing directories")
+	}
+	return strings.Join(paths, string(os.PathListSeparator)), nil
 }
 
 // Revalidate rejects an installation whose executable or package surface has
 // changed since it was resolved.
 func (i Installation) Revalidate() error {
-	if runtime.GOOS == "windows" {
-		return errors.New("anthropic-srt is unsupported on Windows; refusing to validate or launch SRT")
+	if err := validateSupportedPlatform(runtime.GOOS); err != nil {
+		return err
+	}
+	if strings.TrimSpace(i.DaemonPath) == "" {
+		return errors.New("anthropic-srt installation is missing its trusted daemon PATH")
+	}
+	normalizedDaemonPath, err := normalizeDaemonPath(i.DaemonPath)
+	if err != nil {
+		return fmt.Errorf("revalidate trusted daemon PATH: %w", err)
+	}
+	if normalizedDaemonPath != i.DaemonPath {
+		return fmt.Errorf("trusted daemon PATH identity drifted from %q to %q", i.DaemonPath, normalizedDaemonPath)
+	}
+	dependencies, err := resolvePlatformDependencies(i.DaemonPath)
+	if err != nil {
+		return fmt.Errorf("revalidate anthropic-srt platform dependencies: %w", err)
+	}
+	if !sameExecutableIdentities(i.Dependencies, dependencies) {
+		return errors.New("anthropic-srt platform dependency identity drifted")
 	}
 	nodePath, err := canonicalFile(i.NodePath)
 	if err != nil {
@@ -193,6 +390,9 @@ func (i Installation) Revalidate() error {
 	}
 	if packageRoot != i.PackageRoot {
 		return fmt.Errorf("srt package canonical path drifted from %q to %q", i.PackageRoot, packageRoot)
+	}
+	if err := validateLinuxSeccompAsset(packageRoot); err != nil {
+		return fmt.Errorf("revalidate srt Linux seccomp asset: %w", err)
 	}
 	manifestPath := filepath.Join(packageRoot, "package.json")
 	manifest, err := readManifest(manifestPath)
@@ -232,6 +432,15 @@ func (i Installation) Revalidate() error {
 		return fmt.Errorf("srt package identity drift at %q: package surface changed; restart after verifying %s@%s", i.PackageRoot, packageName, SupportedVersion)
 	}
 	return nil
+}
+
+func validateSupportedPlatform(goos string) error {
+	switch goos {
+	case "darwin", "linux":
+		return nil
+	default:
+		return fmt.Errorf("anthropic-srt is unsupported on %s; select legacy sandboxing", goos)
+	}
 }
 
 func lookPathIn(pathEnv, name string) (string, error) {
@@ -331,9 +540,9 @@ const dependencies = await manager.checkDependencies();
 process.stdout.write(JSON.stringify({errors: dependencies?.errors ?? [], warnings: dependencies?.warnings ?? []}));
 `
 
-func probeModule(ctx context.Context, nodePath, moduleURL string) error {
+func probeModule(ctx context.Context, nodePath, moduleURL, pathEnv string) error {
 	cmd := exec.CommandContext(ctx, nodePath, "--input-type=module", "--eval", moduleProbe, moduleURL)
-	cmd.Env = sanitizeProbeEnvironment(os.Environ())
+	cmd.Env = sanitizeProbeEnvironment(os.Environ(), pathEnv)
 	stdout, stderr, err := boundedOutput(cmd, probeOutputLimit)
 	if err != nil {
 		message := strings.TrimSpace(string(stderr))
@@ -355,15 +564,16 @@ func probeModule(ctx context.Context, nodePath, moduleURL string) error {
 	return nil
 }
 
-func sanitizeProbeEnvironment(env []string) []string {
-	clean := make([]string, 0, len(env))
+func sanitizeProbeEnvironment(env []string, pathEnv string) []string {
+	clean := make([]string, 0, len(env)+1)
 	for _, entry := range env {
 		name, _, ok := strings.Cut(entry, "=")
-		if !ok || name == "SRT_DEBUG" {
+		if !ok || name == "SRT_DEBUG" || name == "PATH" {
 			continue
 		}
 		clean = append(clean, entry)
 	}
+	clean = append(clean, "PATH="+pathEnv)
 	return clean
 }
 

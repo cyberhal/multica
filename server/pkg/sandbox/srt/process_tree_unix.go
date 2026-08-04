@@ -11,8 +11,12 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-	"time"
 )
+
+type processIdentity struct {
+	PID     int
+	Started string
+}
 
 func configureBridgeProcess(cmd *exec.Cmd) {
 	if cmd.SysProcAttr == nil {
@@ -26,13 +30,13 @@ func signalBridgeTree(rootPID int, signal syscall.Signal) error {
 		return nil
 	}
 	var signalErrors []error
-	pids, err := descendantPIDs(rootPID)
+	processes, err := descendantProcesses(rootPID)
 	if err != nil {
 		signalErrors = append(signalErrors, err)
 	} else {
-		for _, pid := range pids {
-			if err := syscall.Kill(pid, signal); err != nil && !errors.Is(err, syscall.ESRCH) {
-				signalErrors = append(signalErrors, fmt.Errorf("signal pid %d: %w", pid, err))
+		for _, process := range processes {
+			if err := signalProcessIdentity(process, signal); err != nil {
+				signalErrors = append(signalErrors, err)
 			}
 		}
 	}
@@ -44,27 +48,42 @@ func signalBridgeTree(rootPID int, signal syscall.Signal) error {
 	return errors.Join(signalErrors...)
 }
 
-func cleanupBridgeProcessGroup(rootPID int, timeout time.Duration) error {
-	if err := syscall.Kill(-rootPID, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
-		return fmt.Errorf("kill anthropic-srt bridge process group %d: %w", rootPID, err)
+func snapshotBridgeTree(rootPID int) ([]processIdentity, error) {
+	if rootPID <= 0 {
+		return nil, nil
 	}
-	deadline := time.Now().Add(timeout)
-	for {
-		err := syscall.Kill(-rootPID, 0)
-		if errors.Is(err, syscall.ESRCH) {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("verify anthropic-srt bridge process group %d: %w", rootPID, err)
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("timed out cleaning anthropic-srt bridge process group %d", rootPID)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	return descendantProcesses(rootPID)
 }
 
-func descendantPIDs(rootPID int) ([]int, error) {
+func signalProcessSnapshot(processes []processIdentity, signal syscall.Signal) error {
+	var signalErrors []error
+	for _, process := range processes {
+		if err := signalProcessIdentity(process, signal); err != nil {
+			signalErrors = append(signalErrors, err)
+		}
+	}
+	return errors.Join(signalErrors...)
+}
+
+func signalProcessIdentity(process processIdentity, signal syscall.Signal) error {
+	return signalVerifiedProcessIdentity(process, signal)
+}
+
+func verifyProcessIdentity(process processIdentity) (bool, error) {
+	current, exists, err := currentProcessIdentity(process.PID)
+	if err != nil {
+		return false, fmt.Errorf("verify snapshotted pid %d identity: %w", process.PID, err)
+	}
+	if !exists {
+		return false, nil
+	}
+	if current.Started != process.Started {
+		return false, fmt.Errorf("refuse to signal reused pid %d: process identity changed", process.PID)
+	}
+	return true, nil
+}
+
+func descendantProcesses(rootPID int) ([]processIdentity, error) {
 	output, err := exec.Command("/bin/ps", "-axo", "pid=,ppid=").Output()
 	if err != nil {
 		return nil, fmt.Errorf("enumerate anthropic-srt process tree: %w", err)
@@ -109,5 +128,15 @@ func descendantPIDs(rootPID int) ([]int, error) {
 		}
 		return depth[pids[i]] > depth[pids[j]]
 	})
-	return pids, nil
+	processes := make([]processIdentity, 0, len(pids))
+	for _, pid := range pids {
+		identity, exists, err := currentProcessIdentity(pid)
+		if err != nil {
+			return nil, fmt.Errorf("capture anthropic-srt pid %d identity: %w", pid, err)
+		}
+		if exists {
+			processes = append(processes, identity)
+		}
+	}
+	return processes, nil
 }

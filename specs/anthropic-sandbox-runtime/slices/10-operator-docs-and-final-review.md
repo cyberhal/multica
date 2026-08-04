@@ -31,7 +31,7 @@ README must document:
 
 Only document installation; do not add downloader/bootstrap/update code.
 
-- All platforms: Node.js `>=20.11`; globally installed `@anthropic-ai/sandbox-runtime@0.0.67` exposing `srt` on the daemon PATH.
+- All platforms: Node.js `>=20.11`; globally installed `@anthropic-ai/sandbox-runtime@0.0.67` exposing `srt` on the daemon PATH; POSIX `which` available on that same trusted PATH.
 - macOS: system `sandbox-exec` plus `ripgrep` (`rg`).
 - Linux: `bubblewrap` (`bwrap`), `socat`, `ripgrep` (`rg`), supported x86_64/arm64 SRT seccomp assets, and working unprivileged user namespaces.
 - Linux notes: Ubuntu 24.04+ AppArmor user-namespace restriction and nested/container environments may make the strict policy unavailable; Multica does not change host security settings or enable SRT's weaker nested mode.
