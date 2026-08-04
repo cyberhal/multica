@@ -29,7 +29,6 @@ type anthropicSRTLaunchInput struct {
 }
 
 type anthropicSRTLaunchSnapshot struct {
-	paths                      tasksandbox.TaskPaths
 	installation               srt.Installation
 	environment                map[string]string
 	backendExecutablePath      string
@@ -47,7 +46,6 @@ type anthropicSRTLaunchSnapshot struct {
 
 func (d *Daemon) prepareAnthropicSRTLaunchSnapshot(ctx context.Context, input anthropicSRTLaunchInput) (anthropicSRTLaunchSnapshot, error) {
 	snapshot := anthropicSRTLaunchSnapshot{
-		paths:                 input.Paths,
 		backendExecutablePath: input.ExecutablePath,
 		backendCLIVersion:     input.CLIVersion,
 		codexRuntimePolicy:    agent.NewCodexLegacyRuntimePolicy(),
@@ -170,7 +168,6 @@ func (d *Daemon) prepareAnthropicSRTLaunchSnapshot(ctx context.Context, input an
 	}
 
 	environment := cloneTaskEnvironment(input.BaseEnvironment)
-	layerManagedTaskEnvironment(environment, managedEnvironment)
 	layerExactManagedEnvironment(environment, managedEnvironment)
 	if err := configureAnthropicSRTDaemonEnvironment(environment, d.cfg.ServerBaseURL, d.cfg.HealthPort); err != nil {
 		return anthropicSRTLaunchSnapshot{}, err
