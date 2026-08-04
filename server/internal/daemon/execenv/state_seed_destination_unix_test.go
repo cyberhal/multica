@@ -3,8 +3,10 @@
 package execenv
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -236,6 +238,12 @@ func TestStateSeedStagingEntryRejectsConcurrentAliasSwap(t *testing.T) {
 			if got := fileMode(t, outside); got != 0o644 {
 				t.Fatalf("outside mode = %#o, want 0644", got)
 			}
+			if err := removeStateSeedNodeAt(destination.rootFD, stageName, &stageRootStat); err != nil {
+				t.Fatalf("clean up polluted staging tree: %v", err)
+			}
+			if _, err := os.Lstat(filepath.Join(destination.rootPath, stageName)); !os.IsNotExist(err) {
+				t.Fatalf("polluted staging tree remained after cleanup: %v", err)
+			}
 		})
 	}
 }
@@ -286,5 +294,91 @@ func TestStateSeedStagingSnapshotRejectsInjectedChild(t *testing.T) {
 	}
 	if err := validateStateSeedTreeAt(stageFD, "entry", stateSeedDirectory, snapshot); err == nil {
 		t.Fatal("injected staging child passed full-tree snapshot validation")
+	}
+}
+
+func TestStateSeedPublishedCleanupUnlinksInjectedSymlinkAndSpecialChild(t *testing.T) {
+	root := t.TempDir()
+	root, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootInfo, err := os.Stat(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	destination, err := openStateSeedDestination(root, rootInfo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer destination.Close()
+	if err := unix.Mkdirat(destination.rootFD, "published", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	publishedFD, _, err := openStateSeedChild(destination.rootFD, "published", true, true, "test published state")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(publishedFD)
+	outside := filepath.Join(t.TempDir(), "outside")
+	if err := os.WriteFile(outside, []byte("outside"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Symlinkat(outside, publishedFD, "injected-link"); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mkfifo(filepath.Join(root, "published", "injected-fifo"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	publishedStat, exists, err := stateSeedStatAt(destination.rootFD, "published")
+	if err != nil || !exists {
+		t.Fatalf("inspect published root: exists=%v err=%v", exists, err)
+	}
+	cause := errors.New("published validation failed")
+	if err := cleanupPublishedStateSeed(destination.rootFD, "published", &publishedStat, cause); !errors.Is(err, cause) {
+		t.Fatalf("cleanup result = %v, want original validation error", err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "published")); !os.IsNotExist(err) {
+		t.Fatalf("polluted published tree remained after cleanup: %v", err)
+	}
+	assertFileContents(t, outside, "outside")
+}
+
+func TestStateSeedStagingCleanupErrorJoinsOriginalFailure(t *testing.T) {
+	root := t.TempDir()
+	root, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootInfo, err := os.Stat(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	destination, err := openStateSeedDestination(root, rootInfo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer destination.Close()
+	stageName, stageFD, stageStat, err := createStateSeedStage(destination.rootFD)
+	if err != nil {
+		t.Fatal(err)
+	}
+	moved := filepath.Join(root, stageName+"-moved")
+	if err := os.Rename(filepath.Join(root, stageName), moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, stageName), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cause := errors.New("copy failed")
+	err = cleanupStateSeedStaging(cause, destination.rootFD, stageName, &stageStat, stageFD)
+	if !errors.Is(err, cause) {
+		t.Fatalf("cleanup result = %v, want original error", err)
+	}
+	if !strings.Contains(err.Error(), "clean up state seed staging directory") || !strings.Contains(err.Error(), "changed before removal") {
+		t.Fatalf("cleanup result did not retain cleanup failure: %v", err)
+	}
+	if _, err := os.Stat(moved); err != nil {
+		t.Fatalf("identity-mismatched original stage was unexpectedly removed: %v", err)
 	}
 }

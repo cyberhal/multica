@@ -80,7 +80,7 @@ func (destination *stateSeedDestination) Close() error {
 	return err
 }
 
-func (destination *stateSeedDestination) seed(sourceRoot string, entry stateSeedEntry, sourceBudget, destinationBudget *stateSeedBudget) error {
+func (destination *stateSeedDestination) seed(sourceRoot string, entry stateSeedEntry, sourceBudget, destinationBudget *stateSeedBudget) (resultErr error) {
 	parent, err := destination.resolveParent(entry.destinationRelative)
 	if err != nil {
 		return err
@@ -103,8 +103,9 @@ func (destination *stateSeedDestination) seed(sourceRoot string, entry stateSeed
 	if err != nil {
 		return err
 	}
-	defer unix.Close(stageFD)
-	defer func() { _ = removeStateSeedNodeAt(destination.rootFD, stageName, &stageRootStat) }()
+	defer func() {
+		resultErr = cleanupStateSeedStaging(resultErr, destination.rootFD, stageName, &stageRootStat, stageFD)
+	}()
 	const stageEntry = "entry"
 	if err := copyStateSeedSourceAt(sourceRoot, entry.sourceRelative, stageFD, stageEntry, entry.kind, sourceBudget); err != nil {
 		return err
@@ -162,26 +163,21 @@ func (destination *stateSeedDestination) seed(sourceRoot string, entry stateSeed
 		return fmt.Errorf("publish state seed destination: %w", err)
 	}
 	if err := destination.verifyParent(parent); err != nil {
-		_ = removeStateSeedNodeAt(parentFD, leaf, &stageStat)
-		return err
+		return cleanupPublishedStateSeed(parentFD, leaf, &stageStat, err)
 	}
 	if err := validateStateSeedTreeAt(parentFD, leaf, entry.kind, stageSnapshot); err != nil {
-		_ = removeStateSeedNodeAt(parentFD, leaf, &stageStat)
-		return fmt.Errorf("validate published state seed destination: %w", err)
+		return cleanupPublishedStateSeed(parentFD, leaf, &stageStat, fmt.Errorf("validate published state seed destination: %w", err))
 	}
 	if entry.behavior == stateSeedReadOnlyReplace && stageStat.Mode&unix.S_IFMT == unix.S_IFDIR {
 		if err := chmodStateSeedRootAt(parentFD, leaf, stageStat, 0o500); err != nil {
-			_ = removeStateSeedNodeAt(parentFD, leaf, &stageStat)
-			return fmt.Errorf("secure published state seed destination: %w", err)
+			return cleanupPublishedStateSeed(parentFD, leaf, &stageStat, fmt.Errorf("secure published state seed destination: %w", err))
 		}
 	}
 	if err := validateStateSeedTreeAt(parentFD, leaf, entry.kind, stageSnapshot); err != nil {
-		_ = removeStateSeedNodeAt(parentFD, leaf, &stageStat)
-		return fmt.Errorf("revalidate published state seed destination: %w", err)
+		return cleanupPublishedStateSeed(parentFD, leaf, &stageStat, fmt.Errorf("revalidate published state seed destination: %w", err))
 	}
 	if err := destination.verifyParent(parent); err != nil {
-		_ = removeStateSeedNodeAt(parentFD, leaf, &stageStat)
-		return err
+		return cleanupPublishedStateSeed(parentFD, leaf, &stageStat, err)
 	}
 	return nil
 }
@@ -595,19 +591,8 @@ func removeStateSeedNodeAt(parentFD int, name string, expected *unix.Stat_t) err
 		return fmt.Errorf("state seed destination %q owner uid %d does not match daemon uid %d", name, stat.Uid, os.Geteuid())
 	}
 	modeType := stat.Mode & unix.S_IFMT
-	if modeType == unix.S_IFLNK {
-		return fmt.Errorf("state seed destination %q changed to a symlink before removal", name)
-	}
-	if modeType == unix.S_IFREG {
-		fd, opened, err := openStateSeedChild(parentFD, name, false, true, "destination removal")
-		if err != nil {
-			return err
-		}
-		_ = unix.Close(fd)
-		return unlinkStateSeedNodeAt(parentFD, name, opened, 0)
-	}
 	if modeType != unix.S_IFDIR {
-		return fmt.Errorf("state seed destination %q is neither a file nor directory", name)
+		return unlinkStateSeedNodeAt(parentFD, name, stat, 0)
 	}
 	fd, opened, err := openStateSeedChild(parentFD, name, true, true, "destination removal")
 	if err != nil {
@@ -619,24 +604,45 @@ func removeStateSeedNodeAt(parentFD int, name string, expected *unix.Stat_t) err
 		return errors.New("wrap state seed removal descriptor")
 	}
 	if err := unix.Fchmod(fd, 0o700); err != nil {
-		_ = file.Close()
-		return err
+		return errors.Join(
+			fmt.Errorf("make state seed destination directory removable: %w", err),
+			wrapStateSeedCleanupError("close state seed removal descriptor", file.Close()),
+		)
 	}
-	entries, err := file.ReadDir(-1)
-	if err != nil {
-		_ = file.Close()
-		return err
-	}
+	entries, readErr := file.ReadDir(-1)
+	var cleanupErr error
+	cleanupErr = errors.Join(cleanupErr, readErr)
 	for _, entry := range entries {
 		if err := removeStateSeedNodeAt(fd, entry.Name(), nil); err != nil {
-			_ = file.Close()
-			return err
+			cleanupErr = errors.Join(cleanupErr, err)
 		}
 	}
-	if err := file.Close(); err != nil {
-		return err
+	cleanupErr = errors.Join(cleanupErr, file.Close())
+	cleanupErr = errors.Join(cleanupErr, unlinkStateSeedNodeAt(parentFD, name, opened, unix.AT_REMOVEDIR))
+	return cleanupErr
+}
+
+func cleanupPublishedStateSeed(parentFD int, name string, expected *unix.Stat_t, cause error) error {
+	return joinStateSeedCleanupError(cause, "clean up published state seed destination", removeStateSeedNodeAt(parentFD, name, expected))
+}
+
+func cleanupStateSeedStaging(cause error, rootFD int, name string, expected *unix.Stat_t, stageFD int) error {
+	cause = joinStateSeedCleanupError(cause, "clean up state seed staging directory", removeStateSeedNodeAt(rootFD, name, expected))
+	return joinStateSeedCleanupError(cause, "close state seed staging directory", unix.Close(stageFD))
+}
+
+func joinStateSeedCleanupError(cause error, label string, cleanupErr error) error {
+	if cleanupErr == nil {
+		return cause
 	}
-	return unlinkStateSeedNodeAt(parentFD, name, opened, unix.AT_REMOVEDIR)
+	return errors.Join(cause, wrapStateSeedCleanupError(label, cleanupErr))
+}
+
+func wrapStateSeedCleanupError(label string, cleanupErr error) error {
+	if cleanupErr == nil {
+		return nil
+	}
+	return fmt.Errorf("%s: %w", label, cleanupErr)
 }
 
 func unlinkStateSeedNodeAt(parentFD int, name string, expected unix.Stat_t, flags int) error {
@@ -687,12 +693,12 @@ func createStateSeedStage(rootFD int) (string, int, unix.Stat_t, error) {
 		}
 		fd, opened, err := openStateSeedChild(rootFD, name, true, true, "staging root")
 		if err != nil {
-			_ = removeStateSeedNodeAt(rootFD, name, &stat)
-			return "", -1, unix.Stat_t{}, err
+			return "", -1, unix.Stat_t{}, joinStateSeedCleanupError(err, "clean up unopened state seed staging directory", removeStateSeedNodeAt(rootFD, name, &stat))
 		}
 		if !sameStateSeedNode(stat, opened) {
-			_ = unix.Close(fd)
-			return "", -1, unix.Stat_t{}, errors.New("state seed staging directory changed while opening")
+			cause := errors.New("state seed staging directory changed while opening")
+			cause = joinStateSeedCleanupError(cause, "close changed state seed staging directory", unix.Close(fd))
+			return "", -1, unix.Stat_t{}, joinStateSeedCleanupError(cause, "clean up changed state seed staging directory", removeStateSeedNodeAt(rootFD, name, &stat))
 		}
 		return name, fd, stat, nil
 	}
