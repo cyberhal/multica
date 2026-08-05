@@ -1017,7 +1017,7 @@ func TestParseHermesSessionNewModelsGarbage(t *testing.T) {
 	}
 }
 
-// MUL-5239: kimi-code 0.29 dropped the `models` block and advertises the
+// MUL-5239: current kimi-code dropped the `models` block and advertises the
 // same catalog through ACP `configOptions`. Without this the picker showed
 // an empty catalog for an online kimi runtime.
 func TestParseACPSessionNewModelsFromConfigOptions(t *testing.T) {

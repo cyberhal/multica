@@ -98,22 +98,32 @@ func (d *Daemon) prepareAnthropicSRTLaunchSnapshot(ctx context.Context, input an
 	case "kimi":
 		capability, err := agent.ProbeKimiSRTCapability(input.ExecutablePath)
 		if err != nil {
-			return anthropicSRTLaunchSnapshot{}, fmt.Errorf("prove Kimi Code external-SRT capability: %w", err)
+			return anthropicSRTLaunchSnapshot{}, agent.SanitizeKimiExternalSRTError(
+				agent.KimiExternalSRTStageCapability,
+				agent.KimiExternalSRTClassIdentityRejected,
+				err,
+			)
 		}
 		sharedHome, err := execenv.ResolveKimiSharedHome()
 		if err != nil {
-			return anthropicSRTLaunchSnapshot{}, err
+			return anthropicSRTLaunchSnapshot{}, agent.SanitizeKimiExternalSRTError(
+				agent.KimiExternalSRTStageState,
+				agent.KimiExternalSRTClassSharedHomeUnavailable,
+				err,
+			)
 		}
 		state, err := execenv.PrepareKimiTaskState(execenv.KimiTaskStateInput{
 			Paths:      input.Paths,
 			SharedHome: sharedHome,
-			CLIVersion: capability.Version(),
 		})
 		if err != nil {
-			return anthropicSRTLaunchSnapshot{}, fmt.Errorf("prepare Kimi Code external-SRT state: %w", err)
+			return anthropicSRTLaunchSnapshot{}, agent.SanitizeKimiExternalSRTError(
+				agent.KimiExternalSRTStageState,
+				agent.KimiExternalSRTClassTaskStateUnavailable,
+				err,
+			)
 		}
 		layerExactManagedEnvironment(managedEnvironment, state.Env)
-		snapshot.backendExecutablePath = capability.ExecutablePath()
 		snapshot.backendCLIVersion = capability.Version()
 		kimiCapability = capability
 		kimiStateHome = state.Home
@@ -156,9 +166,13 @@ func (d *Daemon) prepareAnthropicSRTLaunchSnapshot(ctx context.Context, input an
 			return anthropicSRTLaunchSnapshot{}, fmt.Errorf("prove Claude external-SRT capability: %w", err)
 		}
 	case "kimi":
-		snapshot.kimiRuntimePolicy, err = agent.NewKimiSRTRuntimePolicy(kimiCapability, kimiStateHome)
+		snapshot.kimiRuntimePolicy, err = agent.NewKimiSRTRuntimePolicy(kimiCapability, input.ExecutablePath, kimiStateHome)
 		if err != nil {
-			return anthropicSRTLaunchSnapshot{}, fmt.Errorf("construct Kimi Code external-SRT policy: %w", err)
+			return anthropicSRTLaunchSnapshot{}, agent.SanitizeKimiExternalSRTError(
+				agent.KimiExternalSRTStagePolicy,
+				agent.KimiExternalSRTClassPolicyRejected,
+				err,
+			)
 		}
 	case "grok":
 		snapshot.grokRuntimePolicy, err = agent.ProbeGrokSRTCapability(ctx, input.ExecutablePath, input.CLIVersion, grokStateHome)

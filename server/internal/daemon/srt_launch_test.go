@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -116,6 +117,40 @@ func TestPrepareAnthropicSRTLaunchSnapshotNeverFallsBackWhenLauncherFails(t *tes
 	}
 	if resolver.calls != 1 {
 		t.Fatalf("resolver calls = %d, want exactly one", resolver.calls)
+	}
+}
+
+func TestPrepareAnthropicSRTLaunchSnapshotKimiRejectsUnprovedArtifactBeforeSRTResolution(t *testing.T) {
+	kimiPath := filepath.Join(t.TempDir(), "provider-path-canary")
+	if err := os.WriteFile(kimiPath, []byte("manifest-canary provider-output-canary"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KIMI_CODE_HOME", t.TempDir())
+	resolver := &staticSRTInstallationResolver{installation: srt.Installation{Version: srt.SupportedVersion}}
+	var logs bytes.Buffer
+	d := &Daemon{
+		cfg:                     Config{ServerBaseURL: "http://localhost:8080", HealthPort: 19514},
+		logger:                  slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
+		srtInstallationResolver: resolver,
+		srtLauncherFactory: func(srt.Installation, srt.Policy) (agent.RuntimeProcessLauncher, error) {
+			t.Fatal("SRT launcher must not be constructed for an unproved Kimi artifact")
+			return nil, nil
+		},
+	}
+	_, err := d.prepareAnthropicSRTLaunchSnapshot(context.Background(), anthropicSRTLaunchInput{
+		Provider: "kimi", ExecutablePath: kimiPath, Paths: testAnthropicSRTPaths(t, "kimi"),
+	})
+	if err == nil || !strings.Contains(err.Error(), "stage=capability class=identity_rejected") {
+		t.Fatalf("snapshot error = %v, want content-free Kimi capability classification", err)
+	}
+	diagnostics := err.Error() + "\n" + logs.String()
+	for _, forbidden := range []string{"provider-path-canary", "manifest-canary", "provider-output-canary", kimiPath} {
+		if strings.Contains(diagnostics, forbidden) {
+			t.Fatalf("Kimi daemon setup diagnostic disclosed %q: %s", forbidden, diagnostics)
+		}
+	}
+	if resolver.calls != 0 {
+		t.Fatalf("SRT resolver calls = %d, want 0 before Kimi capability proof", resolver.calls)
 	}
 }
 

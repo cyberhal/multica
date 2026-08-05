@@ -10,9 +10,8 @@ import (
 )
 
 const (
-	kimiCodeStateEnv         = "KIMI_CODE_HOME"
-	kimiCodeDefaultHomeDir   = ".kimi-code"
-	kimiCodeSupportedVersion = "0.29.2"
+	kimiCodeStateEnv       = "KIMI_CODE_HOME"
+	kimiCodeDefaultHomeDir = ".kimi-code"
 )
 
 // KimiTaskState is the daemon-owned state projection for the supported Kimi
@@ -35,8 +34,8 @@ type KimiSharedHome struct {
 // a first-time Kimi user.
 func (h KimiSharedHome) Path() string { return h.path }
 
-// ResolveKimiSharedHome follows the pinned 0.29.2 provider contract using
-// only the daemon process environment: non-empty KIMI_CODE_HOME wins,
+// ResolveKimiSharedHome follows the Kimi state contract using only the daemon
+// process environment: non-empty KIMI_CODE_HOME wins,
 // otherwise the default is <real user home>/.kimi-code. Agent custom_env is
 // deliberately not an input.
 func ResolveKimiSharedHome() (KimiSharedHome, error) {
@@ -71,17 +70,11 @@ func newKimiSharedHome(path, label string) (KimiSharedHome, error) {
 type KimiTaskStateInput struct {
 	Paths      sandbox.TaskPaths
 	SharedHome KimiSharedHome
-	CLIVersion string
 }
 
-// PrepareKimiTaskState prepares the Kimi Code 0.29.2 state contract. The
-// supported generation stores configuration, credentials, sessions and logs
-// beneath KIMI_CODE_HOME, so one exact root owns both fresh and resumed runs.
+// PrepareKimiTaskState prepares the state contract after the agent package has
+// already proved an exact Kimi capability. One root owns fresh and resumed runs.
 func PrepareKimiTaskState(input KimiTaskStateInput) (KimiTaskState, error) {
-	if err := validateKimiCodeStateVersion(input.CLIVersion); err != nil {
-		return KimiTaskState{}, err
-	}
-
 	home := input.Paths.TaskStateDir()
 	if issueHome, ok := input.Paths.IssueStateDir(); ok {
 		home = issueHome
@@ -93,7 +86,7 @@ func PrepareKimiTaskState(input KimiTaskStateInput) (KimiTaskState, error) {
 		return KimiTaskState{}, fmt.Errorf("prepare Kimi task state: shared home was not constructed by ResolveKimiSharedHome")
 	}
 
-	// Kimi Code 0.29 reads provider/model configuration from config.toml and
+	// Kimi Code reads provider/model configuration from config.toml and
 	// OAuth material from credentials/. Session, log and cache outputs start
 	// empty under the selected root and must not be copied from shared state.
 	manifest := stateSeedManifest{entries: []stateSeedEntry{
@@ -113,20 +106,13 @@ func PrepareKimiTaskState(input KimiTaskStateInput) (KimiTaskState, error) {
 		},
 	}}
 	if err := seedKimiRuntimeStateIfPresent(input.SharedHome, home, input.Paths.WritableRoots(), manifest); err != nil {
-		return KimiTaskState{}, fmt.Errorf("prepare Kimi Code 0.29.2 state: %w", err)
+		return KimiTaskState{}, fmt.Errorf("prepare Kimi Code state: %w", err)
 	}
 
 	return KimiTaskState{
 		Home: home,
 		Env:  map[string]string{kimiCodeStateEnv: home},
 	}, nil
-}
-
-func validateKimiCodeStateVersion(raw string) error {
-	if raw != kimiCodeSupportedVersion {
-		return fmt.Errorf("Kimi Code SRT requires exact version %s, got %q", kimiCodeSupportedVersion, raw)
-	}
-	return nil
 }
 
 // seedKimiRuntimeStateIfPresent permits a clean first run when the daemon's

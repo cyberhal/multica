@@ -302,18 +302,20 @@ func RenderGo(fixture Fixture, packageName string) ([]byte, error) {
 	output.WriteString("package " + packageName + "\n\n")
 	fmt.Fprintf(&output, "const (\n\tkimiSRTSupportedVersion = %q\n", fixture.Version)
 	fmt.Fprintf(&output, "\tkimiSRTPackageName = %q\n", fixture.NPM.Package)
+	fmt.Fprintf(&output, "\tkimiSRTNPMManifestRelativePath = %q\n", fixture.NPM.Manifest.Path)
 	fmt.Fprintf(&output, "\tkimiSRTNPMExecutableRelativePath = %q\n", fixture.NPM.Entrypoint.Path)
 	fmt.Fprintf(&output, "\tkimiSRTNPMExecutableSize int64 = %d\n", fixture.NPM.Entrypoint.Size)
 	fmt.Fprintf(&output, "\tkimiSRTNPMExecutableSHA256 = %q\n", fixture.NPM.Entrypoint.SHA256)
 	fmt.Fprintf(&output, "\tkimiSRTNPMManifestSize int64 = %d\n", fixture.NPM.Manifest.Size)
 	fmt.Fprintf(&output, "\tkimiSRTNPMManifestSHA256 = %q\n", fixture.NPM.Manifest.SHA256)
+	fmt.Fprintf(&output, "\tkimiSRTAgentName = %q\n", fixture.Initialize.AgentName)
 	output.WriteString(")\n\n")
 	output.WriteString("type kimiSRTNativeArtifactContract struct {\n\texecutableSize int64\n\texecutableSHA256 string\n}\n\n")
-	output.WriteString("var kimiSRTNativeArtifactContracts = map[string]kimiSRTNativeArtifactContract{\n")
+	output.WriteString("func kimiSRTNativeArtifactContractForPlatform(platform string) (kimiSRTNativeArtifactContract, bool) {\n\tswitch platform {\n")
 	for _, artifact := range native {
-		fmt.Fprintf(&output, "\t%q: {executableSize: %d, executableSHA256: %q},\n", artifact.GOOS+"/"+artifact.GOARCH, artifact.ExecutableSize, artifact.ExecutableSHA256)
+		fmt.Fprintf(&output, "\tcase %q:\n\t\treturn kimiSRTNativeArtifactContract{executableSize: %d, executableSHA256: %q}, true\n", artifact.GOOS+"/"+artifact.GOARCH, artifact.ExecutableSize, artifact.ExecutableSHA256)
 	}
-	output.WriteString("}\n")
+	output.WriteString("\tdefault:\n\t\treturn kimiSRTNativeArtifactContract{}, false\n\t}\n}\n")
 	formatted, err := format.Source([]byte(output.String()))
 	if err != nil {
 		return nil, fmt.Errorf("format generated Kimi contract: %w", err)

@@ -3,6 +3,7 @@ package agent
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os/exec"
@@ -21,7 +22,7 @@ var kimiBlockedArgs = map[string]blockedArgMode{
 // kimiBackend implements Backend by spawning `kimi acp` and communicating
 // via the ACP (Agent Client Protocol) JSON-RPC 2.0 over stdin/stdout.
 //
-// Kimi Code CLI (https://github.com/MoonshotAI/kimi-cli) supports ACP out of
+// Kimi Code CLI (https://github.com/MoonshotAI/kimi-code) supports ACP out of
 // the box via the `kimi acp` subcommand. We reuse the existing hermesClient
 // ACP transport since both runtimes speak the same protocol — only the
 // binary, env, and tool-name extraction differ.
@@ -30,8 +31,9 @@ type kimiBackend struct {
 }
 
 func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptions) (session *Session, retErr error) {
+	externalSandbox := b.cfg.KimiSRTRuntimePolicy != nil
 	if b.cfg.KimiSRTRuntimePolicy != nil && len(opts.CustomArgs) != 0 {
-		return nil, fmt.Errorf("Kimi Code SRT does not accept custom_args for the pinned 0.29.2 acp command")
+		return nil, kimiRuntimeBoundaryError(externalSandbox, "configuration_rejected", fmt.Errorf("Kimi Code SRT does not accept custom_args for the exact generated acp command"))
 	}
 	execPath := b.cfg.ExecutablePath
 	if execPath == "" {
@@ -40,9 +42,9 @@ func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 	var resolvedExecPath string
 	var err error
 	if b.cfg.KimiSRTRuntimePolicy != nil {
-		resolvedExecPath, err = b.cfg.KimiSRTRuntimePolicy.capability.revalidate(b.cfg.ExecutablePath)
+		resolvedExecPath, err = b.cfg.KimiSRTRuntimePolicy.capability.revalidate(b.cfg.KimiSRTRuntimePolicy.configuredExecutable)
 		if err != nil {
-			return nil, fmt.Errorf("Kimi Code SRT executable verification failed: %w", err)
+			return nil, kimiRuntimeBoundaryError(true, "executable_revalidation", fmt.Errorf("Kimi Code SRT executable verification failed: %w", err))
 		}
 	} else {
 		resolvedExecPath, err = exec.LookPath(execPath)
@@ -55,9 +57,13 @@ func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 	// into the array shape ACP `session/new` expects. Fail closed on
 	// malformed JSON so the launch surfaces the real error instead of
 	// silently dropping all MCP servers.
-	mcpServers, err := buildACPMcpServers(opts.McpConfig, b.cfg.Logger)
+	mcpLogger := b.cfg.Logger
+	if externalSandbox {
+		mcpLogger = nil
+	}
+	mcpServers, err := buildACPMcpServers(opts.McpConfig, mcpLogger)
 	if err != nil {
-		return nil, fmt.Errorf("kimi: invalid mcp_config: %w", err)
+		return nil, kimiRuntimeBoundaryError(externalSandbox, "mcp_configuration", fmt.Errorf("kimi: invalid mcp_config: %w", err))
 	}
 
 	timeout := opts.Timeout
@@ -87,25 +93,31 @@ func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 	})
 	if err != nil {
 		cancel()
-		return nil, fmt.Errorf("prepare kimi runtime: %w", err)
+		return nil, kimiRuntimeBoundaryError(externalSandbox, "process_preparation", fmt.Errorf("prepare kimi runtime: %w", err))
 	}
 	processCleanup := newRuntimeProcessCleanup("kimi", process)
 	processOwned := true
 	defer func() {
 		if processOwned {
-			retErr = finishRuntimeProcessOnReturn(processCleanup, retErr)
+			if cleanupErr := processCleanup.Finish(); cleanupErr != nil {
+				if externalSandbox {
+					retErr = kimiRuntimeBoundaryError(true, "process_cleanup", cleanupErr)
+				} else {
+					retErr = errors.Join(retErr, fmt.Errorf("kimi runtime cleanup failed: %w", cleanupErr))
+				}
+			}
 		}
 	}()
 
 	stdout, err := process.StdoutPipe()
 	if err != nil {
 		cancel()
-		return nil, fmt.Errorf("kimi stdout pipe: %w", err)
+		return nil, kimiRuntimeBoundaryError(externalSandbox, "stdout_setup", fmt.Errorf("kimi stdout pipe: %w", err))
 	}
 	stdin, err := process.StdinPipe()
 	if err != nil {
 		cancel()
-		return nil, fmt.Errorf("kimi stdin pipe: %w", err)
+		return nil, kimiRuntimeBoundaryError(externalSandbox, "stdin_setup", fmt.Errorf("kimi stdin pipe: %w", err))
 	}
 	// Forward stderr to the daemon log *and* sniff provider-level
 	// errors out of it so we can surface them in the task result.
@@ -123,21 +135,20 @@ func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 	stderr, err := process.StderrPipe()
 	if err != nil {
 		cancel()
-		return nil, fmt.Errorf("kimi stderr pipe: %w", err)
+		return nil, kimiRuntimeBoundaryError(externalSandbox, "stderr_setup", fmt.Errorf("kimi stderr pipe: %w", err))
 	}
 
 	if err := process.Start(runCtx); err != nil {
 		cancel()
-		return nil, fmt.Errorf("start kimi: %w", err)
+		return nil, kimiRuntimeBoundaryError(externalSandbox, "process_start", fmt.Errorf("start kimi: %w", err))
 	}
 	if opts.OnRuntimeReady != nil {
 		if err := opts.OnRuntimeReady(); err != nil {
 			cancel()
-			return nil, fmt.Errorf("kimi runtime readiness callback: %w", err)
+			return nil, kimiRuntimeBoundaryError(externalSandbox, "runtime_readiness", fmt.Errorf("kimi runtime readiness callback: %w", err))
 		}
 	}
 
-	externalSandbox := b.cfg.KimiSRTRuntimePolicy != nil
 	stderrSink := newACPProviderStderrSink(b.cfg.Logger, "[kimi:stderr] ", providerErr, externalSandbox)
 	stderrDone := make(chan struct{})
 	go func() {
@@ -156,7 +167,12 @@ func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 	msgCh := make(chan Message, 256)
 	resCh := make(chan Result, 1)
 	sendResult := func(result Result) {
-		resCh <- processCleanup.Apply(result)
+		originalError := result.Error
+		result = processCleanup.Apply(result)
+		if externalSandbox && result.Error != originalError {
+			result.Error = appendKimiRuntimeFailure(originalError, "process_cleanup")
+		}
+		resCh <- result
 	}
 
 	// Kimi streams interim narration and the final answer as the same
@@ -168,10 +184,11 @@ func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 
 	// Reuse the hermesClient ACP transport — Kimi speaks the same protocol.
 	c := &hermesClient{
-		cfg:          b.cfg,
-		stdin:        stdin,
-		pending:      make(map[int]*pendingRPC),
-		pendingTools: make(map[string]*pendingToolCall),
+		cfg:                          b.cfg,
+		stdin:                        stdin,
+		pending:                      make(map[int]*pendingRPC),
+		pendingTools:                 make(map[string]*pendingToolCall),
+		suppressUntrustedDiagnostics: externalSandbox,
 		onMessage: func(msg Message) {
 			// hermesClient.handleToolCallStart has already mapped
 			// the raw ACP title via hermesToolNameFromTitle — which
@@ -195,7 +212,7 @@ func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 		},
 	}
 	if b.cfg.KimiSRTRuntimePolicy != nil {
-		c.permissionSelector = selectKimi029PermissionOption
+		c.permissionSelector = selectKimiSRTPermissionOption
 	}
 
 	// Start reading stdout in background.
@@ -243,13 +260,14 @@ func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 			"clientCapabilities": map[string]any{},
 		})
 		if err != nil {
-			finalStatus, finalError = classifyACPSetupFailure("kimi", timeout, runCtx.Err(), err, fmt.Sprintf("kimi initialize failed: %v", err))
+			finalStatus, finalError = classifyACPSetupFailure("kimi", timeout, runCtx.Err(), err,
+				kimiRuntimeFailureMessage(externalSandbox, "initialize", fmt.Sprintf("kimi initialize failed: %v", err)))
 			sendResult(Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()})
 			return
 		}
 		if err := b.cfg.KimiSRTRuntimePolicy.verifyInitialize(initResult, opts.ResumeSessionID != ""); err != nil {
 			finalStatus = "failed"
-			finalError = fmt.Sprintf("kimi SRT capability verification failed: %v", err)
+			finalError = kimiRuntimeFailureMessage(externalSandbox, "initialize_contract", fmt.Sprintf("kimi SRT capability verification failed: %v", err))
 			sendResult(Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()})
 			return
 		}
@@ -258,7 +276,7 @@ func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 		// advertise. See the matching comment in hermes.go for the why —
 		// shipping an http/sse entry to a stdio-only runtime tanks the
 		// whole session/new.
-		mcpServers = filterACPMcpServersByCapability(mcpServers, extractACPMcpCapabilities(initResult), "kimi", b.cfg.Logger)
+		mcpServers = filterACPMcpServersByCapability(mcpServers, extractACPMcpCapabilities(initResult), "kimi", mcpLogger)
 
 		// 2. Create or resume a session.
 		cwd := opts.Cwd
@@ -277,18 +295,23 @@ func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 				"mcpServers": mcpServers,
 			})
 			if err != nil {
-				finalStatus, finalError = classifyACPSetupFailure("kimi", timeout, runCtx.Err(), err, fmt.Sprintf("kimi session/resume failed: %v", err))
+				finalStatus, finalError = classifyACPSetupFailure("kimi", timeout, runCtx.Err(), err,
+					kimiRuntimeFailureMessage(externalSandbox, "session_resume", fmt.Sprintf("kimi session/resume failed: %v", err)))
 				sendResult(Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()})
 				return
 			}
 			var changed bool
 			sessionID, changed = resolveResumedSessionID(opts.ResumeSessionID, result)
 			if changed {
-				b.cfg.Logger.Warn("agent returned a different session id on resume — original was likely lost; continuing with the new id",
-					"backend", "kimi",
-					"requested", opts.ResumeSessionID,
-					"actual", sessionID,
-				)
+				if externalSandbox {
+					b.cfg.Logger.Warn("kimi external SRT resume identity changed", "failure_stage", KimiExternalSRTStageSetup, "failure_class", "session_resume")
+				} else {
+					b.cfg.Logger.Warn("agent returned a different session id on resume — original was likely lost; continuing with the new id",
+						"backend", "kimi",
+						"requested", opts.ResumeSessionID,
+						"actual", sessionID,
+					)
+				}
 			}
 		} else {
 			result, err := c.request(runCtx, "session/new", map[string]any{
@@ -296,21 +319,26 @@ func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 				"mcpServers": mcpServers,
 			})
 			if err != nil {
-				finalStatus, finalError = classifyACPSetupFailure("kimi", timeout, runCtx.Err(), err, fmt.Sprintf("kimi session/new failed: %v", err))
+				finalStatus, finalError = classifyACPSetupFailure("kimi", timeout, runCtx.Err(), err,
+					kimiRuntimeFailureMessage(externalSandbox, "session_new", fmt.Sprintf("kimi session/new failed: %v", err)))
 				sendResult(Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()})
 				return
 			}
 			sessionID = extractACPSessionID(result)
 			if sessionID == "" {
 				finalStatus = "failed"
-				finalError = "kimi session/new returned no session ID"
+				finalError = kimiRuntimeFailureMessage(externalSandbox, "session_new", "kimi session/new returned no session ID")
 				sendResult(Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()})
 				return
 			}
 		}
 
 		c.sessionID = sessionID
-		b.cfg.Logger.Info("kimi session created", "session_id", sessionID)
+		if externalSandbox {
+			b.cfg.Logger.Info("kimi external SRT session created")
+		} else {
+			b.cfg.Logger.Info("kimi session created", "session_id", sessionID)
+		}
 
 		// 3. If the caller picked a model (via agent.model from the
 		// UI dropdown), ask kimi to switch the session to it before
@@ -327,17 +355,26 @@ func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 				"sessionId": sessionID,
 				"modelId":   opts.Model,
 			}); err != nil {
-				b.cfg.Logger.Warn("kimi set_session_model failed", "error", err, "requested_model", opts.Model)
-				finalStatus, finalError = classifyACPSetupFailure("kimi", timeout, runCtx.Err(), err, fmt.Sprintf("kimi could not switch to model %q: %v", opts.Model, err))
+				if externalSandbox {
+					b.cfg.Logger.Warn("kimi external SRT setup failed", "failure_stage", KimiExternalSRTStageSetup, "failure_class", "model_selection")
+				} else {
+					b.cfg.Logger.Warn("kimi set_session_model failed", "error", err, "requested_model", opts.Model)
+				}
+				finalStatus, finalError = classifyACPSetupFailure("kimi", timeout, runCtx.Err(), err,
+					kimiRuntimeFailureMessage(externalSandbox, "model_selection", fmt.Sprintf("kimi could not switch to model %q: %v", opts.Model, err)))
 				if opts.ResumeSessionID != "" && isACPSessionNotFound(err) {
 					// On a resumed session with a model override, the dead
 					// session surfaces here instead of at session/prompt.
 					// Same fix as the prompt path below: clear the id so
 					// the daemon's resume-failure fallback retries fresh.
-					b.cfg.Logger.Warn("resumed session not found at set_model time; clearing session id so the daemon retries fresh",
-						"backend", "kimi",
-						"session_id", sessionID,
-					)
+					if externalSandbox {
+						b.cfg.Logger.Warn("kimi external SRT resumed session unavailable", "failure_stage", KimiExternalSRTStageSetup, "failure_class", "model_selection")
+					} else {
+						b.cfg.Logger.Warn("resumed session not found at set_model time; clearing session id so the daemon retries fresh",
+							"backend", "kimi",
+							"session_id", sessionID,
+						)
+					}
 					sessionID = ""
 					resumeRejected = true
 				}
@@ -350,7 +387,11 @@ func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 				})
 				return
 			}
-			b.cfg.Logger.Info("kimi session model set", "model", opts.Model)
+			if externalSandbox {
+				b.cfg.Logger.Info("kimi external SRT session model set")
+			} else {
+				b.cfg.Logger.Info("kimi session model set", "model", opts.Model)
+			}
 		}
 
 		// 4. Build the prompt content. If we have a system prompt, prepend it.
@@ -375,7 +416,7 @@ func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 				finalError = "execution cancelled"
 			} else {
 				finalStatus = "failed"
-				finalError = fmt.Sprintf("kimi session/prompt failed: %v", err)
+				finalError = kimiRuntimeFailureMessage(externalSandbox, "prompt", fmt.Sprintf("kimi session/prompt failed: %v", err))
 				if opts.ResumeSessionID != "" && isACPSessionNotFound(err) {
 					// See the hermes backend: the runtime echoes the
 					// requested id back from session/resume even when
@@ -383,10 +424,14 @@ func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 					// here, at prompt time. Empty SessionID lets the
 					// daemon's resume-failure fallback retry fresh and
 					// store the replacement id.
-					b.cfg.Logger.Warn("resumed session not found at prompt time; clearing session id so the daemon retries fresh",
-						"backend", "kimi",
-						"session_id", sessionID,
-					)
+					if externalSandbox {
+						b.cfg.Logger.Warn("kimi external SRT resumed session unavailable", "failure_stage", KimiExternalSRTStageSetup, "failure_class", "prompt")
+					} else {
+						b.cfg.Logger.Warn("resumed session not found at prompt time; clearing session id so the daemon retries fresh",
+							"backend", "kimi",
+							"session_id", sessionID,
+						)
+					}
 					sessionID = ""
 					resumeRejected = true
 				}
@@ -415,7 +460,11 @@ func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 		processCleanup.Record("terminate", process.Terminate(terminateCtx))
 		terminateCancel()
 		if waitErr := process.Wait(); waitErr != nil {
-			b.cfg.Logger.Debug("kimi runtime leader exited during cleanup", "error", waitErr)
+			if externalSandbox {
+				b.cfg.Logger.Debug("kimi external SRT runtime leader exited during cleanup", "failure_stage", KimiExternalSRTStageSetup, "failure_class", "process_cleanup")
+			} else {
+				b.cfg.Logger.Debug("kimi runtime leader exited during cleanup", "error", waitErr)
+			}
 		}
 
 		<-readerDone
@@ -464,6 +513,28 @@ func (b *kimiBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 	}()
 
 	return &Session{Messages: msgCh, Result: resCh}, nil
+}
+
+func kimiRuntimeBoundaryError(externalSandbox bool, class string, legacyError error) error {
+	if !externalSandbox {
+		return legacyError
+	}
+	return SanitizeKimiExternalSRTError(KimiExternalSRTStageSetup, class, legacyError)
+}
+
+func kimiRuntimeFailureMessage(externalSandbox bool, class, legacyMessage string) string {
+	if !externalSandbox {
+		return legacyMessage
+	}
+	return kimiExternalSRTFailureMessage(KimiExternalSRTStageSetup, class)
+}
+
+func appendKimiRuntimeFailure(existing, class string) string {
+	diagnostic := kimiExternalSRTFailureMessage(KimiExternalSRTStageSetup, class)
+	if strings.TrimSpace(existing) == "" {
+		return diagnostic
+	}
+	return existing + "; " + diagnostic
 }
 
 // kimiToolNameFromTitle normalises tool names emitted by Kimi's ACP

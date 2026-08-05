@@ -5203,6 +5203,13 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 			WorkspaceSkills:       taskCtx.AgentSkills,
 		})
 		if err != nil {
+			if provider == "kimi" {
+				return TaskResult{}, agent.SanitizeKimiExternalSRTError(
+					agent.KimiExternalSRTStageSetup,
+					"launch_snapshot",
+					err,
+				)
+			}
 			return TaskResult{}, err
 		}
 		agentEnv = anthropicSRTSnapshot.environment
@@ -5347,6 +5354,9 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		ClaudeSRTPolicy:         anthropicSRTSnapshot.claudeRuntimePolicy,
 	})
 	if err != nil {
+		if provider == "kimi" && anthropicSRTSnapshot.kimiRuntimePolicy != nil {
+			return TaskResult{}, err
+		}
 		return TaskResult{}, fmt.Errorf("create agent backend: %w", err)
 	}
 

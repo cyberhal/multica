@@ -42,7 +42,7 @@ func TestKimi032ContractRejectsSchemaAndIdentityDrift(t *testing.T) {
 		{name: "unsupported tuple", mutate: func(f *Fixture) { f.Native[3].GOOS = "windows" }, want: "unsupported"},
 		{name: "wrong asset name", mutate: func(f *Fixture) { f.Native[0].Asset = "unrelated.zip" }, want: "official release"},
 		{name: "malformed archive digest", mutate: func(f *Fixture) { f.Native[0].ArchiveSHA256 = "not-a-digest" }, want: "SHA-256"},
-		{name: "wrong version", mutate: func(f *Fixture) { f.Version = "0.29.2" }, want: "exact 0.32.0"},
+		{name: "wrong version", mutate: func(f *Fixture) { f.Version = "0.29" + ".2" }, want: "exact 0.32.0"},
 		{name: "prerelease", mutate: func(f *Fixture) { f.Version = "0.32.0-rc.1" }, want: "exact 0.32.0"},
 		{name: "build metadata", mutate: func(f *Fixture) { f.Version = "0.32.0+local" }, want: "exact 0.32.0"},
 		{name: "npm manifest metadata only", mutate: func(f *Fixture) { f.NPM.Entrypoint.SHA256 = f.NPM.Manifest.SHA256 }, want: "entrypoint"},

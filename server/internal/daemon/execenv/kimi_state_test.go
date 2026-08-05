@@ -9,7 +9,7 @@ import (
 	"github.com/multica-ai/multica/server/pkg/sandbox"
 )
 
-func TestKimiTaskStateUsesPinned029Contract(t *testing.T) {
+func TestKimiTaskStateUsesExactSeedContract(t *testing.T) {
 	sharedHome := t.TempDir()
 	if err := os.WriteFile(filepath.Join(sharedHome, "config.toml"), []byte("default_model = 'kimi-code'\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -20,6 +20,14 @@ func TestKimiTaskStateUsesPinned029Contract(t *testing.T) {
 	}
 	sharedCredential := filepath.Join(credentials, "kimi-code.json")
 	if err := os.WriteFile(sharedCredential, []byte(`{"access_token":"shared"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, relative := range []string{"sessions", "logs", "cache", "updates", "user-history"} {
+		if err := os.Mkdir(filepath.Join(sharedHome, relative), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(sharedHome, "session_index.jsonl"), []byte("shared-session\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -36,7 +44,7 @@ func TestKimiTaskStateUsesPinned029Contract(t *testing.T) {
 	}
 
 	state, err := PrepareKimiTaskState(KimiTaskStateInput{
-		Paths: paths, SharedHome: mustKimiSharedHome(t, sharedHome), CLIVersion: "0.29.2",
+		Paths: paths, SharedHome: mustKimiSharedHome(t, sharedHome),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -57,6 +65,11 @@ func TestKimiTaskStateUsesPinned029Contract(t *testing.T) {
 	if got := fileMode(t, localCredential); got != 0o600 {
 		t.Fatalf("local credential mode = %#o, want 0600", got)
 	}
+	for _, relative := range []string{"sessions", "logs", "cache", "updates", "user-history", "session_index.jsonl", ".migration", "version-marker"} {
+		if _, err := os.Lstat(filepath.Join(issueHome, relative)); !os.IsNotExist(err) {
+			t.Fatalf("runtime-owned or migration artifact %q was imported: %v", relative, err)
+		}
+	}
 
 	// A refresh belongs to the isolated issue home. Re-preparation preserves
 	// it and never writes the shared source back.
@@ -64,7 +77,7 @@ func TestKimiTaskStateUsesPinned029Contract(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := PrepareKimiTaskState(KimiTaskStateInput{
-		Paths: paths, SharedHome: mustKimiSharedHome(t, sharedHome), CLIVersion: "0.29.2",
+		Paths: paths, SharedHome: mustKimiSharedHome(t, sharedHome),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -75,7 +88,7 @@ func TestKimiTaskStateUsesPinned029Contract(t *testing.T) {
 func TestKimiTaskStateFallsBackToTaskRoot(t *testing.T) {
 	paths := mustPrepareTaskSandboxPathsForProvider(t, "kimi")
 	state, err := PrepareKimiTaskState(KimiTaskStateInput{
-		Paths: paths, SharedHome: mustKimiSharedHome(t, filepath.Join(t.TempDir(), "not-created")), CLIVersion: "0.29.2",
+		Paths: paths, SharedHome: mustKimiSharedHome(t, filepath.Join(t.TempDir(), "not-created")),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -88,16 +101,7 @@ func TestKimiTaskStateFallsBackToTaskRoot(t *testing.T) {
 	}
 }
 
-func TestKimiTaskStateRejectsUnpinnedVersionAndUnsafeSeed(t *testing.T) {
-	for _, version := range []string{"", "Kimi Code CLI", "Kimi Code CLI 0.29.2", "v0.29.2", "0.29.2-rc.1", "0.29.2+local", "0.29.2 trailing", "0.28.9", "0.29.0", "0.29.3", "0.30.0", "1.29.0"} {
-		t.Run(strings.ReplaceAll(version, " ", "_"), func(t *testing.T) {
-			_, err := PrepareKimiTaskState(KimiTaskStateInput{CLIVersion: version})
-			if err == nil || !strings.Contains(err.Error(), "0.29") {
-				t.Fatalf("PrepareKimiTaskState(%q) error = %v", version, err)
-			}
-		})
-	}
-
+func TestKimiTaskStateRejectsUnsafeSeed(t *testing.T) {
 	t.Run("credential symlink", func(t *testing.T) {
 		sharedHome := t.TempDir()
 		outside := t.TempDir()
@@ -107,7 +111,6 @@ func TestKimiTaskStateRejectsUnpinnedVersionAndUnsafeSeed(t *testing.T) {
 		_, err := PrepareKimiTaskState(KimiTaskStateInput{
 			Paths:      mustPrepareTaskSandboxPathsForProvider(t, "kimi"),
 			SharedHome: mustKimiSharedHome(t, sharedHome),
-			CLIVersion: "0.29.2",
 		})
 		if err == nil || !strings.Contains(err.Error(), "symlink") {
 			t.Fatalf("PrepareKimiTaskState() error = %v, want symlink rejection", err)
@@ -123,7 +126,6 @@ func TestKimiTaskStateRejectsUnpinnedVersionAndUnsafeSeed(t *testing.T) {
 		_, err := PrepareKimiTaskState(KimiTaskStateInput{
 			Paths:      mustPrepareTaskSandboxPathsForProvider(t, "kimi"),
 			SharedHome: mustKimiSharedHome(t, sharedHome),
-			CLIVersion: "0.29.2",
 		})
 		if err == nil || !strings.Contains(err.Error(), "symlink") {
 			t.Fatalf("PrepareKimiTaskState() error = %v, want shared-home symlink rejection", err)
@@ -138,7 +140,6 @@ func TestKimiTaskStateRejectsUnpinnedVersionAndUnsafeSeed(t *testing.T) {
 		_, err := PrepareKimiTaskState(KimiTaskStateInput{
 			Paths:      mustPrepareTaskSandboxPathsForProvider(t, "kimi"),
 			SharedHome: mustKimiSharedHome(t, sharedHome),
-			CLIVersion: "0.29.2",
 		})
 		if err == nil || !strings.Contains(err.Error(), "not a directory") {
 			t.Fatalf("PrepareKimiTaskState() error = %v, want shared-home type rejection", err)
@@ -157,7 +158,6 @@ func TestKimiTaskStateRejectsUnpinnedVersionAndUnsafeSeed(t *testing.T) {
 		_, err := PrepareKimiTaskState(KimiTaskStateInput{
 			Paths:      paths,
 			SharedHome: mustKimiSharedHome(t, paths.WorkDir()),
-			CLIVersion: "0.29.2",
 		})
 		if err == nil || !strings.Contains(err.Error(), "outside every SRT writable root") {
 			t.Fatalf("PrepareKimiTaskState() overlap error = %v", err)
@@ -174,7 +174,7 @@ func TestKimiTaskStateAllowsMissingResolvedSharedHomeOnFirstRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	state, err := PrepareKimiTaskState(KimiTaskStateInput{Paths: paths, SharedHome: sharedHome, CLIVersion: "0.29.2"})
+	state, err := PrepareKimiTaskState(KimiTaskStateInput{Paths: paths, SharedHome: sharedHome})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -238,8 +238,7 @@ func TestResolveKimiSharedHomeFailsClosed(t *testing.T) {
 		t.Fatalf("missing user home error = %v", err)
 	}
 	if _, err := PrepareKimiTaskState(KimiTaskStateInput{
-		Paths:      mustPrepareTaskSandboxPathsForProvider(t, "kimi"),
-		CLIVersion: "0.29.2",
+		Paths: mustPrepareTaskSandboxPathsForProvider(t, "kimi"),
 	}); err == nil || !strings.Contains(err.Error(), "ResolveKimiSharedHome") {
 		t.Fatalf("zero shared-home capability error = %v", err)
 	}

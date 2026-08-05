@@ -350,6 +350,9 @@ func New(agentType string, cfg Config) (Backend, error) {
 		return &cursorBackend{cfg: cfg}, nil
 	case "kimi":
 		if err := validateKimiSRTConfig(cfg); err != nil {
+			if cfg.KimiSRTRuntimePolicy != nil {
+				return nil, SanitizeKimiExternalSRTError(KimiExternalSRTStagePolicy, "configuration_rejected", err)
+			}
 			return nil, err
 		}
 		return &kimiBackend{cfg: cfg}, nil

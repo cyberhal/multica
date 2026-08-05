@@ -3,6 +3,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"log/slog"
@@ -15,13 +16,13 @@ import (
 
 func TestKimiSRTFakeACPStatePermissionChildAndResume(t *testing.T) {
 	home := canonicalKimiTestDir(t)
-	fakePath, capability := newKimiTestCapability(t, []byte(fakeKimi029SRTScript()))
+	fakePath, capability := newKimiTestCapability(t, []byte(fakeKimiSRTScript()))
 	permissionRecord := filepath.Join(t.TempDir(), "permission.jsonl")
 	methodRecord := filepath.Join(t.TempDir(), "methods.txt")
 	resumeRecord := filepath.Join(t.TempDir(), "resume-state.txt")
 	sentinel := filepath.Join(t.TempDir(), "grandchild.txt")
 
-	policy, err := NewKimiSRTRuntimePolicy(capability, home)
+	policy, err := NewKimiSRTRuntimePolicy(capability, fakePath, home)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -32,7 +33,7 @@ func TestKimiSRTFakeACPStatePermissionChildAndResume(t *testing.T) {
 	}
 	backend, err := New("kimi", Config{
 		ExecutablePath: fakePath,
-		CLIVersion:     "0.29.2",
+		CLIVersion:     kimiSRTSupportedVersion,
 		Env: map[string]string{
 			kimiSRTStateEnv:          home,
 			"KIMI_PERMISSION_RECORD": permissionRecord,
@@ -104,11 +105,11 @@ func TestKimiSRTFakeACPStatePermissionChildAndResume(t *testing.T) {
 	}
 }
 
-func TestKimiSRTUnknownPermissionFailsWithoutHanging(t *testing.T) {
+func TestKimiSRTNativeVariantReachesFinalSpawnWithIdentity(t *testing.T) {
 	home := canonicalKimiTestDir(t)
-	fakePath, capability := newKimiTestCapability(t, []byte(fakeKimi029SRTScript()))
-	permissionRecord := filepath.Join(t.TempDir(), "permission.jsonl")
-	policy, err := NewKimiSRTRuntimePolicy(capability, home)
+	fakePath, capability := newKimiNativeTestCapability(t, []byte(fakeKimiSRTScript()))
+	recordRoot := t.TempDir()
+	policy, err := NewKimiSRTRuntimePolicy(capability, fakePath, home)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +120,48 @@ func TestKimiSRTUnknownPermissionFailsWithoutHanging(t *testing.T) {
 	}
 	backend, err := New("kimi", Config{
 		ExecutablePath: fakePath,
-		CLIVersion:     "0.29.2",
+		CLIVersion:     kimiSRTSupportedVersion,
+		Env: map[string]string{
+			kimiSRTStateEnv:          home,
+			"KIMI_PERMISSION_RECORD": filepath.Join(recordRoot, "permission.jsonl"),
+			"KIMI_METHOD_RECORD":     filepath.Join(recordRoot, "methods.txt"),
+			"KIMI_RESUME_RECORD":     filepath.Join(recordRoot, "resume.txt"),
+			"KIMI_CHILD_SENTINEL":    filepath.Join(recordRoot, "child.txt"),
+		},
+		Logger:                 slog.New(slog.NewTextHandler(io.Discard, nil)),
+		RuntimeProcessLauncher: selection,
+		KimiSRTRuntimePolicy:   policy,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := executeKimiSRTFixture(t, backend, ExecOptions{Timeout: 5 * time.Second})
+	if result.Status != "completed" {
+		t.Fatalf("native result = %+v", result)
+	}
+	specs := launcher.specsSnapshot()
+	wantIdentity := capability.runtimeExecutableIdentity()
+	if len(specs) != 1 || specs[0].ExecutableIdentity == nil || *specs[0].ExecutableIdentity != *wantIdentity {
+		t.Fatalf("native final-spawn identity = %#v, want %#v", specs, wantIdentity)
+	}
+}
+
+func TestKimiSRTUnknownPermissionFailsWithoutHanging(t *testing.T) {
+	home := canonicalKimiTestDir(t)
+	fakePath, capability := newKimiTestCapability(t, []byte(fakeKimiSRTScript()))
+	permissionRecord := filepath.Join(t.TempDir(), "permission.jsonl")
+	policy, err := NewKimiSRTRuntimePolicy(capability, fakePath, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	launcher := &kimiTestDelegatingLauncher{delegate: NewDirectRuntimeProcessLauncher()}
+	selection, err := SelectRuntimeProcessLauncher(launcher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend, err := New("kimi", Config{
+		ExecutablePath: fakePath,
+		CLIVersion:     kimiSRTSupportedVersion,
 		Env: map[string]string{
 			kimiSRTStateEnv:          home,
 			"KIMI_PERMISSION_RECORD": permissionRecord,
@@ -134,7 +176,7 @@ func TestKimiSRTUnknownPermissionFailsWithoutHanging(t *testing.T) {
 	}
 
 	result := executeKimiSRTFixture(t, backend, ExecOptions{Timeout: 5 * time.Second})
-	if result.Status != "failed" || !strings.Contains(result.Error, "permission rejected by client") {
+	if result.Status != "failed" || !strings.Contains(result.Error, "stage=setup class=prompt") {
 		t.Fatalf("Result = %+v", result)
 	}
 	raw, err := os.ReadFile(permissionRecord)
@@ -143,6 +185,48 @@ func TestKimiSRTUnknownPermissionFailsWithoutHanging(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), `"code":-32603`) || !strings.Contains(string(raw), "no auto-selectable permission option offered") {
 		t.Fatalf("permission error reply = %q", raw)
+	}
+}
+
+func TestKimiSRTProviderSetupFailurePersistsOnlyStableClassification(t *testing.T) {
+	const canary = "provider-output-canary manifest-canary /private/kimi/provider-path"
+	script := `#!/bin/sh
+IFS= read -r request
+printf '%s\n' '{"jsonrpc":"2.0","id":99,"method":"provider-output-canary manifest-canary /private/kimi/provider-path","params":{}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"` + canary + `"}}'
+`
+	home := canonicalKimiTestDir(t)
+	fakePath, capability := newKimiTestCapability(t, []byte(script))
+	policy, err := NewKimiSRTRuntimePolicy(capability, fakePath, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	launcher := &kimiTestDelegatingLauncher{delegate: NewDirectRuntimeProcessLauncher()}
+	selection, err := SelectRuntimeProcessLauncher(launcher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	backend, err := New("kimi", Config{
+		ExecutablePath:         fakePath,
+		CLIVersion:             kimiSRTSupportedVersion,
+		Env:                    map[string]string{kimiSRTStateEnv: home},
+		Logger:                 slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
+		RuntimeProcessLauncher: selection,
+		KimiSRTRuntimePolicy:   policy,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := executeKimiSRTFixture(t, backend, ExecOptions{Timeout: 5 * time.Second})
+	if result.Status != "failed" || !strings.Contains(result.Error, "stage=setup class=initialize") {
+		t.Fatalf("provider setup Result = %+v, want stable persisted classification", result)
+	}
+	diagnostics := result.Error + "\n" + logs.String()
+	for _, forbidden := range []string{"provider-output-canary", "manifest-canary", "/private/kimi/provider-path", fakePath} {
+		if strings.Contains(diagnostics, forbidden) {
+			t.Fatalf("Kimi external-SRT provider setup disclosed %q: %s", forbidden, diagnostics)
+		}
 	}
 }
 
@@ -188,7 +272,7 @@ func kimiTestEnvValue(env []string, name string) string {
 	return ""
 }
 
-func fakeKimi029SRTScript() string {
+func fakeKimiSRTScript() string {
 	return `#!/bin/sh
 printf '%s' 'state-owned' > "$KIMI_CODE_HOME/runtime-write.txt"
 (sleep 0.02; printf '%s' 'grandchild' > "$KIMI_CHILD_SENTINEL") &
@@ -199,7 +283,7 @@ while IFS= read -r line; do
   case "$line" in
     *'"method":"initialize"'*)
       printf '%s\n' 'initialize' >> "$KIMI_METHOD_RECORD"
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"list":{},"resume":{}}},"agentInfo":{"name":"Kimi Code CLI","version":"0.29.2"}}}\n' "$id"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"list":{},"resume":{}}},"agentInfo":{"name":"Kimi Code CLI","version":"0.32.0"}}}\n' "$id"
       ;;
     *'"method":"session/new"'*)
       printf '%s\n' 'session/new' >> "$KIMI_METHOD_RECORD"

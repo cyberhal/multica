@@ -710,6 +710,10 @@ type hermesClient struct {
 	// protocol contract requires stricter option recognition. Nil preserves the
 	// historical shared ACP selector.
 	permissionSelector acpPermissionSelector
+	// suppressUntrustedDiagnostics keeps provider-controlled ACP method/option
+	// values and pipe causes inside an external-sandbox backend's process-local
+	// classifier. Legacy ACP backends retain their existing detailed logs.
+	suppressUntrustedDiagnostics bool
 
 	// pendingTools buffers the args for tool calls whose input streams in
 	// across multiple ACP tool_call_update messages (kimi does this —
@@ -880,7 +884,10 @@ func (c *hermesClient) handleAgentRequest(raw map[string]json.RawMessage) {
 					},
 				},
 			}
-			if grant {
+			if c.suppressUntrustedDiagnostics {
+				// The externally sandboxed backend owns a stable, content-free
+				// final diagnostic boundary.
+			} else if grant {
 				c.cfg.Logger.Debug("auto-approved agent permission request", "method", method, "optionId", optionID)
 			} else {
 				c.cfg.Logger.Warn("no safe grant offered; selecting offered reject option", "method", method, "optionId", optionID)
@@ -898,7 +905,9 @@ func (c *hermesClient) handleAgentRequest(raw map[string]json.RawMessage) {
 					"message": "no auto-selectable permission option offered",
 				},
 			}
-			c.cfg.Logger.Warn("no safely selectable permission option offered; returning error", "method", method)
+			if !c.suppressUntrustedDiagnostics {
+				c.cfg.Logger.Warn("no safely selectable permission option offered; returning error", "method", method)
+			}
 		}
 	default:
 		// Unknown agent→client method — reply with standard "method
@@ -912,17 +921,23 @@ func (c *hermesClient) handleAgentRequest(raw map[string]json.RawMessage) {
 				"message": "method not found: " + method,
 			},
 		}
-		c.cfg.Logger.Debug("unhandled agent→client request", "method", method)
+		if !c.suppressUntrustedDiagnostics {
+			c.cfg.Logger.Debug("unhandled agent→client request", "method", method)
+		}
 	}
 
 	data, err := json.Marshal(resp)
 	if err != nil {
-		c.cfg.Logger.Warn("marshal agent-request response", "method", method, "error", err)
+		if !c.suppressUntrustedDiagnostics {
+			c.cfg.Logger.Warn("marshal agent-request response", "method", method, "error", err)
+		}
 		return
 	}
 	data = append(data, '\n')
 	if err := c.writeLine(data); err != nil {
-		c.cfg.Logger.Warn("write agent-request response", "method", method, "error", err)
+		if !c.suppressUntrustedDiagnostics {
+			c.cfg.Logger.Warn("write agent-request response", "method", method, "error", err)
+		}
 	}
 }
 

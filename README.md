@@ -199,6 +199,14 @@ This SRT package and boundary were tested on 2026-08-04. `srt --version` alone
 is not package-identity proof; Multica resolves the canonical npm package and
 revalidates its version and files before each selected task.
 
+Kimi behind SRT additionally requires exact Kimi Code `0.32.0` bytes in one of
+two official forms: the native `kimi` release asset for darwin/linux on arm64 or
+x86_64, or `@moonshot-ai/kimi-code@0.32.0` with its `dist/main.mjs` entrypoint.
+For the npm form, install the exact package with
+`npm install -g @moonshot-ai/kimi-code@0.32.0`. Multica verifies the selected
+platform's generated native identity or the exact npm entrypoint and manifest;
+other versions and repackaged binaries fail closed before SRT launch.
+
 On macOS, the system `/usr/bin/sandbox-exec` is also required. For example,
 Homebrew users can install the remaining command with `brew install ripgrep`.
 
