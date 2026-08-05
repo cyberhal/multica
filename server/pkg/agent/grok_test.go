@@ -111,6 +111,10 @@ while IFS= read -r line; do
         continue
       fi
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"ses_new","models":{"availableModels":[{"modelId":"grok-4.5","name":"Grok 4.5","description":""},{"modelId":"grok-composer-2.5-fast","name":"Grok Composer 2.5 Fast","description":""}],"currentModelId":"grok-4.5"}}}\n' "$id"
+      if [ -n "$GROK_AGENT_REQUEST_CANARY" ]; then
+        printf '{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"options":[{"optionId":"%s","name":"Canary","kind":"allow_once"}]}}\n' "$GROK_AGENT_REQUEST_CANARY"
+        printf '{"jsonrpc":"2.0","id":901,"method":"provider/%s","params":{}}\n' "$GROK_AGENT_REQUEST_CANARY"
+      fi
       ;;
     *'"method":"session/load"'*)
       if [ -n "$GROK_SESSION_FAIL" ]; then

@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 
@@ -11,6 +12,49 @@ import (
 	tasksandbox "github.com/multica-ai/multica/server/pkg/sandbox"
 	"github.com/multica-ai/multica/server/pkg/sandbox/srt"
 )
+
+type anthropicSRTLaunchSnapshotBoundaryError struct {
+	provider     string
+	contextCause error
+}
+
+func (err *anthropicSRTLaunchSnapshotBoundaryError) Error() string {
+	return fmt.Sprintf("%s external SRT launch snapshot failed; details suppressed", err.provider)
+}
+
+func (err *anthropicSRTLaunchSnapshotBoundaryError) Unwrap() error {
+	return err.contextCause
+}
+
+// sanitizeAnthropicSRTLaunchSnapshotError is the final task-facing boundary
+// for snapshot preparation. The internal owners retain detailed causes for
+// tests and local classification, but paths, provider output, and environment
+// values cannot cross into task results or daemon failure logs.
+func sanitizeAnthropicSRTLaunchSnapshotError(provider string, cause error) error {
+	if cause == nil {
+		return nil
+	}
+	if provider == "kimi" {
+		return agent.SanitizeKimiExternalSRTError(
+			agent.KimiExternalSRTStageSetup,
+			"launch_snapshot",
+			cause,
+		)
+	}
+	switch provider {
+	case "codex", "claude", "grok":
+	default:
+		provider = "unknown provider"
+	}
+	var contextCause error
+	switch {
+	case errors.Is(cause, context.DeadlineExceeded):
+		contextCause = context.DeadlineExceeded
+	case errors.Is(cause, context.Canceled):
+		contextCause = context.Canceled
+	}
+	return &anthropicSRTLaunchSnapshotBoundaryError{provider: provider, contextCause: contextCause}
+}
 
 // anthropicSRTLaunchInput contains only values resolved before external SRT is
 // selected as the launch owner. prepareAnthropicSRTLaunchSnapshot consumes it

@@ -3,6 +3,7 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/multica-ai/multica/server/internal/daemon/execenv"
 	"github.com/multica-ai/multica/server/pkg/agent"
@@ -154,6 +156,44 @@ func TestPrepareAnthropicSRTLaunchSnapshotKimiRejectsUnprovedArtifactBeforeSRTRe
 	}
 }
 
+func TestSanitizeAnthropicSRTLaunchSnapshotErrorIsContentFree(t *testing.T) {
+	for _, provider := range []string{"codex", "claude", "grok", "future-provider-canary"} {
+		t.Run(provider, func(t *testing.T) {
+			cause := fmt.Errorf("provider-secret-canary at /private/provider/path: %w", context.DeadlineExceeded)
+			err := sanitizeAnthropicSRTLaunchSnapshotError(provider, cause)
+			if err == nil || !strings.Contains(err.Error(), "details suppressed") {
+				t.Fatalf("sanitized error = %v", err)
+			}
+			for _, forbidden := range []string{"provider-secret-canary", "/private/provider/path", "future-provider-canary"} {
+				if strings.Contains(err.Error(), forbidden) {
+					t.Fatalf("sanitized error disclosed %q: %v", forbidden, err)
+				}
+			}
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("sanitized error lost context deadline classification: %v", err)
+			}
+		})
+	}
+}
+
+func TestExternalSRTGrokSkipsDirectThinkingCatalogValidation(t *testing.T) {
+	if shouldValidateTaskThinkingLevel(SandboxAnthropicSRT, "grok") {
+		t.Fatal("external-SRT Grok must not start direct model discovery during task validation")
+	}
+	for _, tc := range []struct {
+		policy   SandboxPolicy
+		provider string
+	}{
+		{policy: SandboxAnthropicSRT, provider: "claude"},
+		{policy: SandboxCodexPermissionProfile, provider: "codex"},
+		{policy: "", provider: "grok"},
+	} {
+		if !shouldValidateTaskThinkingLevel(tc.policy, tc.provider) {
+			t.Fatalf("thinking validation unexpectedly disabled for policy=%q provider=%q", tc.policy, tc.provider)
+		}
+	}
+}
+
 func TestPrepareAnthropicSRTLaunchSnapshotResolvesInstallationBeforeClaudePolicy(t *testing.T) {
 	if os.PathSeparator != '/' {
 		t.Skip("shell fixture requires a POSIX host")
@@ -292,6 +332,190 @@ printf '%s\n' 'Usage: grok agent stdio [OPTIONS]'
 			t.Fatalf("snapshot error disclosed %q: %v", forbidden, err)
 		}
 	}
+}
+
+func TestPrepareAnthropicSRTLaunchSnapshotGrokReadinessUsesSelectedLauncher(t *testing.T) {
+	if os.PathSeparator != '/' {
+		t.Skip("shell fixture requires a POSIX host")
+	}
+	for _, tc := range []struct {
+		name             string
+		requireAuth      bool
+		wantAuthenticate int
+	}{
+		{name: "BYOK session", wantAuthenticate: 0},
+		{name: "auth-required session", requireAuth: true, wantAuthenticate: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GROK_HOME", t.TempDir())
+			grokPath := filepath.Join(t.TempDir(), "grok")
+			if err := os.WriteFile(grokPath, []byte(daemonGrokReadinessScript), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			requestsPath := filepath.Join(t.TempDir(), "requests.jsonl")
+			baseEnvironment := map[string]string{
+				"GROK_REQUESTS_FILE": requestsPath,
+			}
+			if tc.requireAuth {
+				baseEnvironment["GROK_REQUIRE_AUTH"] = "1"
+				baseEnvironment["XAI_API_KEY"] = "synthetic-test-key"
+			}
+
+			resolver := &staticSRTInstallationResolver{installation: srt.Installation{Version: srt.SupportedVersion}}
+			launcher := &daemonTestExternalLauncher{RuntimeProcessLauncher: agent.NewDirectRuntimeProcessLauncher()}
+			d := &Daemon{
+				cfg:                     Config{ServerBaseURL: "http://localhost:8080", HealthPort: 19514},
+				srtInstallationResolver: resolver,
+				srtLauncherFactory: func(srt.Installation, srt.Policy) (agent.RuntimeProcessLauncher, error) {
+					return launcher, nil
+				},
+			}
+			snapshot, err := d.prepareAnthropicSRTLaunchSnapshot(context.Background(), anthropicSRTLaunchInput{
+				Provider: "grok", ExecutablePath: grokPath, CLIVersion: "0.2.118",
+				Paths: testAnthropicSRTPaths(t, "grok"), BaseEnvironment: baseEnvironment,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			backend, err := agent.New("grok", agent.Config{
+				ExecutablePath:         snapshot.backendExecutablePath,
+				CLIVersion:             snapshot.backendCLIVersion,
+				Env:                    snapshot.environment,
+				Logger:                 slog.New(slog.NewTextHandler(io.Discard, nil)),
+				RuntimeProcessLauncher: snapshot.runtimeProcessLauncher,
+				GrokRuntimePolicy:      snapshot.grokRuntimePolicy,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			session, err := backend.Execute(context.Background(), "prompt-canary", agent.ExecOptions{Timeout: 5 * time.Second})
+			if err != nil {
+				t.Fatal(err)
+			}
+			go func() {
+				for range session.Messages {
+				}
+			}()
+			result := <-session.Result
+			if result.Status != "completed" {
+				t.Fatalf("Grok result = %+v", result)
+			}
+			methods := readDaemonACPMethods(t, requestsPath)
+			if got := countString(methods, "authenticate"); got != tc.wantAuthenticate {
+				t.Fatalf("ACP methods = %v, authenticate count = %d, want %d", methods, got, tc.wantAuthenticate)
+			}
+			if len(methods) < 3 || methods[0] != "initialize" || methods[len(methods)-1] != "session/prompt" {
+				t.Fatalf("ACP readiness order = %v", methods)
+			}
+			promptIndex := indexString(methods, "session/prompt")
+			sessionIndex := lastIndexString(methods, "session/new")
+			if sessionIndex < 0 || promptIndex <= sessionIndex {
+				t.Fatalf("prompt was not ordered after session readiness: %v", methods)
+			}
+			launcher.mu.Lock()
+			specs := append([]agent.RuntimeProcessSpec(nil), launcher.specs...)
+			launcher.mu.Unlock()
+			if len(specs) != 1 || specs[0].ExecutableIdentity == nil || specs[0].ExecutableIdentity.SHA256 == "" {
+				t.Fatalf("selected launcher specs = %+v, want one final executable identity", specs)
+			}
+		})
+	}
+}
+
+const daemonGrokReadinessScript = `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  printf '%s\n' 'grok 0.2.118'
+  exit 0
+fi
+case " $* " in
+  *" stdio --help "*)
+    printf '%s\n' 'Usage: grok agent stdio [OPTIONS]'
+    exit 0
+    ;;
+esac
+authenticated=
+while IFS= read -r line; do
+  if [ -n "$GROK_REQUESTS_FILE" ]; then
+    printf '%s\n' "$line" >> "$GROK_REQUESTS_FILE"
+  fi
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      if [ -n "$GROK_REQUIRE_AUTH" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"authMethods":[{"id":"xai.api_key"}],"agentCapabilities":{"loadSession":true},"_meta":{"agentVersion":"0.2.118"}}}\n' "$id"
+      else
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"authMethods":[{"id":"grok.com"}],"agentCapabilities":{"loadSession":true},"_meta":{"agentVersion":"0.2.118"}}}\n' "$id"
+      fi
+      ;;
+    *'"method":"authenticate"'*)
+      authenticated=1
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      if [ -n "$GROK_REQUIRE_AUTH" ] && [ -z "$authenticated" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"auth required"}}\n' "$id"
+      else
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"ses-ready"}}\n' "$id"
+      fi
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+`
+
+func readDaemonACPMethods(t *testing.T, path string) []string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var methods []string
+	for _, line := range bytes.Split(raw, []byte{'\n'}) {
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		var request struct {
+			Method string `json:"method"`
+		}
+		if err := json.Unmarshal(line, &request); err != nil {
+			t.Fatalf("decode ACP request %q: %v", line, err)
+		}
+		if request.Method != "" {
+			methods = append(methods, request.Method)
+		}
+	}
+	return methods
+}
+
+func countString(values []string, target string) int {
+	count := 0
+	for _, value := range values {
+		if value == target {
+			count++
+		}
+	}
+	return count
+}
+
+func indexString(values []string, target string) int {
+	for index, value := range values {
+		if value == target {
+			return index
+		}
+	}
+	return -1
+}
+
+func lastIndexString(values []string, target string) int {
+	for index := len(values) - 1; index >= 0; index-- {
+		if values[index] == target {
+			return index
+		}
+	}
+	return -1
 }
 
 func testAnthropicSRTPaths(t *testing.T, provider string) tasksandbox.TaskPaths {

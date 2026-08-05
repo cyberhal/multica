@@ -278,10 +278,11 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 	activity := make(chan struct{}, 1)
 
 	c := &hermesClient{
-		cfg:          b.cfg,
-		stdin:        stdin,
-		pending:      make(map[int]*pendingRPC),
-		pendingTools: make(map[string]*pendingToolCall),
+		cfg:                          b.cfg,
+		stdin:                        stdin,
+		pending:                      make(map[int]*pendingRPC),
+		pendingTools:                 make(map[string]*pendingToolCall),
+		suppressUntrustedDiagnostics: externalSandbox,
 		acceptNotification: func(string) bool {
 			return streamingCurrentTurn.Load()
 		},

@@ -226,6 +226,53 @@ func TestGrokSRTProtocolFailuresAreContentFree(t *testing.T) {
 	}
 }
 
+func TestGrokSRTAgentRequestsDoNotLeakUntrustedDiagnostics(t *testing.T) {
+	tempDir := t.TempDir()
+	fakePath := filepath.Join(tempDir, "grok")
+	writeTestExecutable(t, fakePath, []byte(fakeGrokACPScript()))
+	policy, err := ProbeGrokSRTCapability(context.Background(), fakePath, "0.2.118", filepath.Join(tempDir, "grok-home"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	launcher := &externalGrokObservedLauncher{observedRuntimeProcessLauncher: &observedRuntimeProcessLauncher{delegate: NewDirectRuntimeProcessLauncher()}}
+	selection, err := SelectRuntimeProcessLauncher(launcher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const canary = "untrusted-option-and-method-canary"
+	var logs bytes.Buffer
+	backend, err := New("grok", Config{
+		ExecutablePath: fakePath,
+		CLIVersion:     "0.2.118",
+		Env: map[string]string{
+			"GROK_AUTH_METHODS":         "custom",
+			"GROK_AGENT_REQUEST_CANARY": canary,
+		},
+		Logger:                 slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
+		RuntimeProcessLauncher: selection,
+		GrokRuntimePolicy:      policy,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := backend.Execute(context.Background(), "prompt", ExecOptions{Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		for range session.Messages {
+		}
+	}()
+	result := <-session.Result
+	if result.Status != "completed" {
+		t.Fatalf("Result = %+v", result)
+	}
+	diagnostics := result.Error + "\n" + logs.String()
+	if strings.Contains(diagnostics, canary) {
+		t.Fatalf("external-SRT diagnostics disclosed provider-controlled method/option id: %s", diagnostics)
+	}
+}
+
 func TestGrokSRTCleanupFailuresAreContentFree(t *testing.T) {
 	for _, tc := range []struct {
 		name      string

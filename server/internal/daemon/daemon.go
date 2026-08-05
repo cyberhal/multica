@@ -5203,14 +5203,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 			WorkspaceSkills:       taskCtx.AgentSkills,
 		})
 		if err != nil {
-			if provider == "kimi" {
-				return TaskResult{}, agent.SanitizeKimiExternalSRTError(
-					agent.KimiExternalSRTStageSetup,
-					"launch_snapshot",
-					err,
-				)
-			}
-			return TaskResult{}, err
+			return TaskResult{}, sanitizeAnthropicSRTLaunchSnapshotError(provider, err)
 		}
 		agentEnv = anthropicSRTSnapshot.environment
 		backendExecutablePath = anthropicSRTSnapshot.backendExecutablePath
@@ -5445,7 +5438,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	// model follows config.toml (any model) and so fails closed, dropping the
 	// level here. Discovery errors fail open for resolved models: if we can't
 	// list models, we keep the persisted level and let the CLI object.
-	if thinkingLevel != "" {
+	if thinkingLevel != "" && shouldValidateTaskThinkingLevel(sandboxSelection.Policy, provider) {
 		ok, err := agent.ValidateThinkingLevel(ctx, provider, entry.Path, model, thinkingLevel)
 		if err != nil {
 			taskLog.Warn("thinking_level: catalog lookup failed; passing through",
@@ -5822,6 +5815,14 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 			FailureReason: failureReason,
 		}, nil
 	}
+}
+
+// shouldValidateTaskThinkingLevel prevents task-time catalog validation from
+// starting Grok directly outside an already-selected external SRT boundary.
+// Persisted levels have already passed the server's literal enum validation;
+// the sandboxed Grok process remains the final owner of model compatibility.
+func shouldValidateTaskThinkingLevel(policy SandboxPolicy, provider string) bool {
+	return policy != SandboxAnthropicSRT || provider != "grok"
 }
 
 // shouldRetryWithFreshSession reports whether a failed run that requested
