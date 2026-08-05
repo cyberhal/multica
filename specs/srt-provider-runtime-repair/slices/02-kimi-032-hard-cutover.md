@@ -199,10 +199,10 @@ review:
   initial_findings:
     high: 1
     medium: 3
-  recheck_count: 1
+  recheck_count: 2
   scope_corrections:
     - finding: transitive npm and Node supply-chain closure
       disposition: dismissed_by_user_scope
       retained_action: package-root replacement protection
-  final_verdict: pending
+  final_verdict: clean
 ```
