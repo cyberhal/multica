@@ -15,10 +15,10 @@ Kimi Code 与 Grok Build CLI 的三个已复现故障。先完整阅读本 READM
 [`choices.md`](choices.md)、当前 pickup slice 与根目录 `CLAUDE.md`，然后使用
 `implement-spec` 按 slice 推进；不要从聊天记录补设计。
 
-- **状态（2026-08-05）：** Slices 00–04 已完成、独立审查并集成；当前只剩
-  Slice 05 的 daemon 集成、macOS/NUC 平台验证、feature-wide review 与归档。
+- **状态（2026-08-05）：** Slices 00–05 已完成并集成；macOS 与 NUC/Linux
+  平台证据和全仓门槛已通过，当前只剩 feature-wide review 与归档。
 - **分支 / base / 当前：** `local/multica-dev`；规划 base `701b311e4`，spec
-  checkpoint `ccd157a01`，当前集成 commit `412c783ac`。
+  checkpoint `ccd157a01`，当前集成 commit `b26d56433`。
 - **未提交状态：** `apps/web/next-env.d.ts` 是用户已有修改，与本 feature
   无关；不得改写、暂存或清理它。
 - **已锁定：** Claude 继续使用精确的 bounded seed manifest；Kimi 直接切到
@@ -40,11 +40,11 @@ Kimi Code 与 Grok Build CLI 的三个已复现故障。先完整阅读本 READM
   `412c783ac`、ACP auth `a933e3318`、Grok cutover `a4a941a70`。所有 slice 的
   finding 已由原 reviewer 定向复验为 clean；Slice 02 中越出既有 npm trust
   boundary 的 transitive-closure finding 经用户范围纠正后明确 dismiss。
-- **当前验证：** 主分支已重跑 Kimi/Grok focused 与 race gates、Kimi generator
-  in-sync gate，均通过。基线 `pkg/agent` 的宽包高并发 Grok/Kiro timeout 以及 Pi
-  写不可写 HOME 的失败均已定点证明为既有环境/flaky 证据。NUC 是 Linux
-  x86_64，严格 bwrap namespace probe 通过，但登录 PATH 没有 SRT/Grok/Claude，
-  现有 Kimi 是 0.31.1；Slice 05 不得把这些真实 provider rows 伪装成已验证。
+- **当前验证：** macOS 的真实 Kimi native/npm、Claude nested-home 与 Grok BYOK
+  no-prompt probes 已通过；NUC Linux x86_64 的官方 Kimi 0.32 native/npm 制品、
+  哈希契约与 initialize 已通过。NUC 登录 PATH 没有 SRT/Grok/Claude，现有 Kimi
+  是 0.31.1，因此对应真实 provider rows 明确记为环境缺口。`make test`、完整
+  `check.sh`（typecheck、Vitest、Go、29 Playwright）和 `git diff --check` 均通过。
 - **警告：** 诊断过程中本地 Kimi 配置中的一个 secret 曾出现在工具输出；
   后续实现与测试禁止复制该值，操作者应轮换该凭据。
 
@@ -60,8 +60,9 @@ Kimi Code 与 Grok Build CLI 的三个已复现故障。先完整阅读本 READM
   response-driven ACP session/auth state machine。
 - [x] [04](slices/04-grok-runtime-and-discovery-cutover.md)：让 Grok task execution
   与 model discovery 共用该 state machine，并修正文档。
-- [ ] [05](slices/05-daemon-integration-and-platform-gates.md)：完成 daemon 回归、
-  macOS + NUC/Linux no-prompt smokes、全量验证与 feature-wide review。
+- [x] [05](slices/05-daemon-integration-and-platform-gates.md)：完成 daemon 回归、
+  macOS + NUC/Linux no-prompt smokes 与全量验证。
+- [ ] 完成 feature-wide independent review 后归档 spec。
 
 每完成一次 implementation pass，更新上面的 compact status；每完成 2–3 个
 slice，或发生 red pass、rebase、resume、context compaction、feature-area

@@ -131,3 +131,29 @@ After all commands and the feature-wide review are clean:
 1. update the README handoff and choices ledger with commits/evidence;
 2. run `close-spec` to archive the completed plan under `specs/done/`;
 3. preserve unrelated worktree changes throughout commit/merge handoff.
+
+## Implementation evidence
+
+- **Commit:** `b26d56433` adds opt-in daemon snapshot probes for both admitted Kimi
+  0.32 distributions and Claude's nested-home state topology. The probes construct
+  the real backend policy but do not launch a runtime or send a prompt.
+- **macOS:** installed Claude `2.1.212`, Kimi native `0.32.0`, an isolated official
+  Kimi npm `0.32.0` entrypoint, and Grok `0.2.118` BYOK session setup all passed the
+  no-prompt gates. The exact official Kimi artifact/initialize reproducer also
+  passed with authenticated GitHub metadata access.
+- **Linux / NUC:** the exact commit was exported to
+  `/tmp/multica-srt-provider-b26d56433`, leaving unrelated checkouts untouched.
+  Full Go tests passed after excluding one baseline-reproduced ACP empty-stdout
+  timing test. The official Linux x86_64 Kimi 0.32 native/npm artifact, hash and
+  no-prompt initialize reproducer passed. The host has `bwrap`, `socat`, `rg` and
+  `which`, but no installed SRT, Claude or Grok; its installed Kimi is 0.31.1, so
+  those real-provider rows remain explicit environment gaps rather than inferred
+  successes.
+- **Repository gates:** focused Go and race suites, `go vet`, `go test ./...`,
+  `make test`, and the complete `scripts/check.sh` pipeline passed. On Node 26 the
+  check used `NODE_OPTIONS=--no-experimental-webstorage` to avoid Node's experimental
+  global WebStorage shadowing jsdom. The pipeline passed all typechecks, Vitest
+  suites, Go suites and 29 Playwright tests.
+- **Preservation:** the pre-existing `apps/web/next-env.d.ts` modification retained
+  SHA-256 `7b550dda9686c16f36a17bf9051d5dbf31e98555b30d114ac49fc49a1e712651`
+  and was never staged.
