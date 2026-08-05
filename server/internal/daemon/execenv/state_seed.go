@@ -52,7 +52,10 @@ type stateSeedBudget struct {
 }
 
 func seedRuntimeState(sourceRoot, destinationRoot string, manifest stateSeedManifest) error {
-	source, err := canonicalOwnedDirectory("state seed source root", sourceRoot)
+	if err := validateStateSeedManifest(manifest); err != nil {
+		return err
+	}
+	source, sourceIdentity, err := canonicalOwnedStateSeedDirectory("state seed source root", sourceRoot)
 	if err != nil {
 		return err
 	}
@@ -60,14 +63,8 @@ func seedRuntimeState(sourceRoot, destinationRoot string, manifest stateSeedMani
 	if err != nil {
 		return err
 	}
-	overlap, err := existingDirectoriesOverlap(source, destination)
+	selected, err := preflightStateSeedSources(source, sourceIdentity, destination, destinationIdentity, manifest)
 	if err != nil {
-		return fmt.Errorf("compare state seed roots: %w", err)
-	}
-	if overlap {
-		return errors.New("state seed source and destination roots overlap")
-	}
-	if err := validateStateSeedManifest(manifest); err != nil {
 		return err
 	}
 	destinationHandle, err := openStateSeedDestination(destination, destinationIdentity)
@@ -79,11 +76,33 @@ func seedRuntimeState(sourceRoot, destinationRoot string, manifest stateSeedMani
 	budget := &stateSeedBudget{}
 	destinationBudget := &stateSeedBudget{}
 	for index, entry := range manifest.entries {
-		if err := seedRuntimeStateEntry(source, destinationHandle, entry, budget, destinationBudget); err != nil {
+		if !selected[index].present() && entry.optional {
+			continue
+		}
+		if err := destinationHandle.seed(source, entry, selected[index], budget, destinationBudget); err != nil {
 			return fmt.Errorf("state seed entry %d: %w", index, err)
 		}
 	}
 	return nil
+}
+
+func preflightStateSeedSources(sourceRoot string, sourceIdentity os.FileInfo, destinationRoot string, destinationIdentity os.FileInfo, manifest stateSeedManifest) ([]stateSeedSource, error) {
+	if err := validateStateSeedRootRelation(sourceRoot, sourceIdentity, destinationRoot, destinationIdentity); err != nil {
+		return nil, err
+	}
+	selected := make([]stateSeedSource, len(manifest.entries))
+	budget := &stateSeedBudget{}
+	for index, entry := range manifest.entries {
+		selection, err := bindStateSeedSource(sourceRoot, sourceIdentity, destinationRoot, destinationIdentity, entry, budget)
+		if errors.Is(err, os.ErrNotExist) && entry.optional {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("state seed entry %d preflight: %w", index, err)
+		}
+		selected[index] = selection
+	}
+	return selected, nil
 }
 
 func canonicalOwnedStateSeedDirectory(label, path string) (string, os.FileInfo, error) {
@@ -136,34 +155,6 @@ func validateStateSeedManifest(manifest stateSeedManifest) error {
 		destinations = append(destinations, destination)
 	}
 	return nil
-}
-
-func seedRuntimeStateEntry(sourceRoot string, destination *stateSeedDestination, entry stateSeedEntry, budget, destinationBudget *stateSeedBudget) error {
-	if err := validateStateSeedAncestors(sourceRoot, entry.sourceRelative, false); err != nil {
-		if entry.optional && errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	sourcePath := filepath.Join(sourceRoot, entry.sourceRelative)
-	info, err := os.Lstat(sourcePath)
-	if os.IsNotExist(err) && entry.optional {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("stat source: %w", err)
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("source %q is a symlink", sourcePath)
-	}
-	if entry.kind == stateSeedFile && !info.Mode().IsRegular() {
-		return fmt.Errorf("source %q is not a regular file", sourcePath)
-	}
-	if entry.kind == stateSeedDirectory && !info.IsDir() {
-		return fmt.Errorf("source %q is not a directory", sourcePath)
-	}
-
-	return destination.seed(sourceRoot, entry, budget, destinationBudget)
 }
 
 func cleanStateSeedRelativePath(path string) (string, error) {

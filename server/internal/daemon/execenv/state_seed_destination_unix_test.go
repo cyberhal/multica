@@ -153,6 +153,248 @@ func TestStateSeedWritableDestinationRejectsExternalHardLink(t *testing.T) {
 	}
 }
 
+func TestStateSeedSourceRejectsMappedDestinationAliasBeforeMutation(t *testing.T) {
+	source := t.TempDir()
+	destination := t.TempDir()
+	sourceFile := filepath.Join(source, "credential")
+	destinationFile := filepath.Join(destination, "credential")
+	if err := os.WriteFile(sourceFile, []byte("shared"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(sourceFile, destinationFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(destination, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifest := stateSeedManifest{entries: []stateSeedEntry{{
+		sourceRelative: "credential", destinationRelative: "credential",
+		kind: stateSeedFile, behavior: stateSeedWritableIfMissing,
+	}}}
+	if err := seedRuntimeState(source, destination, manifest); err == nil || !strings.Contains(err.Error(), "aliases its mapped destination") {
+		t.Fatalf("seedRuntimeState() error = %v", err)
+	}
+	assertFileContents(t, sourceFile, "shared")
+	assertFileContents(t, destinationFile, "shared")
+	if got := fileMode(t, sourceFile); got != 0o644 {
+		t.Fatalf("aliased source mode = %#o, want unchanged 0644", got)
+	}
+	if got := fileMode(t, destination); got != 0o755 {
+		t.Fatalf("destination mode = %#o, want unchanged 0755", got)
+	}
+}
+
+func TestStateSeedSourceIdentitySwapFailsBeforeCopy(t *testing.T) {
+	source, err := canonicalOwnedDirectory("test source", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	destination, err := canonicalOwnedDirectory("test destination", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sourceFile := filepath.Join(source, "credential")
+	if err := os.WriteFile(sourceFile, []byte("original"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	entry := stateSeedEntry{
+		sourceRelative: "credential", destinationRelative: "credential",
+		kind: stateSeedFile, behavior: stateSeedWritableReplace,
+	}
+	sourceInfo, err := os.Stat(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	destinationInfo, err := os.Stat(destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected, err := bindStateSeedSource(source, sourceInfo, destination, destinationInfo, entry, &stateSeedBudget{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(sourceFile, filepath.Join(source, "credential-original")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sourceFile, []byte("replacement"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	handle, err := openStateSeedDestination(destination, destinationInfo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer handle.Close()
+	if err := handle.seed(source, entry, selected, &stateSeedBudget{}, &stateSeedBudget{}); err == nil || !strings.Contains(err.Error(), "changed after preflight") {
+		t.Fatalf("seed after source swap error = %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(destination, "credential")); !os.IsNotExist(err) {
+		t.Fatalf("source swap published replacement content: %v", err)
+	}
+}
+
+func TestStateSeedMappedDestinationAliasSwapFailsBeforeMutation(t *testing.T) {
+	source, err := canonicalOwnedDirectory("test source", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	destination, err := canonicalOwnedDirectory("test destination", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sourceFile := filepath.Join(source, "credential")
+	if err := os.WriteFile(sourceFile, []byte("shared"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	entry := stateSeedEntry{
+		sourceRelative: "credential", destinationRelative: "credential",
+		kind: stateSeedFile, behavior: stateSeedWritableIfMissing,
+	}
+	sourceInfo, err := os.Stat(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	destinationInfo, err := os.Stat(destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected, err := bindStateSeedSource(source, sourceInfo, destination, destinationInfo, entry, &stateSeedBudget{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(sourceFile, filepath.Join(destination, "credential")); err != nil {
+		t.Fatal(err)
+	}
+	handle, err := openStateSeedDestination(destination, destinationInfo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer handle.Close()
+	if err := handle.seed(source, entry, selected, &stateSeedBudget{}, &stateSeedBudget{}); err == nil || !strings.Contains(err.Error(), "aliases its mapped destination") {
+		t.Fatalf("seed after destination alias swap error = %v", err)
+	}
+	if got := fileMode(t, sourceFile); got != 0o644 {
+		t.Fatalf("aliased source mode = %#o, want unchanged 0644", got)
+	}
+}
+
+func TestStateSeedPreflightRejectsUnsafeLaterDirectoryDescendant(t *testing.T) {
+	source := t.TempDir()
+	destination := t.TempDir()
+	if err := os.Chmod(destination, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(source, "safe"), []byte("safe"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	directory := filepath.Join(source, "directory")
+	if err := os.Mkdir(directory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(destination, "secret"), filepath.Join(directory, "unsafe-link")); err != nil {
+		t.Fatal(err)
+	}
+	manifest := stateSeedManifest{entries: []stateSeedEntry{
+		{sourceRelative: "safe", destinationRelative: "safe", kind: stateSeedFile, behavior: stateSeedWritableReplace},
+		{sourceRelative: "directory", destinationRelative: "directory", kind: stateSeedDirectory, behavior: stateSeedWritableReplace},
+	}}
+	if err := seedRuntimeState(source, destination, manifest); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("seedRuntimeState() error = %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(destination, "safe")); !os.IsNotExist(err) {
+		t.Fatalf("safe entry was published before unsafe directory descendant failed: %v", err)
+	}
+	if got := fileMode(t, destination); got != 0o755 {
+		t.Fatalf("destination mode = %#o, want unchanged 0755", got)
+	}
+}
+
+func TestOpenStateSeedRelativeDoesNotLeakDescriptors(t *testing.T) {
+	root, err := canonicalOwnedDirectory("test source", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "nested"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "nested", "credential"), []byte("seed"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadDir("/dev/fd")
+	if err != nil {
+		t.Skipf("descriptor inventory unavailable: %v", err)
+	}
+	for index := 0; index < 256; index++ {
+		fd, _, _, _, err := openStateSeedRelative(root, filepath.Join("nested", "credential"), "source")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := unix.Close(fd); err != nil {
+			t.Fatal(err)
+		}
+	}
+	after, err := os.ReadDir("/dev/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if growth := len(after) - len(before); growth > 4 {
+		t.Fatalf("descriptor count grew by %d after repeated source traversal", growth)
+	}
+}
+
+func TestStateSeedSourceRootSwapFailsBeforeCopy(t *testing.T) {
+	base, err := canonicalOwnedDirectory("test base", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := filepath.Join(base, "source")
+	if err := os.Mkdir(source, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(source, "credential"), []byte("original"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	destination, err := canonicalOwnedDirectory("test destination", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := stateSeedEntry{
+		sourceRelative: "credential", destinationRelative: "credential",
+		kind: stateSeedFile, behavior: stateSeedWritableReplace,
+	}
+	sourceInfo, err := os.Stat(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	destinationInfo, err := os.Stat(destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected, err := bindStateSeedSource(source, sourceInfo, destination, destinationInfo, entry, &stateSeedBudget{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(source, filepath.Join(base, "source-original")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(source, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(source, "credential"), []byte("replacement"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	handle, err := openStateSeedDestination(destination, destinationInfo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer handle.Close()
+	if err := handle.seed(source, entry, selected, &stateSeedBudget{}, &stateSeedBudget{}); err == nil || !strings.Contains(err.Error(), "changed after preflight") {
+		t.Fatalf("seed after source root swap error = %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(destination, "credential")); !os.IsNotExist(err) {
+		t.Fatalf("source root swap published replacement content: %v", err)
+	}
+}
+
 func TestStateSeedStagingEntryRejectsConcurrentAliasSwap(t *testing.T) {
 	for _, testCase := range []struct {
 		name string

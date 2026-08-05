@@ -80,7 +80,7 @@ func (destination *stateSeedDestination) Close() error {
 	return err
 }
 
-func (destination *stateSeedDestination) seed(sourceRoot string, entry stateSeedEntry, sourceBudget, destinationBudget *stateSeedBudget) (resultErr error) {
+func (destination *stateSeedDestination) seed(sourceRoot string, entry stateSeedEntry, selected stateSeedSource, sourceBudget, destinationBudget *stateSeedBudget) (resultErr error) {
 	parent, err := destination.resolveParent(entry.destinationRelative)
 	if err != nil {
 		return err
@@ -88,6 +88,9 @@ func (destination *stateSeedDestination) seed(sourceRoot string, entry stateSeed
 	defer parent.Close()
 	parentFD, leaf := parent.fd, parent.leaf
 	if err := destination.verifyParent(parent); err != nil {
+		return err
+	}
+	if err := selected.rejectMappedDestinationAliasAt(parentFD, leaf); err != nil {
 		return err
 	}
 
@@ -107,7 +110,7 @@ func (destination *stateSeedDestination) seed(sourceRoot string, entry stateSeed
 		resultErr = cleanupStateSeedStaging(resultErr, destination.rootFD, stageName, &stageRootStat, stageFD)
 	}()
 	const stageEntry = "entry"
-	if err := copyStateSeedSourceAt(sourceRoot, entry.sourceRelative, stageFD, stageEntry, entry.kind, sourceBudget); err != nil {
+	if err := copyStateSeedSourceAt(sourceRoot, entry.sourceRelative, stageFD, stageEntry, entry.kind, selected, sourceBudget); err != nil {
 		return err
 	}
 	stageStat, exists, err := stateSeedStatAt(stageFD, stageEntry)

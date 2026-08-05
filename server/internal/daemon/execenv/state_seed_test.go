@@ -164,15 +164,131 @@ func TestSeedRuntimeStateRejectsUnboundedOrEscapingInputs(t *testing.T) {
 		}
 	})
 
-	t.Run("overlapping roots", func(t *testing.T) {
-		source := t.TempDir()
-		destination := filepath.Join(source, "destination")
-		if err := os.Mkdir(destination, 0o700); err != nil {
+	t.Run("equal roots", func(t *testing.T) {
+		root := t.TempDir()
+		if err := seedRuntimeState(root, root, stateSeedManifest{}); err == nil || !strings.Contains(err.Error(), "contains source") {
+			t.Fatalf("seedRuntimeState() error = %v", err)
+		}
+	})
+
+	t.Run("destination contains source root", func(t *testing.T) {
+		destination := t.TempDir()
+		source := filepath.Join(destination, "source")
+		if err := os.Mkdir(source, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		manifest := stateSeedManifest{}
-		if err := seedRuntimeState(source, destination, manifest); err == nil || !strings.Contains(err.Error(), "overlap") {
+		if err := seedRuntimeState(source, destination, stateSeedManifest{}); err == nil || !strings.Contains(err.Error(), "contains source") {
 			t.Fatalf("seedRuntimeState() error = %v", err)
+		}
+	})
+}
+
+func TestSeedRuntimeStateRejectsSelectedSourcesOverlappingDestinationBeforeMutation(t *testing.T) {
+	for _, testCase := range []struct {
+		name           string
+		unsafeRelative string
+		unsafeKind     stateSeedKind
+	}{
+		{name: "source equals destination", unsafeRelative: filepath.Join("nested", "destination"), unsafeKind: stateSeedDirectory},
+		{name: "source is inside destination", unsafeRelative: filepath.Join("nested", "destination", "input"), unsafeKind: stateSeedFile},
+		{name: "source directory contains destination", unsafeRelative: "nested", unsafeKind: stateSeedDirectory},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			source := t.TempDir()
+			destination := filepath.Join(source, "nested", "destination")
+			if err := os.MkdirAll(destination, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(destination, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(source, "safe"), []byte("safe"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if testCase.unsafeKind == stateSeedFile {
+				if err := os.WriteFile(filepath.Join(source, testCase.unsafeRelative), []byte("unsafe"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			manifest := stateSeedManifest{entries: []stateSeedEntry{
+				{sourceRelative: "safe", destinationRelative: "published-safe", kind: stateSeedFile, behavior: stateSeedWritableReplace},
+				{sourceRelative: testCase.unsafeRelative, destinationRelative: "unsafe", kind: testCase.unsafeKind, behavior: stateSeedWritableReplace},
+			}}
+			if err := seedRuntimeState(source, destination, manifest); err == nil || !strings.Contains(err.Error(), "overlaps destination") {
+				t.Fatalf("seedRuntimeState() error = %v", err)
+			}
+			if _, err := os.Lstat(filepath.Join(destination, "published-safe")); !os.IsNotExist(err) {
+				t.Fatalf("safe entry was published before later preflight failure: %v", err)
+			}
+			if got := fileMode(t, destination); got != 0o755 {
+				t.Fatalf("destination mode = %#o, want unchanged 0755", got)
+			}
+		})
+	}
+}
+
+func TestSeedRuntimeStatePreflightsAllSourceBudgetsBeforeMutation(t *testing.T) {
+	t.Run("later per-file overflow", func(t *testing.T) {
+		source := t.TempDir()
+		destination := t.TempDir()
+		if err := os.Chmod(destination, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(source, "safe"), []byte("safe"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		large, err := os.Create(filepath.Join(source, "large"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := large.Truncate(maxStateSeedFileBytes + 1); err != nil {
+			_ = large.Close()
+			t.Fatal(err)
+		}
+		if err := large.Close(); err != nil {
+			t.Fatal(err)
+		}
+		manifest := stateSeedManifest{entries: []stateSeedEntry{
+			{sourceRelative: "safe", destinationRelative: "safe", kind: stateSeedFile, behavior: stateSeedWritableReplace},
+			{sourceRelative: "large", destinationRelative: "large", kind: stateSeedFile, behavior: stateSeedWritableReplace},
+		}}
+		if err := seedRuntimeState(source, destination, manifest); err == nil || !strings.Contains(err.Error(), "file byte limit") {
+			t.Fatalf("seedRuntimeState() error = %v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(destination, "safe")); !os.IsNotExist(err) {
+			t.Fatalf("safe entry was published before later source overflow: %v", err)
+		}
+		if got := fileMode(t, destination); got != 0o755 {
+			t.Fatalf("destination mode = %#o, want unchanged 0755", got)
+		}
+	})
+
+	t.Run("later total overflow", func(t *testing.T) {
+		source := t.TempDir()
+		destination := t.TempDir()
+		manifest := stateSeedManifest{}
+		for index := 0; index < 5; index++ {
+			name := fmt.Sprintf("file-%d", index)
+			file, err := os.Create(filepath.Join(source, name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := file.Truncate(maxStateSeedFileBytes); err != nil {
+				_ = file.Close()
+				t.Fatal(err)
+			}
+			if err := file.Close(); err != nil {
+				t.Fatal(err)
+			}
+			manifest.entries = append(manifest.entries, stateSeedEntry{
+				sourceRelative: name, destinationRelative: name, kind: stateSeedFile, behavior: stateSeedWritableReplace,
+			})
+		}
+		if err := seedRuntimeState(source, destination, manifest); err == nil || !strings.Contains(err.Error(), "total byte limit") {
+			t.Fatalf("seedRuntimeState() error = %v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(destination, "file-0")); !os.IsNotExist(err) {
+			t.Fatalf("first entry was published before later total overflow: %v", err)
 		}
 	})
 }

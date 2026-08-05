@@ -165,14 +165,69 @@ printf '%%s\n' '--permission-mode bypassPermissions --settings --setting-sources
 	}
 }
 
+func TestPrepareAnthropicSRTLaunchSnapshotSeedsClaudeFromAncestorHome(t *testing.T) {
+	if os.PathSeparator != '/' {
+		t.Skip("shell fixture requires a POSIX host")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".claude", ".credentials.json"), []byte(`{"oauth":"shared"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	claudePath := filepath.Join(t.TempDir(), "claude")
+	if err := os.WriteFile(claudePath, []byte("#!/bin/sh\nprintf '%s\\n' '--permission-mode bypassPermissions --settings --setting-sources --mcp-config --strict-mcp-config --bg --background'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	paths := testAnthropicSRTPathsWithIssueStorage(t, "claude", filepath.Join(home, ".multica", "issue-state"))
+	resolver := &staticSRTInstallationResolver{installation: srt.Installation{Version: srt.SupportedVersion}}
+	launcher := &daemonTestExternalLauncher{RuntimeProcessLauncher: agent.NewDirectRuntimeProcessLauncher()}
+	d := &Daemon{
+		cfg:                     Config{ServerBaseURL: "http://localhost:8080", HealthPort: 19514},
+		srtInstallationResolver: resolver,
+		srtLauncherFactory: func(srt.Installation, srt.Policy) (agent.RuntimeProcessLauncher, error) {
+			return launcher, nil
+		},
+	}
+	snapshot, err := d.prepareAnthropicSRTLaunchSnapshot(context.Background(), anthropicSRTLaunchInput{
+		Provider: "claude", ExecutablePath: claudePath, CLIVersion: agent.ClaudeSRTVerifiedVersion, Paths: paths,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issueState, ok := paths.IssueStateDir()
+	if !ok {
+		t.Fatal("persistent Claude paths omitted issue state directory")
+	}
+	credentials, err := os.ReadFile(filepath.Join(issueState, ".credentials.json"))
+	if err != nil || string(credentials) != `{"oauth":"shared"}` {
+		t.Fatalf("seeded Claude credentials = %q, %v", credentials, err)
+	}
+	if snapshot.claudeRuntimePolicy == nil {
+		t.Fatal("Claude snapshot omitted the verified external-SRT policy")
+	}
+	if len(launcher.specs) != 0 {
+		t.Fatal("snapshot preparation launched Claude before task execution readiness")
+	}
+}
+
 func testAnthropicSRTPaths(t *testing.T, provider string) tasksandbox.TaskPaths {
+	t.Helper()
+	return testAnthropicSRTPathsWithIssueStorage(t, provider, t.TempDir())
+}
+
+func testAnthropicSRTPathsWithIssueStorage(t *testing.T, provider, issueStorage string) tasksandbox.TaskPaths {
 	t.Helper()
 	root := t.TempDir()
 	workDir := filepath.Join(root, "workdir")
 	if err := os.Mkdir(workDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	issueStorage := t.TempDir()
+	if err := os.MkdirAll(issueStorage, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	paths, err := execenv.PrepareTaskSandboxPaths(execenv.TaskSandboxPathInput{
 		RootDir: root, WorkDir: workDir, Provider: provider,
 		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),

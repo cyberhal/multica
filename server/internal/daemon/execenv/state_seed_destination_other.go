@@ -22,12 +22,15 @@ func openStateSeedDestination(root string, _ os.FileInfo) (*stateSeedDestination
 
 func (destination *stateSeedDestination) Close() error { return nil }
 
-func (destination *stateSeedDestination) seed(sourceRoot string, entry stateSeedEntry, sourceBudget, destinationBudget *stateSeedBudget) error {
+func (destination *stateSeedDestination) seed(sourceRoot string, entry stateSeedEntry, selected stateSeedSource, sourceBudget, destinationBudget *stateSeedBudget) error {
 	if entry.kind == stateSeedDirectory {
 		return errors.New("secure state directory seeding is unsupported on this platform")
 	}
 	destinationPath := filepath.Join(destination.root, entry.destinationRelative)
 	if err := ensureStateSeedDestinationParents(destination.root, entry.destinationRelative); err != nil {
+		return err
+	}
+	if err := selected.rejectMappedDestinationAlias(destinationPath); err != nil {
 		return err
 	}
 	if destinationInfo, statErr := os.Lstat(destinationPath); statErr == nil {
@@ -53,7 +56,7 @@ func (destination *stateSeedDestination) seed(sourceRoot string, entry stateSeed
 	}
 	defer os.RemoveAll(stageRoot)
 	staged := filepath.Join(stageRoot, "entry")
-	if err := copyStateSeedSource(sourceRoot, entry.sourceRelative, staged, entry.kind, sourceBudget); err != nil {
+	if err := copyStateSeedSource(sourceRoot, entry.sourceRelative, staged, entry.kind, selected, sourceBudget); err != nil {
 		return err
 	}
 	if _, err := os.Lstat(destinationPath); err == nil {

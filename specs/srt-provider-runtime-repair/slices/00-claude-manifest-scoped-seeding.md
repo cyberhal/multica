@@ -108,3 +108,31 @@ preserved protections are not delegated.
 Only a product decision to relocate all provider issue state outside the user's home
 would replace this contract. Preference for a different internal helper layout does
 not.
+
+## Implementation evidence — 2026-08-05
+
+- The common copier now validates and binds the complete manifest selection before
+  opening the destination for mutation. Descriptor ancestry, node identity and mount
+  identity replace path spelling as the overlap authority; the same bindings are
+  revalidated at copy.
+- Regression coverage includes ancestor-home Claude preparation, preservation of
+  refreshed issue credentials, equal/inside/containing physical relations, mapped
+  destination aliases and swaps, source/root swaps, Darwin case aliases, unsafe
+  later descendants and aggregate budget failures with no partial publication.
+- The focused `execenv`, Claude daemon-launch and race gates passed. The expanded
+  `SeedRuntimeState` focused/race gates, full `execenv` and daemon packages, and
+  Linux/Windows `execenv` cross-compiles also passed.
+- The independent security review initially found path-spelling authority and
+  incomplete whole-manifest source-tree preflight. Both findings were accepted,
+  fixed and judged clean in the single directed recheck.
+
+```yaml
+review:
+  pass_id: slice-00-claude-manifest-scoped-seeding
+  risk: high
+  lane: subagent
+  effort_class: critical
+  session_id: null
+  initial_verdict: findings
+  recheck_count: 1
+```

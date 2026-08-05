@@ -126,6 +126,55 @@ func TestPrepareClaudeTaskStateSeedsBoundedMutableState(t *testing.T) {
 	}
 }
 
+func TestPrepareClaudeTaskStateSeedsFromAncestorHomeWithoutReadingIssueState(t *testing.T) {
+	sourceHome := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(sourceHome, ".claude"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sharedCredentials := filepath.Join(sourceHome, ".claude", ".credentials.json")
+	sharedClientState := filepath.Join(sourceHome, ".claude.json")
+	if err := os.WriteFile(sharedCredentials, []byte(`{"oauth":"shared"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sharedClientState, []byte(`{"onboarding":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	paths := prepareClaudeTaskStatePathsUnder(t, filepath.Join(sourceHome, ".multica"), true)
+	issueDir, ok := paths.IssueStateDir()
+	if !ok {
+		t.Fatal("persistent Claude paths omitted issue state directory")
+	}
+	issueSentinel := filepath.Join(issueDir, "destination-only-secret")
+	if err := os.WriteFile(issueSentinel, []byte("must-not-be-seed-input"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	state, err := PrepareClaudeTaskState(ClaudeTaskStateInput{Paths: paths, SourceHome: sourceHome})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertFileContents(t, filepath.Join(state.ConfigDir, ".credentials.json"), `{"oauth":"shared"}`)
+	assertFileContents(t, filepath.Join(state.ConfigDir, ".claude.json"), `{"onboarding":true}`)
+	assertFileContents(t, issueSentinel, "must-not-be-seed-input")
+
+	if err := os.WriteFile(filepath.Join(state.ConfigDir, ".credentials.json"), []byte(`{"oauth":"refreshed"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(state.SettingsPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(state.SettingsPath); err != nil {
+		t.Fatal(err)
+	}
+	second, err := PrepareClaudeTaskState(ClaudeTaskStateInput{Paths: paths, SourceHome: sourceHome})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertFileContents(t, filepath.Join(second.ConfigDir, ".credentials.json"), `{"oauth":"refreshed"}`)
+	assertFileContents(t, sharedCredentials, `{"oauth":"shared"}`)
+}
+
 func TestPrepareClaudeTaskStateUsesTaskStateWithoutIssuePersistence(t *testing.T) {
 	paths := prepareClaudeTaskStatePaths(t, false)
 	sourceHome := t.TempDir()
@@ -170,7 +219,11 @@ func TestClaudeManagedTaskEnvironmentKeys(t *testing.T) {
 
 func prepareClaudeTaskStatePaths(t *testing.T, persist bool) sandbox.TaskPaths {
 	t.Helper()
-	base := t.TempDir()
+	return prepareClaudeTaskStatePathsUnder(t, t.TempDir(), persist)
+}
+
+func prepareClaudeTaskStatePathsUnder(t *testing.T, base string, persist bool) sandbox.TaskPaths {
+	t.Helper()
 	root := filepath.Join(base, "env")
 	work := filepath.Join(root, "workdir")
 	if err := os.MkdirAll(work, 0o700); err != nil {
