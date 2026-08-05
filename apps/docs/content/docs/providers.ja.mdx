@@ -102,7 +102,7 @@ ByteDance 公式の TRAE CLI（`traecli`、Trae IDE と組み合わせて使う�
 
 ### Grok
 
-xAI の Grok Build CLI（`grok`）です。Multica は `grok --no-auto-update agent --always-approve stdio` で ACP 接続します。`initialize` の応答後、CLI が提示した方式から `xai.api_key`（`XAI_API_KEY` 設定時に優先）または `cached_token` を選び、`authenticate` の成功を待ってからセッションを作成または読み込みます。利用可能な方式がなければ明示的に失敗します。セッション再開は ACP `session/load`、モデルは `session/new` から動的に探索して `session/set_model` で切り替えます。`grok-4.5` の reasoning effort は公式対応の `low`、`medium`、`high` のみです。MCP 構成は ACP `mcpServers` で渡されます。スキルは `.grok/skills/` に書き込まれ、ユーザースキルは `$GROK_HOME/skills/`（既定 `~/.grok/skills/`）と共通の `~/.agents/skills/` から探索されます。
+xAI の Grok Build CLI（`grok`）です。Multica は `grok --no-auto-update agent --always-approve stdio` で ACP 接続します。カスタムモデルと BYOK の認証情報は、Grok 自身が設定から解決します。`initialize` の応答後、Multica はまず `session/new` または `session/load` を試します。成功すれば、CLI が対話型の `grok.com` だけを提示していても認証なしで準備完了です。ランタイムが auth-required を返した場合にのみヘッドレス認証を行い、CLI が `xai.api_key` を提示し、かつ `XAI_API_KEY` がある場合はその方式を優先し、それ以外は CLI が `cached_token` を提示している場合に限ってキャッシュトークンを使います。認証が必要なセッションを対話型でしか満たせない場合は、先にターミナルで `grok login` を完了してください。セッション再開は ACP `session/load`、モデルは `session/new` から動的に探索して `session/set_model` で切り替えます。`grok-4.5` の reasoning effort は公式対応の `low`、`medium`、`high` のみです。MCP 構成は ACP `mcpServers` で渡されます。スキルは `.grok/skills/` に書き込まれ、ユーザースキルは `$GROK_HOME/skills/`（既定 `~/.grok/skills/`）と共通の `~/.agents/skills/` から探索されます。
 
 ## セッション再開: 実際にサポートするツール
 

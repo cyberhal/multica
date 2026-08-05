@@ -102,7 +102,7 @@ ByteDance의 공식 TRAE CLI(`traecli`, Trae IDE와 함께 쓰는 제품이며 �
 
 ### Grok
 
-xAI의 Grok Build CLI(`grok`)입니다. Multica는 `grok --no-auto-update agent --always-approve stdio`로 ACP에 연결합니다. `initialize` 응답 후 CLI가 광고한 방식 중 `xai.api_key`(`XAI_API_KEY`가 설정된 경우 우선) 또는 `cached_token`을 선택하고, `authenticate`가 성공한 뒤에만 세션을 만들거나 불러옵니다. 사용할 수 있는 방식이 없으면 명시적으로 실패합니다. 세션 재개는 ACP `session/load`, 모델은 `session/new`에서 동적으로 탐색하고 `session/set_model`로 전환합니다. `grok-4.5`의 reasoning effort는 공식 지원 값인 `low`, `medium`, `high`만 제공합니다. MCP 구성은 ACP `mcpServers`로 전달됩니다. 스킬은 `.grok/skills/`에 기록되며, 사용자 스킬은 `$GROK_HOME/skills/`(기본값 `~/.grok/skills/`)과 공용 `~/.agents/skills/`에서 탐색됩니다.
+xAI의 Grok Build CLI(`grok`)입니다. Multica는 `grok --no-auto-update agent --always-approve stdio`로 ACP에 연결합니다. 사용자 지정 모델과 BYOK 자격 증명은 Grok이 자체 설정에서 해석합니다. `initialize` 응답 후 Multica는 먼저 `session/new` 또는 `session/load`를 시도합니다. 성공하면 CLI가 대화형 `grok.com`만 광고해도 인증 없이 준비된 것으로 처리합니다. 런타임이 auth-required를 반환한 경우에만 헤드리스 인증을 수행하며, CLI가 `xai.api_key`를 광고하고 환경에 `XAI_API_KEY`가 있을 때 그 방식을 우선하며, 그렇지 않으면 CLI가 `cached_token`을 광고한 경우에만 캐시 토큰을 사용합니다. 인증이 필요한 세션을 대화형 방식으로만 열 수 있다면 먼저 터미널에서 `grok login`을 완료하세요. 세션 재개는 ACP `session/load`, 모델은 `session/new`에서 동적으로 탐색하고 `session/set_model`로 전환합니다. `grok-4.5`의 reasoning effort는 공식 지원 값인 `low`, `medium`, `high`만 제공합니다. MCP 구성은 ACP `mcpServers`로 전달됩니다. 스킬은 `.grok/skills/`에 기록되며, 사용자 스킬은 `$GROK_HOME/skills/`(기본값 `~/.grok/skills/`)과 공용 `~/.agents/skills/`에서 탐색됩니다.
 
 ## 세션 재개: 실제로 지원하는 도구
 

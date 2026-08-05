@@ -191,13 +191,13 @@ Google의 Antigravity CLI(`agy`)입니다. Google의 Antigravity 서비스와 �
 
 ### Grok (xAI)
 
-xAI의 Grok Build CLI(`grok`)입니다. Multica는 `grok --no-auto-update agent --always-approve stdio`로 ACP에 연결하고, `initialize` 후 CLI가 광고한 인증 방식을 선택해 `authenticate`를 완료한 다음 세션을 만듭니다. 세션 재개는 ACP `session/load`, 모델 탐색은 `session/new`, MCP는 ACP `mcpServers`로 동작합니다. 스킬은 `.grok/skills/`에 복사되며, 사용자 스킬은 `$GROK_HOME/skills/`(기본값 `~/.grok/skills/`) 또는 공용 `~/.agents/skills/`에서 탐색됩니다.
+xAI의 Grok Build CLI(`grok`)입니다. Multica는 `grok --no-auto-update agent --always-approve stdio`로 ACP에 연결합니다. 사용자 지정 모델과 BYOK 자격 증명은 Grok이 자체 설정에서 해석합니다. Multica는 먼저 `session/new` 또는 `session/load`를 시도하며, 성공하면 인증 없이 준비된 것으로 처리합니다. 런타임이 auth-required를 반환한 경우에만 CLI가 `xai.api_key`를 광고하고 환경에 `XAI_API_KEY`가 있을 때 그 방식을 사용하며, 그렇지 않으면 CLI가 `cached_token`을 광고한 경우에만 캐시 토큰으로 헤드리스 `authenticate`를 수행합니다. 모델 탐색은 `session/new`, MCP는 ACP `mcpServers`로 동작합니다. 스킬은 `.grok/skills/`에 복사되며, 사용자 스킬은 `$GROK_HOME/skills/`(기본값 `~/.grok/skills/`) 또는 공용 `~/.agents/skills/`에서 탐색됩니다.
 
 | | |
 |---|---|
 | 데몬이 찾는 이름 | `grok` |
 | 설치 | Grok Build CLI를 설치하고 `grok`이 `PATH`에 있도록 설정하세요(일반적으로 `~/.grok/bin`). |
-| 인증 | `grok login`을 실행하거나 `XAI_API_KEY`를 설정하세요. ACP가 지원되는 인증 방식을 광고하지 않으면 Multica는 세션을 만들기 전에 명시적으로 실패합니다. |
+| 인증 | 인증이 필요한 xAI 세션에서는 `grok login`으로 캐시 토큰을 준비하거나 `XAI_API_KEY`를 설정하세요. 대화형 인증으로만 세션을 열 수 있다면 먼저 터미널에서 `grok login`을 완료하세요. 백그라운드 작업은 대화형 로그인을 열지 않습니다. |
 | 비고 | 바이너리는 `MULTICA_GROK_PATH`, 기본 모델은 `MULTICA_GROK_MODEL`로 재정의할 수 있습니다. 최소 CLI 버전은 `0.2.89`입니다. |
 
 ## 설치한 후에

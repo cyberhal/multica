@@ -191,13 +191,13 @@ Google の Antigravity CLI（`agy`）です。Google の Antigravity サービ�
 
 ### Grok (xAI)
 
-xAI の Grok Build CLI（`grok`）です。Multica は `grok --no-auto-update agent --always-approve stdio` で ACP 接続し、`initialize` 後に CLI が提示した認証方式を選んで `authenticate` を完了してからセッションを作成します。セッション再開は ACP `session/load`、モデル検出は `session/new`、MCP は ACP `mcpServers` で動作します。スキルは `.grok/skills/` にコピーされ、ユーザーのスキルは `$GROK_HOME/skills/`（既定は `~/.grok/skills/`）または共通の `~/.agents/skills/` から検出されます。
+xAI の Grok Build CLI（`grok`）です。Multica は `grok --no-auto-update agent --always-approve stdio` で ACP 接続します。カスタムモデルと BYOK の認証情報は、Grok 自身が設定から解決します。Multica はまず `session/new` または `session/load` を試し、成功すれば認証なしで準備完了とみなします。ランタイムが auth-required を返した場合にのみ、CLI が `xai.api_key` を提示し、かつ `XAI_API_KEY` がある場合はその方式を使い、それ以外は CLI が `cached_token` を提示している場合に限ってキャッシュトークンでヘッドレス `authenticate` を行います。モデル検出は `session/new`、MCP は ACP `mcpServers` で動作します。スキルは `.grok/skills/` にコピーされ、ユーザーのスキルは `$GROK_HOME/skills/`（既定は `~/.grok/skills/`）または共通の `~/.agents/skills/` から検出されます。
 
 | | |
 |---|---|
 | デーモンが探す名前 | `grok` |
 | インストール | Grok Build CLI をインストールし、`grok` を `PATH` に追加してください（通常は `~/.grok/bin`）。 |
-| 認証 | `grok login` を実行するか、`XAI_API_KEY` を設定してください。ACP が提示した対応方式がない場合、Multica はセッション作成前に明示的に失敗します。 |
+| 認証 | 認証が必要な xAI セッションでは、`grok login` でキャッシュトークンを用意するか、`XAI_API_KEY` を設定してください。対話型認証でしか満たせない場合は、先にターミナルで `grok login` を完了してください。バックグラウンドタスクは対話型ログインを開きません。 |
 | 備考 | バイナリは `MULTICA_GROK_PATH`、既定モデルは `MULTICA_GROK_MODEL` で上書きできます。最小 CLI バージョンは `0.2.89` です。 |
 
 ## インストールした後

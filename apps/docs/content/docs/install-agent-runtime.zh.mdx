@@ -191,13 +191,13 @@ Google 的 Antigravity CLI（`agy`）。搭配 Google Antigravity 服务，默�
 
 ### Grok（xAI）
 
-xAI 的 Grok Build CLI（`grok`）。Multica 通过 `grok --no-auto-update agent --always-approve stdio` 接入 ACP；收到 `initialize` 响应后，先从 CLI 公布的认证方式里选择一项并完成 `authenticate`，再创建会话。会话续接走 ACP `session/load`，模型从 `session/new` 动态发现，MCP 通过 ACP `mcpServers` 传入。Skill 文件会复制到 `.grok/skills/`；用户 skill 从 `$GROK_HOME/skills/`（默认 `~/.grok/skills/`）或通用目录 `~/.agents/skills/` 发现。
+xAI 的 Grok Build CLI（`grok`）。Multica 通过 `grok --no-auto-update agent --always-approve stdio` 接入 ACP。自定义模型与 BYOK 的凭据由 Grok 自己按配置解析。Multica 会先尝试 `session/new` 或 `session/load`；成功即表示会话可用，不需要认证。只有运行时返回 auth-required，Multica 才会从 CLI 公布的方式中选择无头认证：CLI 公布 `xai.api_key` 且环境中存在 `XAI_API_KEY` 时使用该方式；否则仅在 CLI 公布 `cached_token` 时使用缓存令牌。模型从 `session/new` 动态发现，MCP 通过 ACP `mcpServers` 传入。Skill 文件会复制到 `.grok/skills/`；用户 skill 从 `$GROK_HOME/skills/`（默认 `~/.grok/skills/`）或通用目录 `~/.agents/skills/` 发现。
 
 | | |
 |---|---|
 | 守护进程扫描 | `grok` |
 | 安装 | 安装 Grok Build CLI，并确保 `grok` 在 `PATH` 上（通常位于 `~/.grok/bin`）。 |
-| 认证 | 跑 `grok login`，或者设置 `XAI_API_KEY`。如果 ACP 没有公布 Multica 支持的认证方式，任务会在创建会话前明确失败。 |
+| 认证 | xAI 会话要求认证时，可先跑 `grok login` 使用缓存令牌，或设置 `XAI_API_KEY`。如果受限会话只能通过交互式认证满足，请先在终端完成 `grok login`；后台任务不会打开交互式登录。 |
 | 备注 | 用 `MULTICA_GROK_PATH` 覆盖二进制路径，用 `MULTICA_GROK_MODEL` 设置默认模型。最低 CLI 版本为 `0.2.89`。 |
 
 ## 装完之后

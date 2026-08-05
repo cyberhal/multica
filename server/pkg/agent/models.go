@@ -184,7 +184,7 @@ func ListModels(ctx context.Context, providerType, executablePath string) ([]Mod
 		// xAI Grok Build is ACP-native (`grok agent stdio`); model catalog
 		// comes from session/new. Falls back to a small static list so the
 		// UI picker stays usable offline / unauthenticated.
-		return cachedDiscovery(providerType, func() ([]Model, error) {
+		return cachedDiscovery(discoveryCacheKey(providerType, executablePath), func() ([]Model, error) {
 			return discoverGrokModels(ctx, executablePath)
 		})
 	default:
@@ -907,9 +907,8 @@ func discoverQoderModels(ctx context.Context, executablePath string) ([]Model, e
 }
 
 // acpDiscoveryProvider configures how discoverACPModels launches an
-// ACP-speaking agent CLI. The shared helper drives every CLI in
-// the same way (initialize → optional authenticate → session/new → parse
-// models block) — the
+// ACP-speaking agent CLI. The shared helper drives every CLI through
+// initialize, an optional typed session-setup policy, and model parsing. The
 // per-provider differences are which binary to spawn, which env
 // vars suppress interactive prompts during init, what argv puts
 // the binary into ACP server mode (most use `acp`, Copilot uses
@@ -923,14 +922,32 @@ type acpDiscoveryProvider struct {
 	// acpArgs is the argv passed to the binary to start it in ACP
 	// server mode. Defaults to []string{"acp"} when nil/empty.
 	acpArgs []string
-	// selectAuthMethod inspects the initialize response and child environment
-	// after initialize succeeds. A non-nil selector must return one advertised
-	// method id; its error aborts discovery before any session operation.
-	selectAuthMethod func(json.RawMessage, []string) (string, error)
+	// sessionSetup owns any provider-specific response-driven setup around the
+	// exact session/new operation. Nil preserves the ordinary single request.
+	sessionSetup acpDiscoverySessionSetupPolicy
 	// strictErrors surfaces stage-specific handshake errors to the caller.
 	// Legacy discovery providers keep their empty-list behavior; Grok enables
-	// this so it can log the actual fallback reason.
+	// this so it can log a content-free fallback stage.
 	strictErrors bool
+}
+
+type acpDiscoverySessionSetupPolicy func(
+	context.Context,
+	acpSessionRequester,
+	acpSessionOperation,
+	json.RawMessage,
+	[]string,
+) (json.RawMessage, error)
+
+// acpModelDiscoveryFailure carries only a daemon-owned handshake stage across
+// the Grok discovery boundary. Provider RPC messages/data and executable/temp
+// paths remain process-local and cannot reach the fallback log.
+type acpModelDiscoveryFailure struct {
+	stage string
+}
+
+func (e *acpModelDiscoveryFailure) Error() string {
+	return "ACP model discovery " + e.stage + " failed; provider details suppressed"
 }
 
 // discoverACPModels runs the ACP handshake for any agent CLI that
@@ -940,9 +957,9 @@ type acpDiscoveryProvider struct {
 // newer `configOptions` list. Provider-specific `launchArgs` select
 // ACP mode (e.g. `acp` vs `--acp`).
 func discoverACPModels(ctx context.Context, executablePath string, p acpDiscoveryProvider) ([]Model, error) {
-	fail := func(stage string, err error) ([]Model, error) {
+	fail := func(stage string, _ error) ([]Model, error) {
 		if p.strictErrors {
-			return nil, fmt.Errorf("ACP model discovery %s failed: %w", stage, err)
+			return nil, &acpModelDiscoveryFailure{stage: stage}
 		}
 		return []Model{}, nil
 	}
@@ -988,7 +1005,10 @@ func discoverACPModels(ctx context.Context, executablePath string, p acpDiscover
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 0, 1024*1024), 4*1024*1024)
 	nextID := 1
-	requestACP := func(method string, params map[string]any) (json.RawMessage, error) {
+	requestACP := func(requestCtx context.Context, method string, params map[string]any) (json.RawMessage, error) {
+		if err := requestCtx.Err(); err != nil {
+			return nil, err
+		}
 		id := nextID
 		nextID++
 		msg := map[string]any{
@@ -1048,9 +1068,9 @@ func discoverACPModels(ctx context.Context, executablePath string, p acpDiscover
 		return nil, io.ErrUnexpectedEOF
 	}
 
-	// Each stage is response-driven. In particular, do not guess Grok's auth
-	// method or enqueue session/new before initialize/authenticate succeeds.
-	initResult, err := requestACP("initialize", map[string]any{
+	// Initialize must complete before the exact session operation is built.
+	// Provider policies own any response-driven authentication around it.
+	initResult, err := requestACP(runCtx, "initialize", map[string]any{
 		"protocolVersion":    1,
 		"clientInfo":         map[string]any{"name": p.clientName, "version": "0.1.0"},
 		"clientCapabilities": map[string]any{},
@@ -1068,23 +1088,19 @@ func discoverACPModels(ctx context.Context, executablePath string, p acpDiscover
 	}
 	defer os.RemoveAll(tmp)
 
-	if p.selectAuthMethod != nil {
-		methodID, err := p.selectAuthMethod(initResult, childEnv)
-		if err != nil {
-			return fail("auth method selection", err)
-		}
-		if _, err := requestACP("authenticate", map[string]any{
-			"methodId": methodID,
-			"_meta":    map[string]any{"headless": true},
-		}); err != nil {
-			return fail(fmt.Sprintf("authenticate (%s)", methodID), err)
-		}
+	sessionOperation := acpSessionOperation{
+		method: "session/new",
+		params: map[string]any{
+			"cwd":        tmp,
+			"mcpServers": []any{},
+		},
 	}
-
-	sessionResult, err := requestACP("session/new", map[string]any{
-		"cwd":        tmp,
-		"mcpServers": []any{},
-	})
+	var sessionResult json.RawMessage
+	if p.sessionSetup != nil {
+		sessionResult, err = p.sessionSetup(runCtx, requestACP, sessionOperation, initResult, childEnv)
+	} else {
+		sessionResult, err = requestACP(runCtx, sessionOperation.method, sessionOperation.params)
+	}
 	if err != nil {
 		return fail("session/new", err)
 	}
@@ -1096,10 +1112,14 @@ func discoverACPModels(ctx context.Context, executablePath string, p acpDiscover
 		// and without this line it is indistinguishable from "the CLI
 		// really has no models". Log the top-level keys only — never the
 		// response body, which carries session ids and account-shaped data.
-		slog.Debug("ACP model discovery found no models in session/new response",
-			"binary", executablePath,
-			"result_keys", strings.Join(acpResultTopLevelKeys(sessionResult), ","),
-		)
+		if p.strictErrors {
+			slog.Debug("ACP model discovery found no models in session/new response", "failure_stage", "session/new model parsing")
+		} else {
+			slog.Debug("ACP model discovery found no models in session/new response",
+				"binary", executablePath,
+				"result_keys", strings.Join(acpResultTopLevelKeys(sessionResult), ","),
+			)
+		}
 	}
 	if models == nil {
 		return fail("session/new model parsing", fmt.Errorf("response contained no model catalog"))
@@ -1356,8 +1376,8 @@ func parseAntigravityModels(output string) []Model {
 }
 
 // discoverGrokModels spins up `grok agent --always-approve stdio` and parses
-// the model catalog from session/new (same shape as Kiro/Qoder/Trae). Requires
-// an authenticated Grok CLI; on any failure falls back to grokStaticModels.
+// the model catalog from session/new (same shape as Kiro/Qoder/Trae). On any
+// setup or parsing failure it falls back to grokStaticModels.
 func discoverGrokModels(ctx context.Context, executablePath string) ([]Model, error) {
 	// Match the daemon's runtime launch: `--no-auto-update` (global) so a
 	// background update check can't stall discovery. Auth is selected only
@@ -1367,14 +1387,19 @@ func discoverGrokModels(ctx context.Context, executablePath string) ([]Model, er
 		clientName:   "multica-model-discovery",
 		tmpdirPrefix: "multica-grok-discovery-",
 		acpArgs:      []string{"--no-auto-update", "agent", "--always-approve", "stdio"},
-		selectAuthMethod: func(initResult json.RawMessage, childEnv []string) (string, error) {
-			return selectGrokAuthMethod(extractACPAuthMethods(initResult), envHasNonEmpty(childEnv, "XAI_API_KEY"))
-		},
+		sessionSetup: setupGrokACPSession,
 		strictErrors: true,
 	})
 	if err != nil || len(models) == 0 {
 		if err != nil {
-			slog.Debug("grok model discovery fell back to static catalog", "error", err)
+			failureStage := "unknown"
+			if failure, ok := err.(*acpModelDiscoveryFailure); ok {
+				failureStage = failure.stage
+			}
+			slog.Debug("grok model discovery fell back to static catalog",
+				"failure_stage", failureStage,
+				"failure_class", "external_acp_discovery",
+			)
 		}
 		return grokStaticModels(), nil
 	}

@@ -52,7 +52,7 @@ func setupACPSessionWithAuthentication(
 	request acpSessionRequester,
 	operation acpSessionOperation,
 	authMethods []string,
-	selectAuthMethod acpHeadlessAuthSelector,
+	selectHeadlessAuth acpHeadlessAuthSelector,
 ) (json.RawMessage, error) {
 	if request == nil {
 		return nil, newACPSessionSetupError("contract", errors.New("requester is missing"))
@@ -81,10 +81,10 @@ func setupACPSessionWithAuthentication(
 	if err := ctx.Err(); err != nil {
 		return nil, newACPSessionSetupError("session", err)
 	}
-	if selectAuthMethod == nil {
+	if selectHeadlessAuth == nil {
 		return nil, newACPSessionSetupError("headless authentication selection", errors.New("selector is missing"))
 	}
-	methodID, err := selectAuthMethod(authMethods)
+	methodID, err := selectHeadlessAuth(authMethods)
 	if err != nil {
 		return nil, newACPSessionSetupError("headless authentication selection", err)
 	}
@@ -113,6 +113,27 @@ func setupACPSessionWithAuthentication(
 		return nil, newACPSessionSetupError("session retry", err)
 	}
 	return result, nil
+}
+
+// setupGrokACPSession binds Grok's initialize response and child-environment
+// presence to the shared response-driven ACP session state machine. Runtime
+// execution and model discovery both use this adapter.
+func setupGrokACPSession(
+	ctx context.Context,
+	request acpSessionRequester,
+	operation acpSessionOperation,
+	initializeResult json.RawMessage,
+	childEnv []string,
+) (json.RawMessage, error) {
+	return setupACPSessionWithAuthentication(
+		ctx,
+		request,
+		operation,
+		extractACPAuthMethods(initializeResult),
+		func(methods []string) (string, error) {
+			return grokHeadlessAuthMethod(methods, envHasNonEmpty(childEnv, "XAI_API_KEY"))
+		},
+	)
 }
 
 // restoreACPSessionParams gives each attempt an independent copy of the same
@@ -175,10 +196,10 @@ func (err *acpSessionSetupError) Unwrap() error {
 	return err.contextCause
 }
 
-// selectGrokAuthMethod selects only Grok methods that can complete without an
+// grokHeadlessAuthMethod selects only Grok methods that can complete without an
 // interactive console or browser. It is consulted only after AuthRequired;
 // advertised methods never trigger authentication on their own.
-func selectGrokAuthMethod(methods []string, haveAPIKey bool) (string, error) {
+func grokHeadlessAuthMethod(methods []string, haveAPIKey bool) (string, error) {
 	offered := make(map[string]struct{}, len(methods))
 	for _, method := range methods {
 		method = strings.TrimSpace(method)

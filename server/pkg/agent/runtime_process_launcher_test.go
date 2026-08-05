@@ -366,6 +366,9 @@ func (l *captureRuntimeProcessLauncher) specsSnapshot() []RuntimeProcessSpec {
 
 type captureRuntimeProcess struct {
 	mu           sync.Mutex
+	stdinErr     error
+	stdoutErr    error
+	stderrErr    error
 	startErr     error
 	waitErr      error
 	terminateErr error
@@ -377,14 +380,23 @@ type captureRuntimeProcess struct {
 }
 
 func (p *captureRuntimeProcess) StdinPipe() (io.WriteCloser, error) {
+	if p.stdinErr != nil {
+		return nil, p.stdinErr
+	}
 	return nopWriteCloser{Writer: io.Discard}, nil
 }
 
 func (p *captureRuntimeProcess) StdoutPipe() (io.ReadCloser, error) {
+	if p.stdoutErr != nil {
+		return nil, p.stdoutErr
+	}
 	return io.NopCloser(strings.NewReader("")), nil
 }
 
 func (p *captureRuntimeProcess) StderrPipe() (io.ReadCloser, error) {
+	if p.stderrErr != nil {
+		return nil, p.stderrErr
+	}
 	return io.NopCloser(strings.NewReader("")), nil
 }
 

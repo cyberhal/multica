@@ -205,13 +205,13 @@ Google's Antigravity CLI (`agy`). Pairs with Google's Antigravity service and ru
 
 ### Grok (xAI)
 
-xAI's Grok Build CLI (`grok`). Multica drives it over ACP via `grok --no-auto-update agent --always-approve stdio`, sharing the transport with Hermes, Kimi, Kiro CLI, Qoder, and Trae. It selects an auth method advertised by `initialize` and completes the headless `authenticate` handshake before any session operation. Session resumption works through ACP `session/load`. Models are discovered from `session/new`. MCP config is passed through ACP `mcpServers`. Skills are copied into `.grok/skills/`; user skills are discovered from `$GROK_HOME/skills/` (default `~/.grok/skills/`) and `~/.agents/skills/`.
+xAI's Grok Build CLI (`grok`). Multica drives it over ACP via `grok --no-auto-update agent --always-approve stdio`, sharing the transport with Hermes, Kimi, Kiro CLI, Qoder, and Trae. Custom-model and BYOK credentials are resolved by Grok from its own configuration. Multica first attempts `session/new` or `session/load`; a successful response is ready without authentication. Only an auth-required response activates headless `authenticate`, using `xai.api_key` only when that method is advertised and `XAI_API_KEY` is present, or advertised `cached_token` otherwise. Models are discovered from `session/new`. MCP config is passed through ACP `mcpServers`. Skills are copied into `.grok/skills/`; user skills are discovered from `$GROK_HOME/skills/` (default `~/.grok/skills/`) and `~/.agents/skills/`.
 
 | | |
 |---|---|
 | Daemon looks for | `grok` |
 | Install | Install the Grok Build CLI and ensure `grok` is on `PATH` (often `~/.grok/bin`). |
-| Authentication | Run `grok login` for cached-token auth, or set `XAI_API_KEY`. The CLI must advertise the corresponding ACP method. |
+| Authentication | For auth-gated xAI sessions, run `grok login` for cached-token auth or set `XAI_API_KEY`. If only interactive authentication can satisfy the session, complete `grok login` in a terminal first; background tasks do not open an interactive login. |
 | Notes | Override the binary with `MULTICA_GROK_PATH` and the default model with `MULTICA_GROK_MODEL` (e.g. `grok-4.5`). Minimum CLI version: `0.2.89`. |
 
 ## After installing

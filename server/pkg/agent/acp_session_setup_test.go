@@ -95,7 +95,7 @@ func TestACPSessionAuthRetriesExactAuthRequiredOnce(t *testing.T) {
 		[]string{" cached_token ", "xai.api_key", "xai.api_key"},
 		func(methods []string) (string, error) {
 			selectorCalls++
-			return selectGrokAuthMethod(methods, true)
+			return grokHeadlessAuthMethod(methods, true)
 		},
 	)
 	if err != nil {
@@ -143,9 +143,9 @@ func TestGrokAuthPlanSelectsOnlyHeadlessMethods(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			got, err := selectGrokAuthMethod(test.methods, test.haveKey)
+			got, err := grokHeadlessAuthMethod(test.methods, test.haveKey)
 			if got != test.want || (err != nil) != (test.wantReason != 0) {
-				t.Fatalf("selectGrokAuthMethod() = (%q, %v), want (%q, reason=%d)", got, err, test.want, test.wantReason)
+				t.Fatalf("grokHeadlessAuthMethod() = (%q, %v), want (%q, reason=%d)", got, err, test.want, test.wantReason)
 			}
 			if err != nil {
 				var unavailable *acpHeadlessAuthUnavailableError
@@ -191,7 +191,7 @@ func TestACPSessionAuthTerminalFailuresNeverLoop(t *testing.T) {
 				context.Background(), request,
 				acpSessionOperation{method: "session/new", params: map[string]any{"cwd": "/work"}},
 				[]string{"cached_token"},
-				func(methods []string) (string, error) { return selectGrokAuthMethod(methods, false) },
+				func(methods []string) (string, error) { return grokHeadlessAuthMethod(methods, false) },
 			)
 			if err == nil {
 				t.Fatal("setup unexpectedly succeeded")
@@ -226,7 +226,7 @@ func TestACPSessionAuthUnsupportedMethodsStopBeforeAuthenticate(t *testing.T) {
 				context.Background(), request,
 				acpSessionOperation{method: "session/new", params: map[string]any{"cwd": "/work"}},
 				methods,
-				func(methods []string) (string, error) { return selectGrokAuthMethod(methods, false) },
+				func(methods []string) (string, error) { return grokHeadlessAuthMethod(methods, false) },
 			)
 			if err == nil || !reflect.DeepEqual(calls, []string{"session/new"}) {
 				t.Fatalf("error = %v, calls = %v", err, calls)

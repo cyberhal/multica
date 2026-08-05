@@ -363,6 +363,9 @@ func New(agentType string, cfg Config) (Backend, error) {
 		return &traecliBackend{cfg: cfg}, nil
 	case "grok":
 		if err := cfg.GrokRuntimePolicy.validate(cfg); err != nil {
+			if cfg.GrokRuntimePolicy.externalSRT() {
+				return nil, SanitizeGrokExternalSRTError(GrokExternalSRTStagePolicyValidation, err)
+			}
 			return nil, err
 		}
 		return &grokBackend{cfg: cfg}, nil

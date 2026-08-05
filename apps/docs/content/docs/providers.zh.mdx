@@ -102,7 +102,7 @@ ByteDance 官方 TRAE CLI（`traecli`，搭配 Trae IDE，**不是**开源的 `b
 
 ### Grok
 
-xAI 的 Grok Build CLI（`grok`）。Multica 通过 `grok --no-auto-update agent --always-approve stdio` 接入 ACP。`initialize` 返回后，Multica 从 CLI 公布的认证方式中选择 `xai.api_key`（已设置 `XAI_API_KEY` 时优先）或 `cached_token`，等待 `authenticate` 成功后才创建或加载会话；没有可用方式时会明确失败。会话续接走 ACP `session/load`，模型从 `session/new` 动态发现并通过 `session/set_model` 切换。`grok-4.5` 的 reasoning effort 只提供官方支持的 `low`、`medium`、`high`。MCP 配置通过 ACP `mcpServers` 传入。Skill 文件写入 `.grok/skills/`；用户 skill 从 `$GROK_HOME/skills/`（默认 `~/.grok/skills/`）和通用目录 `~/.agents/skills/` 发现。
+xAI 的 Grok Build CLI（`grok`）。Multica 通过 `grok --no-auto-update agent --always-approve stdio` 接入 ACP。自定义模型与 BYOK 的凭据由 Grok 自己按配置解析。`initialize` 返回后，Multica 会先尝试 `session/new` 或 `session/load`；成功即表示会话可用，即使 CLI 只公布交互式 `grok.com` 也不会触发认证。只有运行时返回 auth-required，Multica 才会进行无头认证：CLI 公布 `xai.api_key` 且环境中存在 `XAI_API_KEY` 时优先使用该方式；否则仅在 CLI 公布 `cached_token` 时使用缓存令牌。如果受限会话只能通过交互式认证满足，请先在终端完成 `grok login`。会话续接走 ACP `session/load`，模型从 `session/new` 动态发现并通过 `session/set_model` 切换。`grok-4.5` 的 reasoning effort 只提供官方支持的 `low`、`medium`、`high`。MCP 配置通过 ACP `mcpServers` 传入。Skill 文件写入 `.grok/skills/`；用户 skill 从 `$GROK_HOME/skills/`（默认 `~/.grok/skills/`）和通用目录 `~/.agents/skills/` 发现。
 
 ## 会话恢复：谁真的支持
 

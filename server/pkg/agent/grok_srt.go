@@ -21,6 +21,14 @@ const supportedGrokSRTVersion = "0.2.118"
 
 const grokSRTCapabilityProbeTimeout = 5 * time.Second
 
+const (
+	// These stage names cross the package boundary into daemon launch setup.
+	// Keep them daemon-owned and stable; provider output and filesystem paths
+	// must never be interpolated into an external-SRT diagnostic.
+	GrokExternalSRTStageCapabilityProbe  = "capability probe"
+	GrokExternalSRTStagePolicyValidation = "runtime policy validation"
+)
+
 var exactGrokSRTVersion = regexp.MustCompile(`^(?:grok\s+)?0\.2\.118(?:\s+\([0-9A-Za-z._-]+\))?$`)
 
 type grokRuntimePolicyMode uint8
@@ -39,6 +47,28 @@ type GrokRuntimePolicy struct {
 	executablePath string
 	cliVersion     string
 	executableHash [sha256.Size]byte
+}
+
+type grokExternalSRTBoundaryError struct {
+	stage string
+}
+
+func (err *grokExternalSRTBoundaryError) Error() string {
+	return grokExternalSRTFailureMessage(err.stage)
+}
+
+// SanitizeGrokExternalSRTError closes the final external-SRT error boundary.
+// The raw cause remains available to the internal probe/policy owner, but is
+// deliberately not retained or unwrapped by the returned error.
+func SanitizeGrokExternalSRTError(stage string, cause error) error {
+	if cause == nil {
+		return nil
+	}
+	return &grokExternalSRTBoundaryError{stage: stage}
+}
+
+func grokExternalSRTFailureMessage(stage string) string {
+	return fmt.Sprintf("grok external SRT %s failed; provider details suppressed", stage)
 }
 
 // ProbeGrokSRTCapability binds the exact task-local state root to the verified

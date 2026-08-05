@@ -3,6 +3,8 @@ package agent
 import (
 	"bufio"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os/exec"
@@ -108,8 +110,9 @@ func (s *grokMessageStream) close() {
 }
 
 func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptions) (session *Session, retErr error) {
+	externalSandbox := b.cfg.GrokRuntimePolicy.externalSRT()
 	if err := b.cfg.GrokRuntimePolicy.validate(b.cfg); err != nil {
-		return nil, err
+		return nil, grokRuntimeBoundaryError(externalSandbox, GrokExternalSRTStagePolicyValidation, err)
 	}
 	execPath := b.cfg.ExecutablePath
 	if execPath == "" {
@@ -117,9 +120,9 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 	}
 	resolvedExecPath, err := exec.LookPath(execPath)
 	if err != nil {
-		return nil, fmt.Errorf("grok executable not found at %q: %w", execPath, err)
+		return nil, grokRuntimeBoundaryError(externalSandbox, "executable lookup", fmt.Errorf("grok executable not found at %q: %w", execPath, err))
 	}
-	if b.cfg.GrokRuntimePolicy.externalSRT() {
+	if externalSandbox {
 		resolvedExecPath = b.cfg.GrokRuntimePolicy.executablePath
 	}
 
@@ -127,9 +130,15 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 	// the array shape ACP session/new and session/load expect. Fail closed on
 	// malformed JSON so the launch surfaces the real error instead of silently
 	// dropping every MCP server.
-	mcpServers, err := buildACPMcpServers(opts.McpConfig, b.cfg.Logger)
+	mcpLogger := b.cfg.Logger
+	if externalSandbox {
+		// MCP names and parse details are task configuration. Keep them out of
+		// daemon logs when the provider is behind the external SRT boundary.
+		mcpLogger = nil
+	}
+	mcpServers, err := buildACPMcpServers(opts.McpConfig, mcpLogger)
 	if err != nil {
-		return nil, fmt.Errorf("grok: invalid mcp_config: %w", err)
+		return nil, grokRuntimeBoundaryError(externalSandbox, "MCP configuration", fmt.Errorf("grok: invalid mcp_config: %w", err))
 	}
 
 	timeout := opts.Timeout
@@ -144,7 +153,7 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 	// never interferes with an unattended daemon task. It is daemon-owned
 	// (grokBlockedArgs) so user custom_args cannot double it or strip it.
 	grokArgs := []string{"--no-auto-update"}
-	if b.cfg.GrokRuntimePolicy.externalSRT() {
+	if externalSandbox {
 		if err := validateGrokSRTArgs(opts.ExtraArgs, opts.CustomArgs); err != nil {
 			cancel()
 			return nil, err
@@ -152,25 +161,25 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 		grokArgs = append(grokArgs, "--sandbox", "off")
 	}
 	grokArgs = append(grokArgs, "agent", "--always-approve")
-	if b.cfg.GrokRuntimePolicy.externalSRT() {
+	if externalSandbox {
 		grokArgs = append(grokArgs, "--no-leader")
 	}
 	if opts.ThinkingLevel != "" {
 		grokArgs = append(grokArgs, "--effort", opts.ThinkingLevel)
 	}
-	if b.cfg.GrokRuntimePolicy.externalSRT() {
+	if externalSandbox {
 		grokArgs = append(grokArgs, filterCustomArgs(opts.ExtraArgs, nil, b.cfg.Logger)...)
 	}
 	grokArgs = append(grokArgs, filterCustomArgs(opts.CustomArgs, grokBlockedArgs, b.cfg.Logger)...)
 	grokArgs = append(grokArgs, "stdio")
 
-	if b.cfg.GrokRuntimePolicy.externalSRT() {
+	if externalSandbox {
 		b.cfg.Logger.Info("agent command", "provider", "grok", "external_sandbox", true)
 	} else {
 		b.cfg.Logger.Info("agent command", "exec", execPath, "args", grokArgs)
 	}
 	childEnv := buildEnv(b.cfg.Env)
-	if b.cfg.GrokRuntimePolicy.externalSRT() {
+	if externalSandbox {
 		childEnv = layerGrokSRTEnv(childEnv, b.cfg.GrokRuntimePolicy)
 	}
 	process, err := b.cfg.RuntimeProcessLauncher.resolve().Prepare(runCtx, RuntimeProcessSpec{
@@ -186,25 +195,31 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 	})
 	if err != nil {
 		cancel()
-		return nil, fmt.Errorf("prepare grok runtime: %w", err)
+		return nil, grokRuntimeBoundaryError(externalSandbox, "process preparation", fmt.Errorf("prepare grok runtime: %w", err))
 	}
 	processCleanup := newRuntimeProcessCleanup("grok", process)
 	processOwned := true
 	defer func() {
 		if processOwned {
-			retErr = finishRuntimeProcessOnReturn(processCleanup, retErr)
+			if cleanupErr := processCleanup.Finish(); cleanupErr != nil {
+				if externalSandbox {
+					retErr = grokRuntimeBoundaryError(true, "process cleanup", cleanupErr)
+				} else {
+					retErr = errors.Join(retErr, fmt.Errorf("grok runtime cleanup failed: %w", cleanupErr))
+				}
+			}
 		}
 	}()
 
 	stdout, err := process.StdoutPipe()
 	if err != nil {
 		cancel()
-		return nil, fmt.Errorf("grok stdout pipe: %w", err)
+		return nil, grokRuntimeBoundaryError(externalSandbox, "stdout setup", fmt.Errorf("grok stdout pipe: %w", err))
 	}
 	stdin, err := process.StdinPipe()
 	if err != nil {
 		cancel()
-		return nil, fmt.Errorf("grok stdin pipe: %w", err)
+		return nil, grokRuntimeBoundaryError(externalSandbox, "stdin setup", fmt.Errorf("grok stdin pipe: %w", err))
 	}
 	// StderrPipe + an explicit copier give us a join point (`stderrDone`) that
 	// fires before the failure-promotion decision; see hermes.go for why the
@@ -213,21 +228,20 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 	stderr, err := process.StderrPipe()
 	if err != nil {
 		cancel()
-		return nil, fmt.Errorf("grok stderr pipe: %w", err)
+		return nil, grokRuntimeBoundaryError(externalSandbox, "stderr setup", fmt.Errorf("grok stderr pipe: %w", err))
 	}
 
 	if err := process.Start(runCtx); err != nil {
 		cancel()
-		return nil, fmt.Errorf("start grok: %w", err)
+		return nil, grokRuntimeBoundaryError(externalSandbox, "process start", fmt.Errorf("start grok: %w", err))
 	}
 	if opts.OnRuntimeReady != nil {
 		if err := opts.OnRuntimeReady(); err != nil {
 			cancel()
-			return nil, fmt.Errorf("grok runtime readiness callback: %w", err)
+			return nil, grokRuntimeBoundaryError(externalSandbox, "runtime readiness", fmt.Errorf("grok runtime readiness callback: %w", err))
 		}
 	}
 
-	externalSandbox := b.cfg.GrokRuntimePolicy.externalSRT()
 	stderrSink := newACPProviderStderrSink(b.cfg.Logger, "[grok:stderr] ", providerErr, externalSandbox)
 	stderrDone := make(chan struct{})
 	go func() {
@@ -236,7 +250,7 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 	}()
 
 	pid := process.PID()
-	if b.cfg.GrokRuntimePolicy.externalSRT() {
+	if externalSandbox {
 		b.cfg.Logger.Info("grok acp started", "pid", pid, "external_sandbox", true)
 	} else {
 		b.cfg.Logger.Info("grok acp started", "pid", pid, "cwd", opts.Cwd)
@@ -246,7 +260,12 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 	msgStream := newGrokMessageStream(256)
 	resCh := make(chan Result, 1)
 	sendResult := func(result Result) {
-		resCh <- processCleanup.Apply(result)
+		originalError := result.Error
+		result = processCleanup.Apply(result)
+		if externalSandbox && result.Error != originalError {
+			result.Error = appendGrokRuntimeFailure(originalError, "process cleanup")
+		}
+		resCh <- result
 	}
 
 	// Grok streams interim narration and the final answer as the same
@@ -338,85 +357,77 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 			"clientCapabilities": map[string]any{},
 		})
 		if err != nil {
-			finalStatus, finalError = classifyACPSetupFailure("grok", timeout, runCtx.Err(), err, fmt.Sprintf("grok initialize failed: %v", err))
+			finalStatus, finalError = classifyACPSetupFailure("grok", timeout, runCtx.Err(), err, grokRuntimeFailureMessage(externalSandbox, "ACP initialize", fmt.Sprintf("grok initialize failed: %v", err)))
 			sendResult(Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()})
 			return
 		}
 		if err := b.cfg.GrokRuntimePolicy.verifyInitialize(initResult); err != nil {
 			finalStatus = "failed"
-			finalError = fmt.Sprintf("grok SRT capability verification failed: %v", err)
+			finalError = grokRuntimeFailureMessage(externalSandbox, "ACP capability verification", fmt.Sprintf("grok SRT capability verification failed: %v", err))
 			sendResult(Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()})
 			return
 		}
-
-		// Grok's ACP surface requires an explicit auth handshake between
-		// `initialize` and any session operation: read the advertised
-		// authMethods, pick one, and send `authenticate` before session/new
-		// or session/load. Skipping this makes a real, logged-in CLI reject
-		// every session op (the fake ACP in tests happens to accept them,
-		// which is exactly why this must be asserted in tests too). xAI's
-		// documented preference is the API key when XAI_API_KEY is set and
-		// offered, otherwise the cached login token.
-		// Ref: https://docs.x.ai/build/cli/headless-scripting
-		methodID, err := selectGrokAuthMethod(extractACPAuthMethods(initResult), envHasNonEmpty(childEnv, "XAI_API_KEY"))
-		if err != nil {
-			finalStatus, finalError = classifyACPSetupFailure("grok", timeout, runCtx.Err(), err, fmt.Sprintf("grok authentication setup failed: %v", err))
-			sendResult(Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()})
-			return
-		}
-		if _, err := c.request(runCtx, "authenticate", map[string]any{
-			"methodId": methodID,
-			"_meta":    map[string]any{"headless": true},
-		}); err != nil {
-			finalStatus, finalError = classifyACPSetupFailure("grok", timeout, runCtx.Err(), err, fmt.Sprintf("grok authenticate (%s) failed: %v", methodID, err))
-			sendResult(Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()})
-			return
-		}
-		b.cfg.Logger.Info("grok authenticated", "method", methodID)
 
 		// Drop MCP entries whose remote transport the runtime didn't advertise.
 		// See hermes.go for why sending an unsupported transport tanks session/new.
-		mcpServers = filterACPMcpServersByCapability(mcpServers, extractACPMcpCapabilities(initResult), "grok", b.cfg.Logger)
+		mcpServers = filterACPMcpServersByCapability(mcpServers, extractACPMcpCapabilities(initResult), "grok", mcpLogger)
 
 		cwd := opts.Cwd
 		if cwd == "" {
 			cwd = "."
 		}
 
-		if opts.ResumeSessionID != "" {
-			result, err := c.request(runCtx, "session/load", map[string]any{
+		sessionOperation := acpSessionOperation{
+			method: "session/new",
+			params: map[string]any{
 				"cwd":        cwd,
-				"sessionId":  opts.ResumeSessionID,
 				"mcpServers": mcpServers,
-			})
-			if err != nil {
-				finalStatus, finalError = classifyACPSetupFailure("grok", timeout, runCtx.Err(), err, fmt.Sprintf("grok session/load failed: %v", err))
-				sendResult(Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()})
-				return
+			},
+		}
+		if opts.ResumeSessionID != "" {
+			sessionOperation = acpSessionOperation{
+				method: "session/load",
+				params: map[string]any{
+					"cwd":        cwd,
+					"sessionId":  opts.ResumeSessionID,
+					"mcpServers": mcpServers,
+				},
 			}
+		}
+		sessionResult, err := setupGrokACPSession(
+			runCtx,
+			func(ctx context.Context, method string, params map[string]any) (json.RawMessage, error) {
+				return c.request(ctx, method, params)
+			},
+			sessionOperation,
+			initResult,
+			childEnv,
+		)
+		if err != nil {
+			finalStatus, finalError = classifyACPSetupFailure("grok", timeout, runCtx.Err(), err, grokSessionSetupFailureMessage(externalSandbox, err))
+			sendResult(Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()})
+			return
+		}
+
+		if opts.ResumeSessionID != "" {
 			var changed bool
-			sessionID, changed = resolveResumedSessionID(opts.ResumeSessionID, result)
+			sessionID, changed = resolveResumedSessionID(opts.ResumeSessionID, sessionResult)
 			if changed {
-				b.cfg.Logger.Warn("agent returned a different session id on resume — original was likely lost; continuing with the new id",
-					"backend", "grok",
-					"requested", opts.ResumeSessionID,
-					"actual", sessionID,
-				)
+				if externalSandbox {
+					b.cfg.Logger.Warn("agent returned a different session id on resume — original was likely lost; continuing with the new id", "backend", "grok", "external_sandbox", true)
+				} else {
+					b.cfg.Logger.Warn("agent returned a different session id on resume — original was likely lost; continuing with the new id",
+						"backend", "grok",
+						"requested", opts.ResumeSessionID,
+						"actual", sessionID,
+					)
+				}
 			}
 			if effectiveModel == "" {
-				effectiveModel = extractACPCurrentModelID(result)
+				effectiveModel = extractACPCurrentModelID(sessionResult)
 			}
 		} else {
-			result, err := c.request(runCtx, "session/new", map[string]any{
-				"cwd":        cwd,
-				"mcpServers": mcpServers,
-			})
-			if err != nil {
-				finalStatus, finalError = classifyACPSetupFailure("grok", timeout, runCtx.Err(), err, fmt.Sprintf("grok session/new failed: %v", err))
-				sendResult(Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()})
-				return
-			}
-			sessionID = extractACPSessionID(result)
+			sessionID = extractACPSessionID(sessionResult)
 			if sessionID == "" {
 				finalStatus = "failed"
 				finalError = "grok session/new returned no session ID"
@@ -424,27 +435,39 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 				return
 			}
 			if effectiveModel == "" {
-				effectiveModel = extractACPCurrentModelID(result)
+				effectiveModel = extractACPCurrentModelID(sessionResult)
 			}
 		}
 
 		c.sessionID = sessionID
 		// Early session pin so a cancelled run still preserves resume pointer.
 		msgStream.send(Message{Type: MessageStatus, Status: "running", SessionID: sessionID})
-		b.cfg.Logger.Info("grok session created", "session_id", sessionID)
+		if externalSandbox {
+			b.cfg.Logger.Info("grok session created", "external_sandbox", true)
+		} else {
+			b.cfg.Logger.Info("grok session created", "session_id", sessionID)
+		}
 
 		if opts.Model != "" {
 			if _, err := c.request(runCtx, "session/set_model", map[string]any{
 				"sessionId": sessionID,
 				"modelId":   opts.Model,
 			}); err != nil {
-				b.cfg.Logger.Warn("grok set_session_model failed", "error", err, "requested_model", opts.Model)
-				finalStatus, finalError = classifyACPSetupFailure("grok", timeout, runCtx.Err(), err, fmt.Sprintf("grok could not switch to model %q: %v", opts.Model, err))
+				if externalSandbox {
+					b.cfg.Logger.Warn("grok set_session_model failed", "failure_stage", "ACP set_model", "failure_class", "external_srt_protocol")
+				} else {
+					b.cfg.Logger.Warn("grok set_session_model failed", "error", err, "requested_model", opts.Model)
+				}
+				finalStatus, finalError = classifyACPSetupFailure("grok", timeout, runCtx.Err(), err, grokRuntimeFailureMessage(externalSandbox, "ACP set_model", fmt.Sprintf("grok could not switch to model %q: %v", opts.Model, err)))
 				if opts.ResumeSessionID != "" && isACPSessionNotFound(err) {
-					b.cfg.Logger.Warn("resumed session not found at set_model time; clearing session id so the daemon retries fresh",
-						"backend", "grok",
-						"session_id", sessionID,
-					)
+					if externalSandbox {
+						b.cfg.Logger.Warn("resumed session not found at set_model time; clearing session id so the daemon retries fresh", "backend", "grok", "external_sandbox", true)
+					} else {
+						b.cfg.Logger.Warn("resumed session not found at set_model time; clearing session id so the daemon retries fresh",
+							"backend", "grok",
+							"session_id", sessionID,
+						)
+					}
 					sessionID = ""
 					resumeRejected = true
 				}
@@ -457,7 +480,11 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 				})
 				return
 			}
-			b.cfg.Logger.Info("grok session model set", "model", opts.Model)
+			if externalSandbox {
+				b.cfg.Logger.Info("grok session model set", "external_sandbox", true)
+			} else {
+				b.cfg.Logger.Info("grok session model set", "model", opts.Model)
+			}
 		}
 
 		userText := prompt
@@ -483,12 +510,16 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 				finalError = "execution cancelled"
 			} else {
 				finalStatus = "failed"
-				finalError = fmt.Sprintf("grok session/prompt failed: %v", err)
+				finalError = grokRuntimeFailureMessage(externalSandbox, "ACP prompt", fmt.Sprintf("grok session/prompt failed: %v", err))
 				if opts.ResumeSessionID != "" && isACPSessionNotFound(err) {
-					b.cfg.Logger.Warn("resumed session not found at prompt time; clearing session id so the daemon retries fresh",
-						"backend", "grok",
-						"session_id", sessionID,
-					)
+					if externalSandbox {
+						b.cfg.Logger.Warn("resumed session not found at prompt time; clearing session id so the daemon retries fresh", "backend", "grok", "external_sandbox", true)
+					} else {
+						b.cfg.Logger.Warn("resumed session not found at prompt time; clearing session id so the daemon retries fresh",
+							"backend", "grok",
+							"session_id", sessionID,
+						)
+					}
 					sessionID = ""
 					resumeRejected = true
 				}
@@ -532,7 +563,11 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 		processCleanup.Record("terminate", process.Terminate(terminateCtx))
 		terminateCancel()
 		if waitErr := process.Wait(); waitErr != nil {
-			b.cfg.Logger.Debug("grok runtime leader exited during cleanup", "error", waitErr)
+			if externalSandbox {
+				b.cfg.Logger.Debug("grok runtime leader exited during cleanup", "failure_stage", "process wait", "failure_class", "external_srt_process")
+			} else {
+				b.cfg.Logger.Debug("grok runtime leader exited during cleanup", "error", waitErr)
+			}
 		}
 
 		// Grok ACP may keep the process — and the stdout/stderr pipes — open
@@ -586,6 +621,43 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 	}()
 
 	return &Session{Messages: msgStream.ch, Result: resCh}, nil
+}
+
+// grokRuntimeFailureMessage is the one disclosure boundary for provider- and
+// process-controlled failures produced by an externally sandboxed Grok child.
+// Stage names are daemon-owned; raw errors remain available only for local
+// classification and are never copied into Result.Error or daemon logs.
+func grokRuntimeFailureMessage(externalSandbox bool, stage, legacyMessage string) string {
+	if !externalSandbox {
+		return legacyMessage
+	}
+	return grokExternalSRTFailureMessage(stage)
+}
+
+func grokRuntimeBoundaryError(externalSandbox bool, stage string, legacyError error) error {
+	if !externalSandbox {
+		return legacyError
+	}
+	return SanitizeGrokExternalSRTError(stage, legacyError)
+}
+
+func grokSessionSetupFailureMessage(externalSandbox bool, setupError error) string {
+	if !externalSandbox {
+		return fmt.Sprintf("grok session setup failed: %v", setupError)
+	}
+	var safeError *acpSessionSetupError
+	if errors.As(setupError, &safeError) {
+		return "grok external SRT " + safeError.Error()
+	}
+	return grokRuntimeFailureMessage(true, "ACP session setup", "")
+}
+
+func appendGrokRuntimeFailure(existing, stage string) string {
+	diagnostic := grokRuntimeFailureMessage(true, stage, "")
+	if strings.TrimSpace(existing) == "" {
+		return diagnostic
+	}
+	return existing + "; " + diagnostic
 }
 
 // waitForGrokNotificationQuiescence gives the ACP stdout reader a bounded

@@ -163,7 +163,7 @@ func (d *Daemon) prepareAnthropicSRTLaunchSnapshot(ctx context.Context, input an
 	case "grok":
 		snapshot.grokRuntimePolicy, err = agent.ProbeGrokSRTCapability(ctx, input.ExecutablePath, input.CLIVersion, grokStateHome)
 		if err != nil {
-			return anthropicSRTLaunchSnapshot{}, fmt.Errorf("prove Grok external-SRT capability: %w", err)
+			return anthropicSRTLaunchSnapshot{}, agent.SanitizeGrokExternalSRTError(agent.GrokExternalSRTStageCapabilityProbe, err)
 		}
 	}
 

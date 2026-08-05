@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -122,6 +123,132 @@ echo 'unrelated help'
 	}
 }
 
+func TestGrokSRTLaunchBoundaryFailuresAreContentFree(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		wantStage string
+		configure func(*captureRuntimeProcessLauncher, *captureRuntimeProcess, *ExecOptions, error)
+	}{
+		{
+			name: "prepare", wantStage: "process preparation",
+			configure: func(launcher *captureRuntimeProcessLauncher, _ *captureRuntimeProcess, _ *ExecOptions, canary error) {
+				launcher.prepareErr = canary
+			},
+		},
+		{
+			name: "stdout pipe", wantStage: "stdout setup",
+			configure: func(_ *captureRuntimeProcessLauncher, process *captureRuntimeProcess, _ *ExecOptions, canary error) {
+				process.stdoutErr = canary
+			},
+		},
+		{
+			name: "stdin pipe", wantStage: "stdin setup",
+			configure: func(_ *captureRuntimeProcessLauncher, process *captureRuntimeProcess, _ *ExecOptions, canary error) {
+				process.stdinErr = canary
+			},
+		},
+		{
+			name: "stderr pipe", wantStage: "stderr setup",
+			configure: func(_ *captureRuntimeProcessLauncher, process *captureRuntimeProcess, _ *ExecOptions, canary error) {
+				process.stderrErr = canary
+			},
+		},
+		{
+			name: "readiness", wantStage: "runtime readiness",
+			configure: func(_ *captureRuntimeProcessLauncher, _ *captureRuntimeProcess, opts *ExecOptions, canary error) {
+				opts.OnRuntimeReady = func() error { return canary }
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			executable, _ := installGrokSRTExecutable(t)
+			policy, err := ProbeGrokSRTCapability(context.Background(), executable, "0.2.118", filepath.Join(t.TempDir(), "grok-home"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			process := &captureRuntimeProcess{}
+			capture := &captureRuntimeProcessLauncher{process: process}
+			launcher := &externalGrokCaptureLauncher{captureRuntimeProcessLauncher: capture}
+			selection, err := SelectRuntimeProcessLauncher(launcher)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var logs bytes.Buffer
+			backend, err := New("grok", Config{
+				ExecutablePath:         executable,
+				CLIVersion:             "0.2.118",
+				Logger:                 slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
+				RuntimeProcessLauncher: selection,
+				GrokRuntimePolicy:      policy,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			canary := errors.New(tc.name + "-canary /private/external-srt-path")
+			opts := ExecOptions{Timeout: time.Second}
+			tc.configure(capture, process, &opts, canary)
+			_, err = backend.Execute(context.Background(), "prompt", opts)
+			if err == nil || !strings.Contains(err.Error(), "grok external SRT "+tc.wantStage+" failed") {
+				t.Fatalf("Execute() error = %v, want content-free %s classification", err, tc.wantStage)
+			}
+			diagnostics := err.Error() + "\n" + logs.String()
+			for _, forbidden := range []string{tc.name + "-canary", "/private/external-srt-path", executable} {
+				if strings.Contains(diagnostics, forbidden) {
+					t.Fatalf("external diagnostics disclosed %q: %s", forbidden, diagnostics)
+				}
+			}
+		})
+	}
+}
+
+func TestGrokSRTPolicyValidationBoundaryIsContentFree(t *testing.T) {
+	for _, stage := range []string{"new", "execute"} {
+		t.Run(stage, func(t *testing.T) {
+			executable := filepath.Join(t.TempDir(), "grok-policy-path-canary")
+			writeTestExecutable(t, executable, []byte(fakeGrokACPScript()))
+			policy, err := ProbeGrokSRTCapability(context.Background(), executable, "0.2.118", filepath.Join(t.TempDir(), "grok-home"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			launcher := &externalGrokCaptureLauncher{captureRuntimeProcessLauncher: &captureRuntimeProcessLauncher{process: &captureRuntimeProcess{}}}
+			selection, err := SelectRuntimeProcessLauncher(launcher)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := Config{
+				ExecutablePath:         executable,
+				CLIVersion:             "0.2.118",
+				Logger:                 slog.New(slog.NewTextHandler(io.Discard, nil)),
+				RuntimeProcessLauncher: selection,
+				GrokRuntimePolicy:      policy,
+			}
+			var backend Backend
+			if stage == "execute" {
+				backend, err = New("grok", cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Remove(executable); err != nil {
+				t.Fatal(err)
+			}
+			if stage == "new" {
+				_, err = New("grok", cfg)
+			} else {
+				_, err = backend.Execute(context.Background(), "prompt", ExecOptions{Timeout: time.Second})
+			}
+			if err == nil || !strings.Contains(err.Error(), "grok external SRT "+GrokExternalSRTStagePolicyValidation+" failed") {
+				t.Fatalf("%s error = %v, want content-free policy classification", stage, err)
+			}
+			for _, forbidden := range []string{"grok-policy-path-canary", executable, "executable not found"} {
+				if strings.Contains(err.Error(), forbidden) {
+					t.Fatalf("%s error disclosed %q: %v", stage, forbidden, err)
+				}
+			}
+		})
+	}
+}
+
 func TestGrokSRTRuntimePinsInnerPolicyStateAndLocalLeader(t *testing.T) {
 	executable, resolvedExecutable := installGrokSRTExecutable(t)
 	startErr := errors.New("stop after launch capture")
@@ -157,8 +284,11 @@ func TestGrokSRTRuntimePinsInnerPolicyStateAndLocalLeader(t *testing.T) {
 		ExtraArgs:  []string{"--disable-web-search"},
 		CustomArgs: []string{"--rules", "keep this"},
 	})
-	if !errors.Is(err, startErr) {
-		t.Fatalf("Execute() error = %v, want %v", err, startErr)
+	if err == nil || !strings.Contains(err.Error(), "grok external SRT process start failed") {
+		t.Fatalf("Execute() error = %v, want content-free process-start classification", err)
+	}
+	if strings.Contains(err.Error(), startErr.Error()) {
+		t.Fatalf("Execute() error disclosed external process detail: %v", err)
 	}
 	specs := launcher.specsSnapshot()
 	if len(specs) != 1 {

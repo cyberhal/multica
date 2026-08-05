@@ -1,11 +1,13 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -52,6 +54,11 @@ for arg in "$@"; do
   fi
 done
 authenticated=
+session_without_auth=
+if [ -n "$GROK_PROCESS_FAIL" ]; then
+  printf '%s\n' 'process-stderr-canary /private/provider/path' >&2
+  exit 70
+fi
 while IFS= read -r line; do
   if [ -n "$GROK_REQUESTS_FILE" ]; then
     printf '%s\n' "$line" >> "$GROK_REQUESTS_FILE"
@@ -59,7 +66,15 @@ while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
   case "$line" in
     *'"method":"initialize"'*)
+      if [ -n "$GROK_INITIALIZE_FAIL" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"initialize-canary","data":"initialize-data-canary /private/provider/path"}}\n' "$id"
+        continue
+      fi
       case "$GROK_AUTH_METHODS" in
+        custom)
+          session_without_auth=1
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"authMethods":[{"id":"grok.com","name":"Grok.com"}],"agentCapabilities":{"loadSession":true,"mcpCapabilities":{"http":true,"sse":true}},"_meta":{"agentVersion":"0.2.118"}}}\n' "$id"
+          ;;
         none)
           printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"authMethods":[],"agentCapabilities":{"loadSession":true,"mcpCapabilities":{"http":true,"sse":true}},"_meta":{"agentVersion":"0.2.118"}}}\n' "$id"
           ;;
@@ -76,28 +91,48 @@ while IFS= read -r line; do
       ;;
     *'"method":"authenticate"'*)
       if [ -n "$GROK_AUTH_FAIL" ]; then
-        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"authentication required: run grok login"}}\n' "$id"
-        exit 0
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"authentication-canary","data":"authentication-data-canary"}}\n' "$id"
+        continue
       fi
       printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
       authenticated=1
       ;;
     *'"method":"session/new"'*)
-      if [ -z "$authenticated" ]; then
-        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"authenticate must complete first"}}\n' "$id"
-        exit 0
+      if [ -n "$GROK_SESSION_FAIL" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"session-canary","data":"session-data-canary"}}\n' "$id"
+        continue
+      fi
+      if [ -z "$authenticated" ] && [ -z "$session_without_auth" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"auth-required-canary","data":"auth-required-data-canary"}}\n' "$id"
+        continue
+      fi
+      if [ -n "$GROK_SESSION_RETRY_FAIL" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"retry-canary","data":"retry-data-canary"}}\n' "$id"
+        continue
       fi
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"ses_new","models":{"availableModels":[{"modelId":"grok-4.5","name":"Grok 4.5","description":""},{"modelId":"grok-composer-2.5-fast","name":"Grok Composer 2.5 Fast","description":""}],"currentModelId":"grok-4.5"}}}\n' "$id"
       ;;
     *'"method":"session/load"'*)
-      if [ -z "$authenticated" ]; then
-        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"authenticate must complete first"}}\n' "$id"
-        exit 0
+      if [ -n "$GROK_SESSION_FAIL" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"session-canary","data":"session-data-canary"}}\n' "$id"
+        continue
+      fi
+      if [ -z "$authenticated" ] && [ -z "$session_without_auth" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"auth-required-canary","data":"auth-required-data-canary"}}\n' "$id"
+        continue
+      fi
+      if [ -n "$GROK_SESSION_RETRY_FAIL" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"retry-canary","data":"retry-data-canary"}}\n' "$id"
+        continue
       fi
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_loaded","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"history replay ignored"}}}}\n'
       printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
       ;;
     *'"method":"session/set_model"'*)
+      if [ -n "$GROK_SET_MODEL_FAIL" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"set-model-canary","data":"set-model-data-canary /private/provider/path"}}\n' "$id"
+        continue
+      fi
       case "$line" in
         *bogus-model*)
           printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"model not available: bogus-model"}}\n' "$id"
@@ -109,6 +144,10 @@ while IFS= read -r line; do
       esac
       ;;
     *'"method":"session/prompt"'*)
+      if [ -n "$GROK_PROMPT_FAIL" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"prompt-canary","data":"prompt-data-canary /private/provider/path"}}\n' "$id"
+        continue
+      fi
       if [ -n "$GROK_HANG_PROMPT" ]; then
         while :; do sleep 1; done
       fi
@@ -132,6 +171,45 @@ while IFS= read -r line; do
   esac
 done
 `
+}
+
+type grokRecordedRequest struct {
+	Method string          `json:"method"`
+	Params json.RawMessage `json:"params"`
+}
+
+func readGrokRequests(t *testing.T, path string) []grokRecordedRequest {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read Grok requests: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	requests := make([]grokRecordedRequest, 0, len(lines))
+	for _, line := range lines {
+		var request grokRecordedRequest
+		if err := json.Unmarshal([]byte(line), &request); err != nil {
+			t.Fatalf("decode Grok request: %v", err)
+		}
+		requests = append(requests, request)
+	}
+	return requests
+}
+
+func grokRequestMethods(requests []grokRecordedRequest) []string {
+	methods := make([]string, 0, len(requests))
+	for _, request := range requests {
+		methods = append(methods, request.Method)
+	}
+	return methods
+}
+
+func assertGrokRequestMethods(t *testing.T, path string, want []string) {
+	t.Helper()
+	got := grokRequestMethods(readGrokRequests(t, path))
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Grok request methods = %v, want %v", got, want)
+	}
 }
 
 func TestGrokBackendStreamsAndCompletes(t *testing.T) {
@@ -345,20 +423,62 @@ func TestGrokUsesSessionLoadForResume(t *testing.T) {
 	}
 }
 
-// TestGrokAuthenticatesBeforeSession asserts the ACP auth handshake happens in
-// the order the real Grok CLI requires: `authenticate` must be sent after
-// `initialize` and before any session operation (session/new or session/load).
-// A fake ACP that blindly accepts session/new (as ours does) would otherwise
-// hide a missing handshake — the exact gap this guards against.
-func TestGrokAuthenticatesBeforeSession(t *testing.T) {
+func TestGrokCustomSessionSkipsAuthentication(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		resume        string
+		sessionMethod string
+	}{
+		{name: "fresh", sessionMethod: "session/new"},
+		{name: "resumed", resume: "ses_existing", sessionMethod: "session/load"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tempDir := t.TempDir()
+			requestsFile := filepath.Join(tempDir, "requests.jsonl")
+			fakePath := filepath.Join(tempDir, "grok")
+			writeTestExecutable(t, fakePath, []byte(fakeGrokACPScript()))
+			backend, err := New("grok", Config{
+				ExecutablePath: fakePath,
+				Logger:         slog.Default(),
+				Env: map[string]string{
+					"GROK_AUTH_METHODS":  "custom",
+					"GROK_REQUESTS_FILE": requestsFile,
+				},
+			})
+			if err != nil {
+				t.Fatalf("new grok backend: %v", err)
+			}
+			session, err := backend.Execute(context.Background(), "task", ExecOptions{
+				ResumeSessionID: tc.resume,
+				Timeout:         5 * time.Second,
+			})
+			if err != nil {
+				t.Fatalf("execute: %v", err)
+			}
+			go func() {
+				for range session.Messages {
+				}
+			}()
+			result := <-session.Result
+			if result.Status != "completed" {
+				t.Fatalf("status=%q error=%q", result.Status, result.Error)
+			}
+			assertGrokRequestMethods(t, requestsFile, []string{"initialize", tc.sessionMethod, "session/prompt"})
+		})
+	}
+}
+
+// TestGrokAuthenticatesOnlyAfterSessionRequiresIt pins the response-driven
+// order for both fresh and resumed sessions.
+func TestGrokAuthenticatesOnlyAfterSessionRequiresIt(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name        string
-		resume      string
-		wantSession string
+		name          string
+		resume        string
+		sessionMethod string
 	}{
-		{name: "new session", resume: "", wantSession: `"method":"session/new"`},
-		{name: "resume", resume: "ses_existing", wantSession: `"method":"session/load"`},
+		{name: "new session", sessionMethod: "session/new"},
+		{name: "resume", resume: "ses_existing", sessionMethod: "session/load"},
 	} {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
@@ -396,78 +516,78 @@ func TestGrokAuthenticatesBeforeSession(t *testing.T) {
 			if err != nil {
 				t.Fatalf("read requests: %v", err)
 			}
-			lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
-			authIdx, sessionIdx, initIdx := -1, -1, -1
-			for i, l := range lines {
-				switch {
-				case strings.Contains(l, `"method":"initialize"`):
-					initIdx = i
-				case strings.Contains(l, `"method":"authenticate"`):
-					authIdx = i
-				case strings.Contains(l, tc.wantSession):
-					if sessionIdx == -1 {
-						sessionIdx = i
-					}
-				}
+			requests := readGrokRequests(t, requestsFile)
+			wantMethods := []string{"initialize", tc.sessionMethod, "authenticate", tc.sessionMethod, "session/prompt"}
+			if got := grokRequestMethods(requests); !reflect.DeepEqual(got, wantMethods) {
+				t.Fatalf("request methods = %v, want %v:\n%s", got, wantMethods, raw)
 			}
-			if authIdx == -1 {
-				t.Fatalf("expected an authenticate request, got:\n%s", raw)
-			}
-			if sessionIdx == -1 {
-				t.Fatalf("expected a %s request, got:\n%s", tc.wantSession, raw)
-			}
-			if !(initIdx < authIdx && authIdx < sessionIdx) {
-				t.Fatalf("expected order initialize(%d) < authenticate(%d) < session(%d):\n%s",
-					initIdx, authIdx, sessionIdx, raw)
+			if string(requests[1].Params) != string(requests[3].Params) {
+				t.Fatalf("retried session params changed: first=%s retry=%s", requests[1].Params, requests[3].Params)
 			}
 			// The daemon has no XAI_API_KEY here, so it must fall back to the
 			// cached-token method advertised by the fake.
-			if !strings.Contains(lines[authIdx], `"methodId":"cached_token"`) {
-				t.Errorf("expected cached_token auth method, got: %s", lines[authIdx])
+			if !strings.Contains(string(requests[2].Params), `"methodId":"cached_token"`) {
+				t.Errorf("expected cached_token auth method, got: %s", requests[2].Params)
 			}
-			if !strings.Contains(lines[authIdx], `"headless":true`) {
-				t.Errorf("expected headless meta on authenticate, got: %s", lines[authIdx])
+			if !strings.Contains(string(requests[2].Params), `"headless":true`) {
+				t.Errorf("expected headless meta on authenticate, got: %s", requests[2].Params)
 			}
 		})
 	}
 }
 
-// TestGrokAuthFailureFailsTask asserts a rejected authenticate handshake fails
-// the task with a clear error instead of falling through to session/new.
-func TestGrokAuthFailureFailsTask(t *testing.T) {
-	t.Parallel()
-	fakePath := filepath.Join(t.TempDir(), "grok")
-	writeTestExecutable(t, fakePath, []byte(fakeGrokACPScript()))
-
-	backend, err := New("grok", Config{
-		ExecutablePath: fakePath,
-		Logger:         slog.Default(),
-		Env:            map[string]string{"GROK_AUTH_FAIL": "1"},
-	})
-	if err != nil {
-		t.Fatalf("new grok backend: %v", err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	session, err := backend.Execute(ctx, "task", ExecOptions{Timeout: 5 * time.Second})
-	if err != nil {
-		t.Fatalf("execute: %v", err)
-	}
-	go func() {
-		for range session.Messages {
-		}
-	}()
-	result := <-session.Result
-	if result.Status != "failed" {
-		t.Fatalf("expected failed on authenticate error, got %q", result.Status)
-	}
-	if !strings.Contains(result.Error, "authenticate") {
-		t.Errorf("expected error to mention authenticate, got %q", result.Error)
+func TestGrokSessionSetupFailuresStopBeforePromptAndSanitize(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		envKey      string
+		wantMethods []string
+		wantClass   string
+	}{
+		{name: "non-auth session failure", envKey: "GROK_SESSION_FAIL", wantMethods: []string{"initialize", "session/new"}, wantClass: "ACP session failed"},
+		{name: "authenticate failure", envKey: "GROK_AUTH_FAIL", wantMethods: []string{"initialize", "session/new", "authenticate"}, wantClass: "ACP authenticate failed"},
+		{name: "retry session failure", envKey: "GROK_SESSION_RETRY_FAIL", wantMethods: []string{"initialize", "session/new", "authenticate", "session/new"}, wantClass: "ACP session retry failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tempDir := t.TempDir()
+			var logs bytes.Buffer
+			requestsFile := filepath.Join(tempDir, "requests.jsonl")
+			fakePath := filepath.Join(tempDir, "grok")
+			writeTestExecutable(t, fakePath, []byte(fakeGrokACPScript()))
+			backend, err := New("grok", Config{
+				ExecutablePath: fakePath,
+				Logger:         slog.New(slog.NewTextHandler(&logs, nil)),
+				Env: map[string]string{
+					"GROK_REQUESTS_FILE": requestsFile,
+					tc.envKey:            "1",
+				},
+			})
+			if err != nil {
+				t.Fatalf("new grok backend: %v", err)
+			}
+			session, err := backend.Execute(context.Background(), "task", ExecOptions{Timeout: 5 * time.Second})
+			if err != nil {
+				t.Fatalf("execute: %v", err)
+			}
+			go func() {
+				for range session.Messages {
+				}
+			}()
+			result := <-session.Result
+			if result.Status != "failed" || !strings.Contains(result.Error, tc.wantClass) {
+				t.Fatalf("status=%q error=%q, want class %q", result.Status, result.Error, tc.wantClass)
+			}
+			combinedDiagnostics := result.Error + "\n" + logs.String()
+			for _, canary := range []string{"session-canary", "session-data-canary", "authentication-canary", "authentication-data-canary", "retry-canary", "retry-data-canary"} {
+				if strings.Contains(combinedDiagnostics, canary) {
+					t.Fatalf("diagnostics disclosed %q: %q", canary, combinedDiagnostics)
+				}
+			}
+			assertGrokRequestMethods(t, requestsFile, tc.wantMethods)
+		})
 	}
 }
 
-func TestGrokNoUsableAuthMethodFailsBeforeSession(t *testing.T) {
+func TestGrokNoUsableAuthMethodFailsAfterSessionRequiresAuth(t *testing.T) {
 	for _, methods := range []string{"none", "unknown", "api"} {
 		t.Run(methods, func(t *testing.T) {
 			tempDir := t.TempDir()
@@ -496,15 +616,16 @@ func TestGrokNoUsableAuthMethodFailsBeforeSession(t *testing.T) {
 				}
 			}()
 			result := <-session.Result
-			if result.Status != "failed" || !strings.Contains(result.Error, "authentication setup") {
+			if result.Status != "failed" || !strings.Contains(result.Error, "headless authentication") {
 				t.Fatalf("expected auth setup failure, got status=%q error=%q", result.Status, result.Error)
 			}
 			raw, err := os.ReadFile(requestsFile)
 			if err != nil {
 				t.Fatalf("read requests: %v", err)
 			}
-			if strings.Contains(string(raw), `"method":"authenticate"`) || strings.Contains(string(raw), `"method":"session/`) {
-				t.Fatalf("must stop before auth/session with unusable methods:\n%s", raw)
+			assertGrokRequestMethods(t, requestsFile, []string{"initialize", "session/new"})
+			if strings.Contains(string(raw), `"method":"authenticate"`) || strings.Contains(string(raw), `"method":"session/prompt"`) {
+				t.Fatalf("must stop after the auth-gated session and before authenticate/prompt:\n%s", raw)
 			}
 		})
 	}
@@ -544,6 +665,7 @@ func TestGrokUsesAdvertisedAPIKeyMethod(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read requests: %v", err)
 	}
+	assertGrokRequestMethods(t, requestsFile, []string{"initialize", "session/new", "authenticate", "session/new", "session/prompt"})
 	if !strings.Contains(string(raw), `"methodId":"xai.api_key"`) {
 		t.Fatalf("expected advertised API-key method, got:\n%s", raw)
 	}
@@ -744,7 +866,26 @@ func TestGrokTimeoutAndCancellation(t *testing.T) {
 	}
 }
 
-func TestDiscoverGrokModelsWaitsForAdvertisedAuth(t *testing.T) {
+func TestDiscoverGrokModelsCustomSessionSkipsAuthentication(t *testing.T) {
+	tempDir := t.TempDir()
+	requestsFile := filepath.Join(tempDir, "requests.jsonl")
+	fakePath := filepath.Join(tempDir, "grok")
+	writeTestExecutable(t, fakePath, []byte(fakeGrokACPScript()))
+	t.Setenv("GROK_REQUESTS_FILE", requestsFile)
+	t.Setenv("GROK_AUTH_METHODS", "custom")
+	t.Setenv("XAI_API_KEY", "")
+
+	models, err := discoverGrokModels(context.Background(), fakePath)
+	if err != nil {
+		t.Fatalf("discover grok models: %v", err)
+	}
+	if len(models) != 2 || models[0].ID != "grok-4.5" {
+		t.Fatalf("unexpected models: %+v", models)
+	}
+	assertGrokRequestMethods(t, requestsFile, []string{"initialize", "session/new"})
+}
+
+func TestDiscoverGrokModelsAuthenticatesAfterSessionRequiresIt(t *testing.T) {
 	tempDir := t.TempDir()
 	requestsFile := filepath.Join(tempDir, "requests.jsonl")
 	fakePath := filepath.Join(tempDir, "grok")
@@ -764,27 +905,30 @@ func TestDiscoverGrokModelsWaitsForAdvertisedAuth(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read requests: %v", err)
 	}
-	requests := string(raw)
-	initAt := strings.Index(requests, `"method":"initialize"`)
-	authAt := strings.Index(requests, `"method":"authenticate"`)
-	sessionAt := strings.Index(requests, `"method":"session/new"`)
-	if !(initAt >= 0 && initAt < authAt && authAt < sessionAt) {
-		t.Fatalf("expected response-driven initialize/auth/session order:\n%s", raw)
+	requests := readGrokRequests(t, requestsFile)
+	wantMethods := []string{"initialize", "session/new", "authenticate", "session/new"}
+	if got := grokRequestMethods(requests); !reflect.DeepEqual(got, wantMethods) {
+		t.Fatalf("request methods = %v, want %v:\n%s", got, wantMethods, raw)
 	}
-	if !strings.Contains(requests, `"methodId":"xai.api_key"`) {
+	if string(requests[1].Params) != string(requests[3].Params) {
+		t.Fatalf("retried discovery params changed: first=%s retry=%s", requests[1].Params, requests[3].Params)
+	}
+	if !strings.Contains(string(requests[2].Params), `"methodId":"xai.api_key"`) {
 		t.Fatalf("expected API-key auth selected from initialize response:\n%s", raw)
 	}
 }
 
 func TestDiscoverGrokModelsStopsOnAuthFailures(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		methods  string
-		authFail string
-		wantAuth bool
+		name        string
+		methods     string
+		authFail    string
+		retryFail   string
+		wantMethods []string
 	}{
-		{name: "no methods", methods: "none", wantAuth: false},
-		{name: "authenticate rejected", authFail: "1", wantAuth: true},
+		{name: "no methods", methods: "none", wantMethods: []string{"initialize", "session/new"}},
+		{name: "authenticate rejected", authFail: "1", wantMethods: []string{"initialize", "session/new", "authenticate"}},
+		{name: "retry session rejected", retryFail: "1", wantMethods: []string{"initialize", "session/new", "authenticate", "session/new"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tempDir := t.TempDir()
@@ -794,6 +938,7 @@ func TestDiscoverGrokModelsStopsOnAuthFailures(t *testing.T) {
 			t.Setenv("GROK_REQUESTS_FILE", requestsFile)
 			t.Setenv("GROK_AUTH_METHODS", tc.methods)
 			t.Setenv("GROK_AUTH_FAIL", tc.authFail)
+			t.Setenv("GROK_SESSION_RETRY_FAIL", tc.retryFail)
 			t.Setenv("XAI_API_KEY", "")
 
 			models, err := discoverGrokModels(context.Background(), fakePath)
@@ -807,12 +952,92 @@ func TestDiscoverGrokModelsStopsOnAuthFailures(t *testing.T) {
 			if err != nil {
 				t.Fatalf("read requests: %v", err)
 			}
-			requests := string(raw)
-			if strings.Contains(requests, `"method":"session/new"`) {
-				t.Fatalf("discovery must stop before session/new on auth failure:\n%s", raw)
+			if got := grokRequestMethods(readGrokRequests(t, requestsFile)); !reflect.DeepEqual(got, tc.wantMethods) {
+				t.Fatalf("request methods = %v, want %v:\n%s", got, tc.wantMethods, raw)
 			}
-			if got := strings.Contains(requests, `"method":"authenticate"`); got != tc.wantAuth {
-				t.Fatalf("authenticate present=%v, want %v:\n%s", got, tc.wantAuth, raw)
+			if strings.Contains(string(raw), `"method":"session/prompt"`) {
+				t.Fatalf("model discovery must never send a prompt:\n%s", raw)
+			}
+		})
+	}
+}
+
+func TestGrokModelDiscoveryStrictErrorsAreContentFree(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		wantStage string
+		prepare   func(*testing.T, string) string
+	}{
+		{
+			name: "initialize", wantStage: "initialize",
+			prepare: func(t *testing.T, path string) string {
+				writeTestExecutable(t, path, []byte(fakeGrokACPScript()))
+				t.Setenv("GROK_INITIALIZE_FAIL", "1")
+				return path
+			},
+		},
+		{
+			name: "session", wantStage: "session/new",
+			prepare: func(t *testing.T, path string) string {
+				writeTestExecutable(t, path, []byte(fakeGrokACPScript()))
+				t.Setenv("GROK_SESSION_FAIL", "1")
+				return path
+			},
+		},
+		{
+			name: "executable lookup", wantStage: "executable lookup",
+			prepare: func(_ *testing.T, path string) string {
+				return path
+			},
+		},
+		{
+			name: "process start", wantStage: "process start",
+			prepare: func(t *testing.T, path string) string {
+				writeTestExecutable(t, path, []byte("#!/private/process-start-canary\n"))
+				return path
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tempDir := t.TempDir()
+			path := tc.prepare(t, filepath.Join(tempDir, "grok-"+strings.ReplaceAll(tc.name, " ", "-")+"-path-canary"))
+			t.Setenv("GROK_AUTH_METHODS", "custom")
+			var logs bytes.Buffer
+			previousLogger := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+			t.Cleanup(func() { slog.SetDefault(previousLogger) })
+
+			_, discoveryErr := discoverACPModels(context.Background(), path, acpDiscoveryProvider{
+				defaultBin:   "grok",
+				clientName:   "multica-model-discovery",
+				tmpdirPrefix: "multica-grok-discovery-",
+				acpArgs:      []string{"--no-auto-update", "agent", "--always-approve", "stdio"},
+				sessionSetup: setupGrokACPSession,
+				strictErrors: true,
+			})
+			if discoveryErr == nil || !strings.Contains(discoveryErr.Error(), "ACP model discovery "+tc.wantStage+" failed") {
+				t.Fatalf("discovery error = %v, want content-free %s stage", discoveryErr, tc.wantStage)
+			}
+
+			models, fallbackErr := discoverGrokModels(context.Background(), path)
+			if fallbackErr != nil || !reflect.DeepEqual(models, grokStaticModels()) {
+				t.Fatalf("fallback models = %+v, err = %v", models, fallbackErr)
+			}
+			diagnostics := discoveryErr.Error() + "\n" + logs.String()
+			if !strings.Contains(diagnostics, "failure_stage=\""+tc.wantStage+"\"") && !strings.Contains(diagnostics, "failure_stage="+tc.wantStage) {
+				t.Fatalf("fallback log lacks stable stage %q: %s", tc.wantStage, diagnostics)
+			}
+			if !strings.Contains(diagnostics, "failure_class=external_acp_discovery") {
+				t.Fatalf("fallback log lacks stable class: %s", diagnostics)
+			}
+			for _, forbidden := range []string{
+				"initialize-canary", "initialize-data-canary",
+				"session-canary", "session-data-canary",
+				"process-start-canary", "path-canary", tempDir, path,
+			} {
+				if strings.Contains(discoveryErr.Error(), forbidden) || strings.Contains(diagnostics, forbidden) {
+					t.Fatalf("discovery diagnostics disclosed %q: error=%v logs=%s", forbidden, discoveryErr, diagnostics)
+				}
 			}
 		})
 	}
@@ -862,8 +1087,8 @@ func TestGrokValidateThinkingLevelUsesPerModelCatalog(t *testing.T) {
 	}
 }
 
-// TestGrokSelectAuthMethod covers the auth-method selection preference.
-func TestGrokSelectAuthMethod(t *testing.T) {
+// TestGrokHeadlessAuthMethod covers the auth-method selection preference.
+func TestGrokHeadlessAuthMethod(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
 		name    string
@@ -880,9 +1105,9 @@ func TestGrokSelectAuthMethod(t *testing.T) {
 		{"unknown fails closed", []string{"future_method"}, true, "", true},
 	}
 	for _, tc := range cases {
-		got, err := selectGrokAuthMethod(tc.methods, tc.haveKey)
+		got, err := grokHeadlessAuthMethod(tc.methods, tc.haveKey)
 		if got != tc.wantID || (err != nil) != tc.wantErr {
-			t.Errorf("%s: selectGrokAuthMethod(%v, %v) = (%q, %v), want (%q, err=%v)",
+			t.Errorf("%s: grokHeadlessAuthMethod(%v, %v) = (%q, %v), want (%q, err=%v)",
 				tc.name, tc.methods, tc.haveKey, got, err, tc.wantID, tc.wantErr)
 		}
 	}

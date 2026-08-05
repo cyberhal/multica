@@ -213,6 +213,52 @@ func TestPrepareAnthropicSRTLaunchSnapshotSeedsClaudeFromAncestorHome(t *testing
 	}
 }
 
+func TestPrepareAnthropicSRTLaunchSnapshotSanitizesGrokCapabilityFailure(t *testing.T) {
+	if os.PathSeparator != '/' {
+		t.Skip("shell fixture requires a POSIX host")
+	}
+	t.Setenv("GROK_HOME", filepath.Join(t.TempDir(), "missing-shared-grok-home"))
+	grokPath := filepath.Join(t.TempDir(), "grok-probe-path-canary")
+	if err := os.WriteFile(grokPath, []byte(`#!/bin/sh
+if [ "$1" = "--version" ]; then
+  printf '%s\n' 'grok probe-output-canary /private/provider/probe-path'
+  exit 0
+fi
+printf '%s\n' 'Usage: grok agent stdio [OPTIONS]'
+`), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// The probe retains detailed diagnostics for its internal caller.
+	_, rawErr := agent.ProbeGrokSRTCapability(context.Background(), grokPath, "0.2.118", filepath.Join(t.TempDir(), "internal-probe-home"))
+	if rawErr == nil || !strings.Contains(rawErr.Error(), "probe-output-canary") {
+		t.Fatalf("internal probe error = %v, want raw diagnostic retained", rawErr)
+	}
+
+	resolver := &staticSRTInstallationResolver{installation: srt.Installation{Version: srt.SupportedVersion}}
+	d := &Daemon{
+		cfg:                     Config{ServerBaseURL: "http://localhost:8080", HealthPort: 19514},
+		srtInstallationResolver: resolver,
+		srtLauncherFactory: func(srt.Installation, srt.Policy) (agent.RuntimeProcessLauncher, error) {
+			return &daemonTestExternalLauncher{RuntimeProcessLauncher: agent.NewDirectRuntimeProcessLauncher()}, nil
+		},
+	}
+	_, err := d.prepareAnthropicSRTLaunchSnapshot(context.Background(), anthropicSRTLaunchInput{
+		Provider:       "grok",
+		ExecutablePath: grokPath,
+		CLIVersion:     "0.2.118",
+		Paths:          testAnthropicSRTPaths(t, "grok"),
+	})
+	if err == nil || !strings.Contains(err.Error(), "grok external SRT "+agent.GrokExternalSRTStageCapabilityProbe+" failed") {
+		t.Fatalf("snapshot error = %v, want content-free capability stage", err)
+	}
+	for _, forbidden := range []string{"probe-output-canary", "/private/provider/probe-path", "grok-probe-path-canary", grokPath} {
+		if strings.Contains(err.Error(), forbidden) {
+			t.Fatalf("snapshot error disclosed %q: %v", forbidden, err)
+		}
+	}
+}
+
 func testAnthropicSRTPaths(t *testing.T, provider string) tasksandbox.TaskPaths {
 	t.Helper()
 	return testAnthropicSRTPathsWithIssueStorage(t, provider, t.TempDir())
