@@ -3,6 +3,7 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -339,12 +340,12 @@ func TestPrepareAnthropicSRTLaunchSnapshotGrokReadinessUsesSelectedLauncher(t *t
 		t.Skip("shell fixture requires a POSIX host")
 	}
 	for _, tc := range []struct {
-		name             string
-		requireAuth      bool
-		wantAuthenticate int
+		name        string
+		requireAuth bool
+		wantMethods []string
 	}{
-		{name: "BYOK session", wantAuthenticate: 0},
-		{name: "auth-required session", requireAuth: true, wantAuthenticate: 1},
+		{name: "BYOK session", wantMethods: []string{"initialize", "session/new", "session/prompt"}},
+		{name: "auth-required session", requireAuth: true, wantMethods: []string{"initialize", "session/new", "authenticate", "session/new", "session/prompt"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("GROK_HOME", t.TempDir())
@@ -401,22 +402,26 @@ func TestPrepareAnthropicSRTLaunchSnapshotGrokReadinessUsesSelectedLauncher(t *t
 				t.Fatalf("Grok result = %+v", result)
 			}
 			methods := readDaemonACPMethods(t, requestsPath)
-			if got := countString(methods, "authenticate"); got != tc.wantAuthenticate {
-				t.Fatalf("ACP methods = %v, authenticate count = %d, want %d", methods, got, tc.wantAuthenticate)
-			}
-			if len(methods) < 3 || methods[0] != "initialize" || methods[len(methods)-1] != "session/prompt" {
-				t.Fatalf("ACP readiness order = %v", methods)
-			}
-			promptIndex := indexString(methods, "session/prompt")
-			sessionIndex := lastIndexString(methods, "session/new")
-			if sessionIndex < 0 || promptIndex <= sessionIndex {
-				t.Fatalf("prompt was not ordered after session readiness: %v", methods)
+			if strings.Join(methods, ",") != strings.Join(tc.wantMethods, ",") {
+				t.Fatalf("ACP readiness order = %v, want %v", methods, tc.wantMethods)
 			}
 			launcher.mu.Lock()
 			specs := append([]agent.RuntimeProcessSpec(nil), launcher.specs...)
 			launcher.mu.Unlock()
-			if len(specs) != 1 || specs[0].ExecutableIdentity == nil || specs[0].ExecutableIdentity.SHA256 == "" {
+			if len(specs) != 1 || specs[0].ExecutableIdentity == nil {
 				t.Fatalf("selected launcher specs = %+v, want one final executable identity", specs)
+			}
+			canonicalPath, err := filepath.EvalSymlinks(grokPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			canonicalPath, err = filepath.Abs(canonicalPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantDigest := fmt.Sprintf("%x", sha256.Sum256([]byte(daemonGrokReadinessScript)))
+			if identity := specs[0].ExecutableIdentity; identity.CanonicalPath != canonicalPath || identity.SHA256 != wantDigest {
+				t.Fatalf("selected executable identity = %+v, want path=%q sha256=%q", identity, canonicalPath, wantDigest)
 			}
 		})
 	}
@@ -488,34 +493,6 @@ func readDaemonACPMethods(t *testing.T, path string) []string {
 		}
 	}
 	return methods
-}
-
-func countString(values []string, target string) int {
-	count := 0
-	for _, value := range values {
-		if value == target {
-			count++
-		}
-	}
-	return count
-}
-
-func indexString(values []string, target string) int {
-	for index, value := range values {
-		if value == target {
-			return index
-		}
-	}
-	return -1
-}
-
-func lastIndexString(values []string, target string) int {
-	for index := len(values) - 1; index >= 0; index-- {
-		if values[index] == target {
-			return index
-		}
-	}
-	return -1
 }
 
 func testAnthropicSRTPaths(t *testing.T, provider string) tasksandbox.TaskPaths {
