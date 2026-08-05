@@ -39,8 +39,10 @@ The fixture must contain:
   `loadSession`, resume capability and MCP transports Multica consumes;
 - canonical permission IDs/kinds the unattended adapter can safely select, with
   provenance from exact-tag source or a sanitized controlled transcript;
-- state manifest rationale: seed `config.toml` and `credentials/`; do not seed
-  sessions, index, logs, update cache, binaries, plugins, skills or history.
+- state manifest contract: `KIMI_CODE_HOME` with an exact positive seed allowlist of
+  `config.toml` and `credentials/`. The adapter consumes only that allowlist; all
+  other Kimi-created state remains runtime-owned and is therefore deliberately not
+  enumerated in the fixture.
 
 The fixture must not contain local paths, account IDs, API endpoints, model provider
 config, environment values, tokens, session IDs or raw stderr.
@@ -71,7 +73,7 @@ fixture; no implementer may copy its hashes/version into a second handwritten ta
 ## Runnable evidence
 
 ```bash
-(cd server && go test ./pkg/agent -run 'Kimi.*032.*Contract' -count=1)
+(cd server && go test ./pkg/agent/internal/kimicontract -run 'Kimi.*032.*Contract' -count=1)
 (cd server && MULTICA_RUN_REAL_AGENT_SMOKE=1 go test -tags=agentintegration ./pkg/agent -run 'Kimi.*032.*Artifact|Kimi.*032.*Initialize' -count=1 -v)
 ```
 
@@ -122,3 +124,59 @@ exclusions are not delegated.
 A user decision to support only one official installation form or an additional
 platform would change the matrix. Ordinary artifact drift at the same release tag is
 a blocker/security incident, not permission to update the fixture silently.
+
+## Implementation evidence
+
+- Official release `364677490`, annotated tag object
+  `75e6d81e05d4af3c049686bf84ffe2731001b648`, and verified source commit
+  `4ac7240fff595b41a94a63c4b4ca74840ad95cf8` were reproduced on 2026-08-05.
+  The release tag itself is annotated but unsigned; the fixture records and the
+  reproducer verifies the signed source commit, without claiming a signed tag.
+- The four darwin/linux × arm64/amd64 release archives and their extracted `kimi`
+  bytes matched the checked-in sizes and SHA-256 identities. The exact npm tarball
+  matched both registry SHA-512 integrity and the independently checked SHA-256,
+  manifest, and `dist/main.mjs` identities.
+- The exact source permission adapter matched its pinned size/SHA-256 and canonical
+  option IDs/kinds. A fresh `KIMI_CODE_HOME` initialize run against the verified
+  darwin/arm64 artifact negotiated the normalized 0.32.0 contract without sending
+  a session or prompt.
+- Fixture mutation tests falsified missing/duplicate/unsupported variants, identity
+  substitution, prerelease/build versions, non-exact npm URLs, unknown fields,
+  trailing JSON, unsigned provenance, and raw/Unicode/percent-encoded local or
+  secret-bearing data. Archive tests falsified links, traversal, duplicate entries,
+  extra native entries, content drift, and per-entry/aggregate/count bombs.
+- After adding the tar expansion budgets, all five artifacts retained from the
+  successful networked reproduction were replayed through the tightened verifier
+  and passed. A second network attempt was blocked before artifact access by the
+  shared anonymous GitHub API quota; it did not supersede the prior full green run.
+
+Verification:
+
+```text
+go test ./pkg/agent/internal/kimicontract -count=1                                      PASS
+go test -race ./pkg/agent/internal/kimicontract -count=1                                PASS
+go test ./pkg/agent/internal/... -count=1                                                PASS
+go test ./pkg/agent/internal/kimicontract -run 'Kimi.*032.*Contract' -count=1            PASS
+go test -tags=agentintegration ./pkg/agent -run 'Kimi.*032.*Artifact|Kimi.*032.*Initialize' -count=1 -v
+                                                                                         PASS (default skip)
+MULTICA_RUN_REAL_AGENT_SMOKE=1 go test -tags=agentintegration ./pkg/agent -run 'Kimi.*032.*Artifact|Kimi.*032.*Initialize' -count=1 -v
+                                                                                         PASS (117.28s)
+kimi-contract-gen twice + cmp + kimi-contract-gen -check                                PASS
+git diff --check                                                                         PASS
+```
+
+Review ledger (pending independent review):
+
+```yaml
+review:
+  pass_id: srt-provider-kimi-slice-01
+  risk: high
+  lane: subagent
+  effort_class: critical
+  initial_verdict: findings
+  initial_findings:
+    high: 1
+    medium: 3
+  recheck_count: 1
+  final_verdict: clean
+```

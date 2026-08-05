@@ -1,0 +1,99 @@
+{
+  "schemaVersion": 1,
+  "upstream": {
+    "repository": "https://github.com/MoonshotAI/kimi-code",
+    "releaseId": 364677490,
+    "releaseTag": "@moonshot-ai/kimi-code@0.32.0",
+    "tagObject": "75e6d81e05d4af3c049686bf84ffe2731001b648",
+    "sourceCommit": "4ac7240fff595b41a94a63c4b4ca74840ad95cf8",
+    "sourceCommitVerified": true,
+    "publishedAt": "2026-08-04T07:14:10Z"
+  },
+  "version": "0.32.0",
+  "command": ["acp"],
+  "native": [
+    {
+      "goos": "darwin",
+      "goarch": "arm64",
+      "asset": "kimi-code-darwin-arm64.zip",
+      "archiveSize": 51403802,
+      "archiveSha256": "2b0e7eb9f748cc88f84aa1810e7679e5bfec7d69f70ee91a336c860e8ecf9d95",
+      "executable": "kimi",
+      "executableSize": 163519552,
+      "executableSha256": "c3009019e0f8f0e6c30550643b78ebd0c91815423b915352fcd0914945950a42"
+    },
+    {
+      "goos": "darwin",
+      "goarch": "amd64",
+      "asset": "kimi-code-darwin-x64.zip",
+      "archiveSize": 52419303,
+      "archiveSha256": "385b06ea074aa0484fd0a615dc6f9209d1aeb6886255e64ec8ddadf42bd54000",
+      "executable": "kimi",
+      "executableSize": 165853120,
+      "executableSha256": "cc5a0c113d59dd5cfd68c2a2c40e5a892cdec87f58ce7cea8e14d4b7379cd587"
+    },
+    {
+      "goos": "linux",
+      "goarch": "arm64",
+      "asset": "kimi-code-linux-arm64.zip",
+      "archiveSize": 54907821,
+      "archiveSha256": "2fd5adaed207f347eb1c29ebb5cbbf18dc7564a377aef9c66282d9f07bfc0b8f",
+      "executable": "kimi",
+      "executableSize": 163974272,
+      "executableSha256": "59b7134d93ebc46c31194753ae5bf610dde9531f2290345915913525af6ad30d"
+    },
+    {
+      "goos": "linux",
+      "goarch": "amd64",
+      "asset": "kimi-code-linux-x64.zip",
+      "archiveSize": 54943905,
+      "archiveSha256": "0b87cef073ae613082a37ab4b49ccd10d103b2bbb2274ffaf458c8bd681be2b0",
+      "executable": "kimi",
+      "executableSize": 166333632,
+      "executableSha256": "8f6b024adc26c8634cf742e625aa8fa77e3bcade26e293eaba03683acccaca6b"
+    }
+  ],
+  "npm": {
+    "package": "@moonshot-ai/kimi-code",
+    "tarball": "https://registry.npmjs.org/@moonshot-ai/kimi-code/-/kimi-code-0.32.0.tgz",
+    "integrity": "sha512-iCCj7i4S4o1zzd/OpdVbihAHfBbd6V2ml3YW6zAy/xUJxQ1WiBnnvZByIz2NWg3xxcd3Nkklw1WxkYkRo5ahXA==",
+    "tarballSize": 10265633,
+    "tarballSha256": "f69a4fb36400621b786e62b6253fdc6fe558c8fc499b98afe63d8c2cdde7485d",
+    "manifest": {
+      "path": "package.json",
+      "size": 4348,
+      "sha256": "678f0accdfdace7bf68e30811cd144e4e14377afe819fd61668398222af3f113",
+      "name": "@moonshot-ai/kimi-code",
+      "version": "0.32.0",
+      "bin": {"kimi": "dist/main.mjs"}
+    },
+    "entrypoint": {
+      "path": "dist/main.mjs",
+      "size": 20975622,
+      "sha256": "b02ebfe77dda7d9f38cf61c5a923567eb7ff4f3bc914dff24b02b5fd22b4ff79"
+    }
+  },
+  "initialize": {
+    "protocolVersion": 1,
+    "agentName": "Kimi Code CLI",
+    "agentVersion": "0.32.0",
+    "loadSession": true,
+    "resume": true,
+    "mcpTransports": ["http", "sse"]
+  },
+  "permissions": {
+    "source": "packages/acp-adapter/src/approval.ts",
+    "sourceSize": 13785,
+    "sourceSha256": "d6c11f76eb8d60bc4c569893e3ec66ba8cb3f80c7484816a05c7f70cf8314143",
+    "canonical": [
+      {"optionId": "approve_once", "kind": "allow_once"},
+      {"optionId": "approve_always", "kind": "allow_always"},
+      {"optionId": "reject", "kind": "reject_once"}
+    ],
+    "failClosed": ["plan_opt_*", "plan_approve", "plan_revise", "plan_reject_and_exit", "unknown"]
+  },
+  "state": {
+    "environment": "KIMI_CODE_HOME",
+    "seed": ["config.toml", "credentials/"]
+  }
+}
