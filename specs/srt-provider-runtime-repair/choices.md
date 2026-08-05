@@ -26,3 +26,29 @@ decisions section.
   admission to “make the test pass.”
 - If a Grok runtime returns a non-standard auth error instead of `-32000`, it fails
   closed. Supporting that generation requires new exact evidence and a spec update.
+
+## Audited implementation choices
+
+### Sound
+
+#### C-10 — Selected seed inputs may not cross a filesystem mount
+
+- **When:** Slice 00, integrated as `4430810be`.
+- **The choice:** Suppose a user's home is one filesystem, but `.claude` is a
+  separate mounted volume or a bind mount. The copier now refuses that selected
+  input instead of trying to decide whether the mount aliases old task state. A
+  normal `.claude` directory on the same filesystem continues to work. The unbuilt
+  alternative was to allow mount crossings and build a platform-specific proof that
+  every mounted descendant is disjoint from every destination descendant.
+- **The gap:** The spec required physical alias protection, including bind aliases,
+  but did not say whether legitimate cross-mount provider state had to remain
+  supported.
+- **The reach:** Operators who deliberately mount a provider state directory must
+  keep that provider on a non-SRT path or move the bounded seed files onto the home
+  filesystem until a separately specified cross-mount proof exists. Future state
+  seed manifests inherit this fail-closed boundary.
+- **Verdict:** **Sound.** Rejecting an ambiguous filesystem trust boundary is safer
+  than importing destination content into a privileged runtime, and SRT setup fails
+  before prompt or fallback.
+- **Confidence:** Medium; the security direction is strong, but cross-mounted
+  provider homes were not explicitly discussed with the user.

@@ -3,7 +3,7 @@ title: SRT provider runtime repair
 type: security
 date: 2026-08-05
 feature: srt-provider-runtime-repair
-status: planned
+status: implementing
 ---
 
 # SRT provider runtime repair
@@ -15,10 +15,11 @@ Kimi Code 与 Grok Build CLI 的三个已复现故障。先完整阅读本 READM
 [`choices.md`](choices.md)、当前 pickup slice 与根目录 `CLAUDE.md`，然后使用
 `implement-spec` 按 slice 推进；不要从聊天记录补设计。
 
-- **状态（2026-08-05）：** 规划完成，尚未开始实现。先执行
-  [Slice 00](slices/00-claude-manifest-scoped-seeding.md)。Slices 00、01、03
-  没有代码依赖，可以并行，但每个 pass 仍需独立提交与复审。
-- **分支 / base：** `local/multica-dev`，规划时 HEAD `701b311e4`。
+- **状态（2026-08-05）：** 实现进行中。Slices 00 与 03 已完成、独立审查并
+  集成；Slices 01 与 04 已完成初审 finding 修复，正在由原 reviewer 定向复验。
+  复验后先提交 01/04，再执行依赖的 Slice 02；最后执行 Slice 05。
+- **分支 / base / 当前：** `local/multica-dev`；规划 base `701b311e4`，spec
+  checkpoint `ccd157a01`，当前集成 commit `4430810be`。
 - **未提交状态：** `apps/web/next-env.d.ts` 是用户已有修改，与本 feature
   无关；不得改写、暂存或清理它。
 - **已锁定：** Claude 继续使用精确的 bounded seed manifest；Kimi 直接切到
@@ -36,21 +37,27 @@ Kimi Code 与 Grok Build CLI 的三个已复现故障。先完整阅读本 READM
   `0.29.2`；Grok `0.2.118` 的 custom/BYOK 配置可直接 `session/new`，但
   Multica 把 `initialize.authMethods=[grok.com]` 错当成强制登录。ACP v1 明确
   规定 `authenticate` 只在 session 返回 `auth_required` 时需要。
-- **验证状态：** 本轮只完成只读诊断、上游资料核对与 spec materialization；
-  未改生产代码、未运行实现测试。一次 Claude Opus 异构审阅因 CLI 达到 turn
-  上限未产生结果，已记录为工具不可用，不是实现 blocker。
+- **已完成：** Slice 00 为 `4430810be`，Slice 03 为 `a933e3318`。主分支已
+  重跑两者的 focused 与 race gates，均通过。Slice 00 初审的 physical-path 与
+  preflight findings、Slice 03 初审的 actionable-safe-error finding 均已由原
+  reviewer 定向复验为 clean。
+- **当前验证：** 合并前基线中 `execenv`、`daemon` 全包通过；`pkg/agent` 在
+  全包高并发下出现 Grok/Kiro timeout，四个失败测试单独重跑通过，记录为已有
+  flaky 证据。NUC 是 Linux x86_64，严格 bwrap namespace probe 通过，但登录
+  PATH 没有 SRT/Grok/Claude，现有 Kimi 是 0.31.1；Slice 05 不得把这些真实
+  provider rows 伪装成已验证。
 - **警告：** 诊断过程中本地 Kimi 配置中的一个 secret 曾出现在工具输出；
   后续实现与测试禁止复制该值，操作者应轮换该凭据。
 
 全局 TODO：
 
-- [ ] [00](slices/00-claude-manifest-scoped-seeding.md)：用 manifest-selected
+- [x] [00](slices/00-claude-manifest-scoped-seeding.md)：用 manifest-selected
   source boundary 修复 Claude 的 `$HOME -> $HOME/.multica/...` seed topology。
 - [ ] [01](slices/01-kimi-032-artifact-contract.md)：生成可复核的 Kimi 0.32.0
   native/npm 制品与 ACP contract fixture。
 - [ ] [02](slices/02-kimi-032-hard-cutover.md)：生产代码直接切到 Kimi 0.32.0，
   接受两种官方安装形态并删除 0.29.2 owner。
-- [ ] [03](slices/03-response-driven-acp-session-auth.md)：建立唯一的
+- [x] [03](slices/03-response-driven-acp-session-auth.md)：建立唯一的
   response-driven ACP session/auth state machine。
 - [ ] [04](slices/04-grok-runtime-and-discovery-cutover.md)：让 Grok task execution
   与 model discovery 共用该 state machine，并修正文档。
@@ -61,6 +68,28 @@ Kimi Code 与 Grok Build CLI 的三个已复现故障。先完整阅读本 READM
 slice，或发生 red pass、rebase、resume、context compaction、feature-area
 变更时，立即刷新整个 handoff。若实现发现一个 slice 必须同时决定两个未锁定
 变量，先在本目录 reslice，再写代码。
+
+当前 review ledger：
+
+```yaml
+reviews:
+  - pass_id: srt-provider-claude-slice-00
+    risk: high
+    lane: subagent
+    effort_class: critical
+    session_id: null
+    initial_verdict: findings
+    recheck_count: 1
+    final_verdict: clean
+  - pass_id: srt-provider-grok-slice-03
+    risk: high
+    lane: subagent
+    effort_class: critical
+    session_id: null
+    initial_verdict: findings
+    recheck_count: 1
+    final_verdict: clean
+```
 
 ## 1. Outcome
 
