@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -587,47 +586,6 @@ func (b *grokBackend) Execute(ctx context.Context, prompt string, opts ExecOptio
 	}()
 
 	return &Session{Messages: msgStream.ch, Result: resCh}, nil
-}
-
-// Grok's ACP `authenticate` method ids (from `initialize`.authMethods).
-// `xai.api_key` consumes XAI_API_KEY from the environment; `cached_token`
-// reuses the credentials written by `grok login`.
-const (
-	grokAuthMethodAPIKey      = "xai.api_key"
-	grokAuthMethodCachedToken = "cached_token"
-)
-
-// selectGrokAuthMethod chooses which advertised ACP auth method to use,
-// following xAI's documented headless flow: prefer the API key when
-// XAI_API_KEY is present in the child env and the CLI offers it, otherwise
-// fall back to the cached login token. Grok requires an explicit authenticate
-// step: an empty or unknown method list is a protocol/authentication failure,
-// not permission to continue directly to session/new.
-func selectGrokAuthMethod(methods []string, haveAPIKey bool) (string, error) {
-	offered := make(map[string]bool, len(methods))
-	for _, m := range methods {
-		if m = strings.TrimSpace(m); m != "" {
-			offered[m] = true
-		}
-	}
-	if haveAPIKey && offered[grokAuthMethodAPIKey] {
-		return grokAuthMethodAPIKey, nil
-	}
-	if offered[grokAuthMethodCachedToken] {
-		return grokAuthMethodCachedToken, nil
-	}
-	if offered[grokAuthMethodAPIKey] {
-		return "", fmt.Errorf("Grok advertised only API-key authentication, but XAI_API_KEY is not set")
-	}
-	advertised := make([]string, 0, len(offered))
-	for method := range offered {
-		advertised = append(advertised, method)
-	}
-	sort.Strings(advertised)
-	if len(advertised) == 0 {
-		return "", fmt.Errorf("Grok advertised no usable authentication methods; set XAI_API_KEY or run `grok login`")
-	}
-	return "", fmt.Errorf("Grok advertised unsupported authentication methods %q; update Multica or authenticate with XAI_API_KEY / `grok login`", advertised)
 }
 
 // waitForGrokNotificationQuiescence gives the ACP stdout reader a bounded

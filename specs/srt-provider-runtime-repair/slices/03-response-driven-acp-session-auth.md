@@ -105,3 +105,19 @@ are not delegated.
 A decision to support interactive `grok.com` authentication inside issue-driven
 turns would require a separate user-interaction design. It must not be smuggled into
 this headless helper.
+
+## Implementation evidence
+
+- Focused gate: `go test ./pkg/agent -run 'ACP.*Session.*Auth|Grok.*Auth.*Plan' -count=1` — pass.
+- Race gate: `go test -race ./pkg/agent -run 'ACP.*Session.*Auth|Grok.*Auth.*Plan' -count=1` — pass.
+- Frontend compatibility gate: `pnpm typecheck` — pass.
+- Mutation canary proves the retry restores an immutable JSON snapshot; error canaries prove RPC message/data and unknown advertised IDs do not enter the stable error or unwrap chain.
+
+## Review ledger
+
+- Risk: high.
+- Independent lane: fresh local subagent, protocol/auth boundary review.
+- Initial verdict: findings — the safe wrapper erased the actionable headless-auth reason.
+- Resolution: added a closed typed reason set for missing API-key presence versus missing API-key-or-cached-login availability; arbitrary selector and RPC content remains discarded.
+- Directed recheck count: 1.
+- Final verdict: clean.
