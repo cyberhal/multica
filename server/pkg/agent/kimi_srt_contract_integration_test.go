@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"hash"
 	"io"
 	"net/http"
@@ -37,6 +38,42 @@ func TestKimi032ArtifactURLUsesSingleEscapedTagSegment(t *testing.T) {
 	want := "https://github.com/MoonshotAI/kimi-code/releases/download/%40moonshot-ai%2Fkimi-code%400.32.0/kimi-code-darwin-arm64.zip"
 	if got := kimi032ReleaseAssetURL(fixture, "kimi-code-darwin-arm64.zip"); got != want {
 		t.Fatalf("release asset URL = %q, want %q", got, want)
+	}
+}
+
+func TestKimi032MetadataTokenIsScopedToGitHubAPI(t *testing.T) {
+	t.Setenv("GITHUB_TOKEN", "token-canary")
+	githubRequest, err := http.NewRequest(http.MethodGet, "https://api.github.com/repos/MoonshotAI/kimi-code/releases/364677490", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setKimi032MetadataHeaders(githubRequest)
+	if got := githubRequest.Header.Get("Authorization"); got != "Bearer token-canary" {
+		t.Fatalf("GitHub API authorization = %q", got)
+	}
+
+	npmRequest, err := http.NewRequest(http.MethodGet, "https://registry.npmjs.org/%40moonshot-ai%2Fkimi-code/0.32.0", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setKimi032MetadataHeaders(npmRequest)
+	if got := npmRequest.Header.Get("Authorization"); got != "" {
+		t.Fatalf("npm request received GitHub authorization: %q", got)
+	}
+
+	for _, endpoint := range []string{
+		"http://api.github.com/repos/MoonshotAI/kimi-code",
+		"https://redirect.api.github.com/repos/MoonshotAI/kimi-code",
+		"https://example.test/repos/MoonshotAI/kimi-code",
+	} {
+		redirect, err := http.NewRequest(http.MethodGet, endpoint, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		redirect.Header.Set("Authorization", "Bearer token-canary")
+		if err := checkKimi032GitHubMetadataRedirect(redirect, []*http.Request{githubRequest}); err == nil {
+			t.Fatalf("metadata redirect to %q retained authorization", endpoint)
+		}
 	}
 }
 
@@ -212,13 +249,14 @@ func getKimi032JSON(t *testing.T, client *http.Client, endpoint string, target a
 	if err != nil {
 		t.Fatal(err)
 	}
-	if request.URL.Host == "api.github.com" {
-		request.Header.Set("Accept", "application/vnd.github+json")
-	} else {
-		request.Header.Set("Accept", "application/json")
+	setKimi032MetadataHeaders(request)
+	requestClient := client
+	if request.Header.Get("Authorization") != "" {
+		scopedClient := *client
+		scopedClient.CheckRedirect = checkKimi032GitHubMetadataRedirect
+		requestClient = &scopedClient
 	}
-	request.Header.Set("User-Agent", "multica-kimi-contract-reproducer")
-	response, err := client.Do(request)
+	response, err := requestClient.Do(request)
 	if err != nil {
 		t.Fatalf("download official Kimi metadata: %v", err)
 	}
@@ -230,6 +268,28 @@ func getKimi032JSON(t *testing.T, client *http.Client, endpoint string, target a
 	if err := decoder.Decode(target); err != nil {
 		t.Fatalf("decode official Kimi metadata: %v", err)
 	}
+}
+
+func setKimi032MetadataHeaders(request *http.Request) {
+	if request.URL.Host == "api.github.com" {
+		request.Header.Set("Accept", "application/vnd.github+json")
+		if token := strings.TrimSpace(os.Getenv("GITHUB_TOKEN")); token != "" {
+			request.Header.Set("Authorization", "Bearer "+token)
+		}
+	} else {
+		request.Header.Set("Accept", "application/json")
+	}
+	request.Header.Set("User-Agent", "multica-kimi-contract-reproducer")
+}
+
+func checkKimi032GitHubMetadataRedirect(request *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("too many GitHub metadata redirects")
+	}
+	if request.URL.Scheme != "https" || request.URL.Host != "api.github.com" {
+		return errors.New("GitHub metadata redirect left the authenticated HTTPS origin")
+	}
+	return nil
 }
 
 func downloadKimi032Artifact(t *testing.T, client *http.Client, endpoint, directory, name string, expectedSize int64, expectedSHA256 string, expectedSHA512 []byte) string {
