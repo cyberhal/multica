@@ -1426,11 +1426,13 @@ func (c *cacheWarmupRaceRepoCache) Lookup(_, _ string) string {
 	return "/cache/warmed.git"
 }
 
-func (c *cacheWarmupRaceRepoCache) Sync(string, []repocache.RepoInfo) error { return nil }
+func (c *cacheWarmupRaceRepoCache) Sync(context.Context, string, []repocache.RepoInfo) error {
+	return nil
+}
 
 func (c *cacheWarmupRaceRepoCache) WithRepoLock(_ string, fn func() error) error { return fn() }
 
-func (c *cacheWarmupRaceRepoCache) CreateWorktree(repocache.WorktreeParams) (*repocache.WorktreeResult, error) {
+func (c *cacheWarmupRaceRepoCache) CreateWorktree(context.Context, repocache.WorktreeParams) (*repocache.WorktreeResult, error) {
 	return nil, nil
 }
 
@@ -3105,7 +3107,7 @@ func TestEnsureAuthorizedRepoReadyCachedRepoStillRefreshesSettings(t *testing.T)
 			Settings:     json.RawMessage(`{"github_enabled":false,"co_authored_by_enabled":true}`),
 		})
 	})
-	if err := d.repoCache.Sync("ws-1", []repocache.RepoInfo{{URL: sourceRepo}}); err != nil {
+	if err := d.repoCache.Sync(context.Background(), "ws-1", []repocache.RepoInfo{{URL: sourceRepo}}); err != nil {
 		t.Fatalf("seed repo cache: %v", err)
 	}
 	// Workspace starts with the master switch ON. The server above will return
@@ -3178,7 +3180,7 @@ func TestEnsureAuthorizedRepoReadyTrimsURL(t *testing.T) {
 			ReposVersion: "v2",
 		})
 	})
-	if err := d.repoCache.Sync("ws-1", []repocache.RepoInfo{{URL: sourceRepo}}); err != nil {
+	if err := d.repoCache.Sync(context.Background(), "ws-1", []repocache.RepoInfo{{URL: sourceRepo}}); err != nil {
 		t.Fatalf("seed repo cache: %v", err)
 	}
 	d.workspaces["ws-1"] = newWorkspaceState("ws-1", nil, "v1", nil)
@@ -3426,7 +3428,7 @@ func TestEnsureAuthorizedRepoReadyConcurrentMissRefreshesOnce(t *testing.T) {
 			t.Fatalf("ensureAuthorizedRepoReady returned error: %v", err)
 		}
 	}
-	// All 8 goroutines race on a cold miss; the per-workspace mutex
+	// All 8 goroutines race on a cold miss; the per-workspace refresh gate
 	// must serialize them so the server is only called once.
 	if got := refreshCalls.Load(); got != 1 {
 		t.Fatalf("expected exactly 1 refresh call, got %d", got)

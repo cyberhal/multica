@@ -108,12 +108,12 @@ func TestGitEnvPreservesExistingConfig(t *testing.T) {
 }
 
 func TestRunGitOutputTimesOut(t *testing.T) {
-	_, err := runGitOutputWithTimeout(0, "--version")
+	_, err := newGitRunner(context.Background()).outputWithTimeout(0, "--version")
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("runGitOutputWithTimeout error = %v, want deadline exceeded", err)
 	}
-	if !strings.Contains(err.Error(), "timed out after 0s") {
-		t.Fatalf("runGitOutputWithTimeout error = %v, want timeout context", err)
+	if !strings.Contains(err.Error(), "git command stopped") {
+		t.Fatalf("runGitOutputWithTimeout error = %v, want stopped context", err)
 	}
 }
 
@@ -255,7 +255,7 @@ func TestSyncAndLookup(t *testing.T) {
 	cache := New(cacheRoot, testLogger())
 
 	// Sync should clone the repo.
-	err := cache.Sync("ws-123", []RepoInfo{
+	err := cache.Sync(context.Background(), "ws-123", []RepoInfo{
 		{URL: sourceRepo},
 	})
 	if err != nil {
@@ -321,7 +321,7 @@ func TestSyncKeepsDistinctCachesForSegmentBoundaryColliders(t *testing.T) {
 	runGitAuthored(t, srcB, "commit", "-m", "B-content")
 
 	cache := New(t.TempDir(), testLogger())
-	if err := cache.Sync("ws-1", []RepoInfo{{URL: srcA}, {URL: srcB}}); err != nil {
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: srcA}, {URL: srcB}}); err != nil {
 		t.Fatalf("Sync failed: %v", err)
 	}
 
@@ -370,7 +370,7 @@ func gitConfigGet(t *testing.T, repoPath, key string) string {
 // there under the modern refspec.
 func cachedRepoHasFile(t *testing.T, barePath, filename string) bool {
 	t.Helper()
-	ref := getRemoteDefaultBranch(barePath)
+	ref := getRemoteDefaultBranch(newGitRunner(context.Background()), barePath)
 	if ref == "" {
 		return false
 	}
@@ -394,7 +394,7 @@ func TestSyncFetchesExisting(t *testing.T) {
 	cache := New(cacheRoot, testLogger())
 
 	// First sync: clone.
-	if err := cache.Sync("ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
 		t.Fatalf("first sync failed: %v", err)
 	}
 
@@ -403,7 +403,7 @@ func TestSyncFetchesExisting(t *testing.T) {
 	// repo's own refs/heads/*, so reading the bare HEAD would return the
 	// fossil snapshot from initial clone.
 	barePath := cache.Lookup("ws-1", sourceRepo)
-	oldHead := gitRefCommit(t, barePath, getRemoteDefaultBranch(barePath))
+	oldHead := gitRefCommit(t, barePath, getRemoteDefaultBranch(newGitRunner(context.Background()), barePath))
 
 	// Add a commit to source.
 	addEmptyCommit(t, sourceRepo, "second")
@@ -413,12 +413,12 @@ func TestSyncFetchesExisting(t *testing.T) {
 	}
 
 	// Second sync: should fetch (not re-clone).
-	if err := cache.Sync("ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
 		t.Fatalf("second sync failed: %v", err)
 	}
 
 	// Verify the cache remote-tracking ref was updated.
-	newHead := gitRefCommit(t, barePath, getRemoteDefaultBranch(barePath))
+	newHead := gitRefCommit(t, barePath, getRemoteDefaultBranch(newGitRunner(context.Background()), barePath))
 	if newHead == oldHead {
 		t.Fatal("expected cache remote-tracking head to be updated after fetch")
 	}
@@ -443,7 +443,7 @@ func TestWorktreeFromCache(t *testing.T) {
 	cacheRoot := t.TempDir()
 
 	cache := New(cacheRoot, testLogger())
-	if err := cache.Sync("ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 
@@ -477,12 +477,12 @@ func TestCreateWorktree(t *testing.T) {
 	cacheRoot := t.TempDir()
 
 	cache := New(cacheRoot, testLogger())
-	if err := cache.Sync("ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 
 	workDir := t.TempDir()
-	result, err := cache.CreateWorktree(WorktreeParams{
+	result, err := cache.CreateWorktree(context.Background(), WorktreeParams{
 		WorkspaceID: "ws-1",
 		RepoURL:     sourceRepo,
 		WorkDir:     workDir,
@@ -518,15 +518,15 @@ func TestCreateWorktreeWithIsolatedGitMetadata(t *testing.T) {
 	t.Parallel()
 	sourceRepo := createTestRepo(t)
 	cache := New(t.TempDir(), testLogger())
-	if err := cache.Sync("ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 
 	barePath := cache.Lookup("ws-1", sourceRepo)
-	baseRef := getRemoteDefaultBranch(barePath)
+	baseRef := getRemoteDefaultBranch(newGitRunner(context.Background()), barePath)
 	baseCommit := gitRefCommit(t, barePath, baseRef)
 	workDir := t.TempDir()
-	result, err := cache.CreateWorktree(WorktreeParams{
+	result, err := cache.CreateWorktree(context.Background(), WorktreeParams{
 		WorkspaceID:         "ws-1",
 		RepoURL:             sourceRepo,
 		WorkDir:             workDir,
@@ -542,14 +542,14 @@ func TestCreateWorktreeWithIsolatedGitMetadata(t *testing.T) {
 	if err != nil || !gitInfo.IsDir() {
 		t.Fatalf("isolated checkout .git must be a directory, info=%v err=%v", gitInfo, err)
 	}
-	if !isIsolatedCheckout(result.Path) {
+	if !isIsolatedCheckout(newGitRunner(context.Background()), result.Path) {
 		t.Fatal("isolated checkout marker missing")
 	}
 	if _, err := os.Stat(filepath.Join(result.Path, ".git", "objects", "info", "alternates")); !os.IsNotExist(err) {
 		t.Fatalf("isolated checkout must not depend on cache alternates, err=%v", err)
 	}
 
-	origin, err := runGitOutput("-C", result.Path, "remote", "get-url", "origin")
+	origin, err := newGitRunner(context.Background()).output("-C", result.Path, "remote", "get-url", "origin")
 	if err != nil {
 		t.Fatalf("get origin URL: %v", err)
 	}
@@ -559,10 +559,10 @@ func TestCreateWorktreeWithIsolatedGitMetadata(t *testing.T) {
 	if got := gitHead(t, result.Path); got != baseCommit {
 		t.Fatalf("checkout HEAD = %s, want %s", got, baseCommit)
 	}
-	if err := runGit("-C", result.Path, "rev-parse", "--verify", baseRef); err != nil {
+	if err := newGitRunner(context.Background()).run("-C", result.Path, "rev-parse", "--verify", baseRef); err != nil {
 		t.Fatalf("isolated checkout missing cache ref %s: %v", baseRef, err)
 	}
-	if err := runGit("-C", barePath, "show-ref", "--verify", "refs/heads/"+result.BranchName); err == nil {
+	if err := newGitRunner(context.Background()).run("-C", barePath, "show-ref", "--verify", "refs/heads/"+result.BranchName); err == nil {
 		t.Fatalf("isolated branch %s leaked into shared bare cache", result.BranchName)
 	}
 
@@ -583,12 +583,12 @@ func TestCreateWorktreeReusesIsolatedGitMetadata(t *testing.T) {
 	t.Parallel()
 	sourceRepo := createTestRepo(t)
 	cache := New(t.TempDir(), testLogger())
-	if err := cache.Sync("ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
 		t.Fatalf("initial sync failed: %v", err)
 	}
 
 	workDir := t.TempDir()
-	first, err := cache.CreateWorktree(WorktreeParams{
+	first, err := cache.CreateWorktree(context.Background(), WorktreeParams{
 		WorkspaceID:         "ws-1",
 		RepoURL:             sourceRepo,
 		WorkDir:             workDir,
@@ -606,11 +606,11 @@ func TestCreateWorktreeReusesIsolatedGitMetadata(t *testing.T) {
 
 	addEmptyCommit(t, sourceRepo, "upstream advance")
 	wantHead := gitHead(t, sourceRepo)
-	if err := cache.Sync("ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
 		t.Fatalf("refresh sync failed: %v", err)
 	}
 
-	second, err := cache.CreateWorktree(WorktreeParams{
+	second, err := cache.CreateWorktree(context.Background(), WorktreeParams{
 		WorkspaceID:         "ws-1",
 		RepoURL:             sourceRepo,
 		WorkDir:             workDir,
@@ -633,13 +633,13 @@ func TestCreateWorktreeReusesIsolatedGitMetadata(t *testing.T) {
 
 	// Reuse must not accumulate earlier tasks' agent/* branches, but it must
 	// preserve user-created branches and commits that may not exist remotely.
-	if err := runGit("-C", second.Path, "show-ref", "--verify", "refs/heads/"+first.BranchName); err == nil {
+	if err := newGitRunner(context.Background()).run("-C", second.Path, "show-ref", "--verify", "refs/heads/"+first.BranchName); err == nil {
 		t.Fatalf("stale branch %s survived reuse", first.BranchName)
 	}
 	if got := gitRefCommit(t, second.Path, "refs/heads/"+userBranch); got != userCommit {
 		t.Fatalf("preserved user branch commit = %s, want %s", got, userCommit)
 	}
-	heads, err := runGitOutput("-C", second.Path, "for-each-ref", "--format=%(refname)", "refs/heads/")
+	heads, err := newGitRunner(context.Background()).output("-C", second.Path, "for-each-ref", "--format=%(refname)", "refs/heads/")
 	if err != nil {
 		t.Fatalf("list local heads: %v", err)
 	}
@@ -653,12 +653,12 @@ func TestCreateWorktreeMigratesLinkedWorktreeToIsolatedMetadata(t *testing.T) {
 	t.Parallel()
 	sourceRepo := createTestRepo(t)
 	cache := New(t.TempDir(), testLogger())
-	if err := cache.Sync("ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 
 	workDir := t.TempDir()
-	linked, err := cache.CreateWorktree(WorktreeParams{
+	linked, err := cache.CreateWorktree(context.Background(), WorktreeParams{
 		WorkspaceID: "ws-1",
 		RepoURL:     sourceRepo,
 		WorkDir:     workDir,
@@ -672,7 +672,7 @@ func TestCreateWorktreeMigratesLinkedWorktreeToIsolatedMetadata(t *testing.T) {
 		t.Fatal("test setup did not create a linked worktree")
 	}
 
-	isolated, err := cache.CreateWorktree(WorktreeParams{
+	isolated, err := cache.CreateWorktree(context.Background(), WorktreeParams{
 		WorkspaceID:         "ws-1",
 		RepoURL:             sourceRepo,
 		WorkDir:             workDir,
@@ -686,12 +686,12 @@ func TestCreateWorktreeMigratesLinkedWorktreeToIsolatedMetadata(t *testing.T) {
 	if isolated.Path != linked.Path {
 		t.Fatalf("migrated checkout path = %q, want %q", isolated.Path, linked.Path)
 	}
-	if !isIsolatedCheckout(isolated.Path) {
+	if !isIsolatedCheckout(newGitRunner(context.Background()), isolated.Path) {
 		t.Fatal("linked worktree was not migrated to isolated metadata")
 	}
 
 	barePath := cache.Lookup("ws-1", sourceRepo)
-	out, err := runGitOutput("-C", barePath, "worktree", "list", "--porcelain")
+	out, err := newGitRunner(context.Background()).output("-C", barePath, "worktree", "list", "--porcelain")
 	if err != nil {
 		t.Fatalf("list cache worktrees: %v", err)
 	}
@@ -706,12 +706,12 @@ func TestCreateWorktreeExcludesOpenCodeSkills(t *testing.T) {
 	cacheRoot := t.TempDir()
 
 	cache := New(cacheRoot, testLogger())
-	if err := cache.Sync("ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 
 	workDir := t.TempDir()
-	result, err := cache.CreateWorktree(WorktreeParams{
+	result, err := cache.CreateWorktree(context.Background(), WorktreeParams{
 		WorkspaceID: "ws-1",
 		RepoURL:     sourceRepo,
 		WorkDir:     workDir,
@@ -744,12 +744,12 @@ func TestCreateWorktreeExcludesCodebuddySidecars(t *testing.T) {
 	cacheRoot := t.TempDir()
 
 	cache := New(cacheRoot, testLogger())
-	if err := cache.Sync("ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 
 	workDir := t.TempDir()
-	result, err := cache.CreateWorktree(WorktreeParams{
+	result, err := cache.CreateWorktree(context.Background(), WorktreeParams{
 		WorkspaceID: "ws-1",
 		RepoURL:     sourceRepo,
 		WorkDir:     workDir,
@@ -792,7 +792,7 @@ func TestCreateWorktreeNotCached(t *testing.T) {
 	cacheRoot := t.TempDir()
 	cache := New(cacheRoot, testLogger())
 
-	_, err := cache.CreateWorktree(WorktreeParams{
+	_, err := cache.CreateWorktree(context.Background(), WorktreeParams{
 		WorkspaceID: "ws-1",
 		RepoURL:     "https://github.com/org/nonexistent",
 		WorkDir:     t.TempDir(),
@@ -802,8 +802,8 @@ func TestCreateWorktreeNotCached(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for uncached repo")
 	}
-	if !strings.Contains(err.Error(), "not found in cache") {
-		t.Errorf("expected 'not found in cache' error, got: %v", err)
+	if got := CheckoutErrorKindOf(err); got != CheckoutErrorInternal {
+		t.Errorf("checkout error kind = %q, want %q: %v", got, CheckoutErrorInternal, err)
 	}
 }
 
@@ -824,11 +824,11 @@ func TestCreateWorktreeWithRequestedBranchRef(t *testing.T) {
 	}
 
 	cache := New(t.TempDir(), testLogger())
-	if err := cache.Sync("ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 
-	result, err := cache.CreateWorktree(WorktreeParams{
+	result, err := cache.CreateWorktree(context.Background(), WorktreeParams{
 		WorkspaceID: "ws-1",
 		RepoURL:     sourceRepo,
 		WorkDir:     t.TempDir(),
@@ -855,11 +855,11 @@ func TestCreateWorktreeWithRequestedCommitRef(t *testing.T) {
 	addEmptyCommit(t, sourceRepo, "second commit")
 
 	cache := New(t.TempDir(), testLogger())
-	if err := cache.Sync("ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 
-	result, err := cache.CreateWorktree(WorktreeParams{
+	result, err := cache.CreateWorktree(context.Background(), WorktreeParams{
 		WorkspaceID: "ws-1",
 		RepoURL:     sourceRepo,
 		WorkDir:     t.TempDir(),
@@ -887,11 +887,11 @@ func TestCreateWorktreeWithRequestedTagRef(t *testing.T) {
 	addEmptyCommit(t, sourceRepo, "post-tag commit")
 
 	cache := New(t.TempDir(), testLogger())
-	if err := cache.Sync("ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 
-	result, err := cache.CreateWorktree(WorktreeParams{
+	result, err := cache.CreateWorktree(context.Background(), WorktreeParams{
 		WorkspaceID: "ws-1",
 		RepoURL:     sourceRepo,
 		WorkDir:     t.TempDir(),
@@ -912,11 +912,11 @@ func TestCreateWorktreeWithUnknownRequestedRef(t *testing.T) {
 	t.Parallel()
 	sourceRepo := createTestRepo(t)
 	cache := New(t.TempDir(), testLogger())
-	if err := cache.Sync("ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 
-	_, err := cache.CreateWorktree(WorktreeParams{
+	_, err := cache.CreateWorktree(context.Background(), WorktreeParams{
 		WorkspaceID: "ws-1",
 		RepoURL:     sourceRepo,
 		WorkDir:     t.TempDir(),
@@ -927,8 +927,8 @@ func TestCreateWorktreeWithUnknownRequestedRef(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected unknown ref error")
 	}
-	if !strings.Contains(err.Error(), "cannot resolve requested ref") {
-		t.Fatalf("expected requested ref error, got: %v", err)
+	if got := CheckoutErrorKindOf(err); got != CheckoutErrorRefNotFound {
+		t.Fatalf("checkout error kind = %q, want %q: %v", got, CheckoutErrorRefNotFound, err)
 	}
 }
 
@@ -998,13 +998,13 @@ func TestCreateWorktreeFetchesDespiteAgentBranchOnRemote(t *testing.T) {
 
 	cacheRoot := t.TempDir()
 	cache := New(cacheRoot, testLogger())
-	if err := cache.Sync("ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 
 	// First worktree creates refs/heads/agent/... inside the bare cache.
 	workDir1 := t.TempDir()
-	result1, err := cache.CreateWorktree(WorktreeParams{
+	result1, err := cache.CreateWorktree(context.Background(), WorktreeParams{
 		WorkspaceID: "ws-1",
 		RepoURL:     sourceRepo,
 		WorkDir:     workDir1,
@@ -1037,7 +1037,7 @@ func TestCreateWorktreeFetchesDespiteAgentBranchOnRemote(t *testing.T) {
 	// and the worktree would be based on the stale snapshot. Under the modern
 	// refspec this succeeds and the new worktree sees sourceHead.
 	workDir2 := t.TempDir()
-	result2, err := cache.CreateWorktree(WorktreeParams{
+	result2, err := cache.CreateWorktree(context.Background(), WorktreeParams{
 		WorkspaceID: "ws-1",
 		RepoURL:     sourceRepo,
 		WorkDir:     workDir2,
@@ -1078,14 +1078,14 @@ func TestEnsureRemoteTrackingLayoutMigratesLegacyCache(t *testing.T) {
 	sourceRepo := createTestRepo(t)
 	cacheRoot := t.TempDir()
 	cache := New(cacheRoot, testLogger())
-	if err := cache.Sync("ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 	barePath := cache.Lookup("ws-1", sourceRepo)
 
 	// Reset to the legacy mirror refspec to simulate a cache created by an
 	// older version of the daemon.
-	if err := setFetchRefspec(barePath, "+refs/heads/*:refs/heads/*"); err != nil {
+	if err := setFetchRefspec(newGitRunner(context.Background()), barePath, "+refs/heads/*:refs/heads/*"); err != nil {
 		t.Fatalf("set legacy refspec: %v", err)
 	}
 	// Wipe any refs/remotes/origin/* that may have been populated by the initial clone.
@@ -1095,17 +1095,17 @@ func TestEnsureRemoteTrackingLayoutMigratesLegacyCache(t *testing.T) {
 	}
 
 	// Sanity check: we've successfully forced the cache into legacy state.
-	if cur, _ := readFetchRefspec(barePath); cur != "+refs/heads/*:refs/heads/*" {
+	if cur, _ := readFetchRefspec(newGitRunner(context.Background()), barePath); cur != "+refs/heads/*:refs/heads/*" {
 		t.Fatalf("precondition failed: refspec is %q, want legacy mirror", cur)
 	}
 
 	// ensureRemoteTrackingLayout should migrate: rewrite refspec, backfill
 	// refs/remotes/origin/*, and set origin HEAD.
-	if err := ensureRemoteTrackingLayout(barePath); err != nil {
+	if err := ensureRemoteTrackingLayout(newGitRunner(context.Background()), barePath); err != nil {
 		t.Fatalf("ensureRemoteTrackingLayout failed: %v", err)
 	}
 
-	cur, err := readFetchRefspec(barePath)
+	cur, err := readFetchRefspec(newGitRunner(context.Background()), barePath)
 	if err != nil {
 		t.Fatalf("read refspec after migration: %v", err)
 	}
@@ -1114,7 +1114,7 @@ func TestEnsureRemoteTrackingLayoutMigratesLegacyCache(t *testing.T) {
 	}
 
 	// getRemoteDefaultBranch should now return a refs/remotes/origin/<branch>.
-	ref := getRemoteDefaultBranch(barePath)
+	ref := getRemoteDefaultBranch(newGitRunner(context.Background()), barePath)
 	if !strings.HasPrefix(ref, "refs/remotes/origin/") {
 		t.Errorf("getRemoteDefaultBranch = %q, want refs/remotes/origin/*", ref)
 	}
@@ -1131,7 +1131,7 @@ func TestCreateWorktreePathCollisionDoesNotLeakBranch(t *testing.T) {
 	sourceRepo := createTestRepo(t)
 	cacheRoot := t.TempDir()
 	cache := New(cacheRoot, testLogger())
-	if err := cache.Sync("ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 	barePath := cache.Lookup("ws-1", sourceRepo)
@@ -1147,7 +1147,7 @@ func TestCreateWorktreePathCollisionDoesNotLeakBranch(t *testing.T) {
 		t.Fatalf("write stray file: %v", err)
 	}
 
-	_, err := cache.CreateWorktree(WorktreeParams{
+	_, err := cache.CreateWorktree(context.Background(), WorktreeParams{
 		WorkspaceID: "ws-1",
 		RepoURL:     sourceRepo,
 		WorkDir:     workDir,
@@ -1178,7 +1178,7 @@ func TestGetRemoteDefaultBranchScansForCustomDefault(t *testing.T) {
 	sourceRepo := createTestRepo(t)
 	cacheRoot := t.TempDir()
 	cache := New(cacheRoot, testLogger())
-	if err := cache.Sync("ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 	barePath := cache.Lookup("ws-1", sourceRepo)
@@ -1186,7 +1186,7 @@ func TestGetRemoteDefaultBranchScansForCustomDefault(t *testing.T) {
 	// Resolve the existing default branch's commit so we can repoint a
 	// custom-named ref at it, then wipe the standard refs to force the
 	// fallback path.
-	existing := getRemoteDefaultBranch(barePath)
+	existing := getRemoteDefaultBranch(newGitRunner(context.Background()), barePath)
 	if existing == "" {
 		t.Fatalf("precondition: cache should have a default branch right after sync")
 	}
@@ -1201,7 +1201,7 @@ func TestGetRemoteDefaultBranchScansForCustomDefault(t *testing.T) {
 	_ = exec.Command("git", "-C", barePath, "update-ref", "-d", "refs/remotes/origin/main").Run()
 	_ = exec.Command("git", "-C", barePath, "update-ref", "-d", "refs/remotes/origin/master").Run()
 
-	got := getRemoteDefaultBranch(barePath)
+	got := getRemoteDefaultBranch(newGitRunner(context.Background()), barePath)
 	if got != "refs/remotes/origin/develop" {
 		t.Fatalf("getRemoteDefaultBranch = %q, want refs/remotes/origin/develop", got)
 	}
@@ -1220,7 +1220,7 @@ func TestGetRemoteDefaultBranchFallsBackToBareHead(t *testing.T) {
 	sourceRepo := createTestRepo(t)
 	cacheRoot := t.TempDir()
 	cache := New(cacheRoot, testLogger())
-	if err := cache.Sync("ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 	barePath := cache.Lookup("ws-1", sourceRepo)
@@ -1238,7 +1238,7 @@ func TestGetRemoteDefaultBranchFallsBackToBareHead(t *testing.T) {
 		t.Fatalf("precondition failed: refs/remotes/origin/* should be empty, got %s", out)
 	}
 
-	got := getRemoteDefaultBranch(barePath)
+	got := getRemoteDefaultBranch(newGitRunner(context.Background()), barePath)
 	if !strings.HasPrefix(got, "refs/heads/") {
 		t.Fatalf("getRemoteDefaultBranch = %q, want refs/heads/* fallback", got)
 	}
@@ -1264,14 +1264,14 @@ func TestGitFetchRefreshesOriginHeadAfterDefaultChange(t *testing.T) {
 
 	cacheRoot := t.TempDir()
 	cache := New(cacheRoot, testLogger())
-	if err := cache.Sync("ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 	barePath := cache.Lookup("ws-1", sourceRepo)
 
 	// Precondition: cache is already modern and origin/HEAD points at the
 	// source's initial default branch.
-	if got := getRemoteDefaultBranch(barePath); got != "refs/remotes/origin/"+initialBranch {
+	if got := getRemoteDefaultBranch(newGitRunner(context.Background()), barePath); got != "refs/remotes/origin/"+initialBranch {
 		t.Fatalf("precondition: getRemoteDefaultBranch = %q, want refs/remotes/origin/%s", got, initialBranch)
 	}
 
@@ -1284,7 +1284,7 @@ func TestGitFetchRefreshesOriginHeadAfterDefaultChange(t *testing.T) {
 
 	// Fetch via the cache's code path. Without the set-head call, origin/HEAD
 	// would still point at the old default here.
-	if err := gitFetch(barePath); err != nil {
+	if err := gitFetch(newGitRunner(context.Background()), barePath); err != nil {
 		t.Fatalf("gitFetch failed: %v", err)
 	}
 
@@ -1300,7 +1300,7 @@ func TestGitFetchRefreshesOriginHeadAfterDefaultChange(t *testing.T) {
 	// And getRemoteDefaultBranch must resolve through step 1 (verified
 	// origin/HEAD) to the new default — not through step 2 where origin/main
 	// or origin/master could accidentally match the old branch.
-	if got := getRemoteDefaultBranch(barePath); got != "refs/remotes/origin/new-default" {
+	if got := getRemoteDefaultBranch(newGitRunner(context.Background()), barePath); got != "refs/remotes/origin/new-default" {
 		t.Fatalf("getRemoteDefaultBranch after fetch = %q, want refs/remotes/origin/new-default", got)
 	}
 }
@@ -1316,12 +1316,12 @@ func TestGetRemoteDefaultBranchUsesBareHeadHintForCustomDefault(t *testing.T) {
 	sourceRepo := createTestRepo(t)
 	cacheRoot := t.TempDir()
 	cache := New(cacheRoot, testLogger())
-	if err := cache.Sync("ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 	barePath := cache.Lookup("ws-1", sourceRepo)
 
-	existing := getRemoteDefaultBranch(barePath)
+	existing := getRemoteDefaultBranch(newGitRunner(context.Background()), barePath)
 	if existing == "" {
 		t.Fatalf("precondition: cache should have a default branch right after sync")
 	}
@@ -1346,7 +1346,7 @@ func TestGetRemoteDefaultBranchUsesBareHeadHintForCustomDefault(t *testing.T) {
 	_ = exec.Command("git", "-C", barePath, "update-ref", "-d", "refs/remotes/origin/main").Run()
 	_ = exec.Command("git", "-C", barePath, "update-ref", "-d", "refs/remotes/origin/master").Run()
 
-	got := getRemoteDefaultBranch(barePath)
+	got := getRemoteDefaultBranch(newGitRunner(context.Background()), barePath)
 	if got != "refs/remotes/origin/trunk" {
 		t.Fatalf("getRemoteDefaultBranch = %q, want refs/remotes/origin/trunk (via bare-HEAD hint)", got)
 	}
@@ -1361,12 +1361,12 @@ func TestCreateWorktreeInstallsCoAuthoredByHook(t *testing.T) {
 	cacheRoot := t.TempDir()
 
 	cache := New(cacheRoot, testLogger())
-	if err := cache.Sync("ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 
 	workDir := t.TempDir()
-	result, err := cache.CreateWorktree(WorktreeParams{
+	result, err := cache.CreateWorktree(context.Background(), WorktreeParams{
 		WorkspaceID:         "ws-1",
 		RepoURL:             sourceRepo,
 		WorkDir:             workDir,
@@ -1405,12 +1405,12 @@ func TestCoAuthoredByHookIdempotent(t *testing.T) {
 	cacheRoot := t.TempDir()
 
 	cache := New(cacheRoot, testLogger())
-	if err := cache.Sync("ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 
 	workDir := t.TempDir()
-	result, err := cache.CreateWorktree(WorktreeParams{
+	result, err := cache.CreateWorktree(context.Background(), WorktreeParams{
 		WorkspaceID:         "ws-1",
 		RepoURL:             sourceRepo,
 		WorkDir:             workDir,
@@ -1455,14 +1455,14 @@ func TestCreateWorktreeRemovesCoAuthoredByHookWhenDisabled(t *testing.T) {
 	cacheRoot := t.TempDir()
 
 	cache := New(cacheRoot, testLogger())
-	if err := cache.Sync("ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 
 	// First worktree: setting enabled → hook installed in the bare cache's
 	// shared hooks dir.
 	workDir1 := t.TempDir()
-	if _, err := cache.CreateWorktree(WorktreeParams{
+	if _, err := cache.CreateWorktree(context.Background(), WorktreeParams{
 		WorkspaceID:         "ws-1",
 		RepoURL:             sourceRepo,
 		WorkDir:             workDir1,
@@ -1483,7 +1483,7 @@ func TestCreateWorktreeRemovesCoAuthoredByHookWhenDisabled(t *testing.T) {
 	// be removed and a commit in the new worktree must NOT carry the
 	// trailer.
 	workDir2 := t.TempDir()
-	result, err := cache.CreateWorktree(WorktreeParams{
+	result, err := cache.CreateWorktree(context.Background(), WorktreeParams{
 		WorkspaceID:         "ws-1",
 		RepoURL:             sourceRepo,
 		WorkDir:             workDir2,
@@ -1528,7 +1528,7 @@ func TestCreateWorktreeRemovesLegacyCoAuthoredByHook(t *testing.T) {
 	cacheRoot := t.TempDir()
 
 	cache := New(cacheRoot, testLogger())
-	if err := cache.Sync("ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 
@@ -1570,7 +1570,7 @@ git interpret-trailers --in-place --trailer "$TRAILER" "$COMMIT_MSG_FILE"
 	}
 
 	workDir := t.TempDir()
-	result, err := cache.CreateWorktree(WorktreeParams{
+	result, err := cache.CreateWorktree(context.Background(), WorktreeParams{
 		WorkspaceID:         "ws-1",
 		RepoURL:             sourceRepo,
 		WorkDir:             workDir,
@@ -1611,7 +1611,7 @@ func TestRemoveCoAuthoredByHookPreservesUserHook(t *testing.T) {
 	cacheRoot := t.TempDir()
 
 	cache := New(cacheRoot, testLogger())
-	if err := cache.Sync("ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 
@@ -1627,7 +1627,7 @@ func TestRemoveCoAuthoredByHookPreservesUserHook(t *testing.T) {
 	}
 
 	workDir := t.TempDir()
-	if _, err := cache.CreateWorktree(WorktreeParams{
+	if _, err := cache.CreateWorktree(context.Background(), WorktreeParams{
 		WorkspaceID:         "ws-1",
 		RepoURL:             sourceRepo,
 		WorkDir:             workDir,
@@ -1658,12 +1658,12 @@ func TestGetRemoteDefaultBranchAmbiguousOriginReturnsEmpty(t *testing.T) {
 	sourceRepo := createTestRepo(t)
 	cacheRoot := t.TempDir()
 	cache := New(cacheRoot, testLogger())
-	if err := cache.Sync("ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 	barePath := cache.Lookup("ws-1", sourceRepo)
 
-	existing := getRemoteDefaultBranch(barePath)
+	existing := getRemoteDefaultBranch(newGitRunner(context.Background()), barePath)
 	if existing == "" {
 		t.Fatalf("precondition: cache should have a default branch right after sync")
 	}
@@ -1681,12 +1681,12 @@ func TestGetRemoteDefaultBranchAmbiguousOriginReturnsEmpty(t *testing.T) {
 	_ = exec.Command("git", "-C", barePath, "symbolic-ref", "-d", "refs/remotes/origin/HEAD").Run()
 	_ = exec.Command("git", "-C", barePath, "update-ref", "-d", "refs/remotes/origin/main").Run()
 	_ = exec.Command("git", "-C", barePath, "update-ref", "-d", "refs/remotes/origin/master").Run()
-	if bareRef := bareHeadBranch(barePath); bareRef != "" {
+	if bareRef := bareHeadBranch(newGitRunner(context.Background()), barePath); bareRef != "" {
 		sameName := strings.TrimPrefix(bareRef, "refs/heads/")
 		_ = exec.Command("git", "-C", barePath, "update-ref", "-d", "refs/remotes/origin/"+sameName).Run()
 	}
 
-	got := getRemoteDefaultBranch(barePath)
+	got := getRemoteDefaultBranch(newGitRunner(context.Background()), barePath)
 	if got != "" {
 		t.Fatalf("getRemoteDefaultBranch = %q, want \"\" (ambiguous origin/* must not guess)", got)
 	}

@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -271,6 +273,208 @@ func TestRepoCheckoutExplicitRefOverridesProjectDefault(t *testing.T) {
 	}
 }
 
+func TestRepoCheckoutMapsClassifiedErrorsWithoutLeakingDiagnostics(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		err     error
+		status  int
+		message string
+	}{
+		{"invalid", &repocache.CheckoutError{Kind: repocache.CheckoutErrorInvalidRef}, http.StatusBadRequest, "invalid checkout ref\n"},
+		{"missing", &repocache.CheckoutError{Kind: repocache.CheckoutErrorRefNotFound}, http.StatusNotFound, "requested ref was not found\n"},
+		{"remote", &repocache.CheckoutError{Kind: repocache.CheckoutErrorRemote}, http.StatusBadGateway, "could not fetch requested ref\n"},
+		{"canceled", &repocache.CheckoutError{Kind: repocache.CheckoutErrorCanceled}, http.StatusRequestTimeout, "repo checkout canceled\n"},
+		{"internal", errors.New("secret remote output at /cache/private/repo.git"), http.StatusInternalServerError, "repo checkout failed\n"},
+	}
+	for _, test := range tests {
+		test := test
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			const workspaceID = "ws-checkout"
+			const repoURL = "https://github.com/org/repo.git"
+			cache := &recordingRepoCache{lookupPath: "/cache/org/repo.git", createErr: test.err}
+			d := newRepoCheckoutTestDaemon(t, workspaceID, repoURL, cache)
+			token := registerRepoCheckoutTestCapability(t, d, workspaceID, repoURL, "", false)
+
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/repo/checkout", strings.NewReader(`{"url":"`+repoURL+`"}`))
+			req.Header.Set("Authorization", "Bearer "+token)
+			d.repoCheckoutHandler().ServeHTTP(rec, req)
+
+			if rec.Code != test.status || rec.Body.String() != test.message {
+				t.Fatalf("response = %d %q, want %d %q", rec.Code, rec.Body.String(), test.status, test.message)
+			}
+			if strings.Contains(rec.Body.String(), "/cache/") || strings.Contains(rec.Body.String(), "secret") {
+				t.Fatalf("response leaked internal diagnostics: %q", rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestRepoCheckoutRejectsInvalidRefBeforeColdCacheReadiness(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		defaultRef string
+		bodyRef    string
+	}{
+		{"explicit", "", `,"ref":"deadbeef"`},
+		{"project default", "deadbeef", ""},
+	}
+	for _, test := range tests {
+		test := test
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			const workspaceID = "ws-cold-invalid"
+			const repoURL = "https://github.com/org/repo.git"
+			var refreshCalls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				refreshCalls.Add(1)
+			}))
+			t.Cleanup(srv.Close)
+			cache := &guardRepoCache{}
+			d := &Daemon{
+				cfg: Config{CLIVersion: "v1.0.0"}, client: NewClient(srv.URL), repoCache: cache,
+				workspaces: map[string]*workspaceState{workspaceID: newWorkspaceState(workspaceID, nil, "", nil)},
+				logger:     slog.Default(),
+			}
+			token := registerRepoCheckoutTestCapability(t, d, workspaceID, repoURL, test.defaultRef, false)
+			rec := httptest.NewRecorder()
+			body := `{"url":"` + repoURL + `"` + test.bodyRef + `}`
+			req := httptest.NewRequest(http.MethodPost, "/repo/checkout", strings.NewReader(body))
+			req.Header.Set("Authorization", "Bearer "+token)
+			d.repoCheckoutHandler().ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusBadRequest || rec.Body.String() != "invalid checkout ref\n" {
+				t.Fatalf("response = %d %q, want invalid-ref 400", rec.Code, rec.Body.String())
+			}
+			if refreshCalls.Load() != 0 || cache.lookupCalls.Load() != 0 || cache.syncCalls.Load() != 0 || cache.createCalls.Load() != 0 {
+				t.Fatalf("invalid ref reached readiness: refresh=%d lookup=%d sync=%d create=%d",
+					refreshCalls.Load(), cache.lookupCalls.Load(), cache.syncCalls.Load(), cache.createCalls.Load())
+			}
+		})
+	}
+}
+
+func TestRepoCheckoutTaskRevocationCancelsRefreshGateWait(t *testing.T) {
+	t.Parallel()
+
+	const workspaceID = "ws-checkout"
+	const repoURL = "https://github.com/org/repo.git"
+	cache := &signalingRepoCache{
+		recordingRepoCache: recordingRepoCache{lookupPath: "/cache/repo.git"},
+		lookupSeen:         make(chan struct{}),
+	}
+	d := newRepoCheckoutTestDaemon(t, workspaceID, repoURL, cache)
+	ws := d.workspaces[workspaceID]
+	unlockRefresh, err := ws.lockRepoRefresh(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlocked := false
+	defer func() {
+		if !unlocked {
+			unlockRefresh()
+		}
+	}()
+
+	token, revoke, err := d.repoCheckoutCapabilities.register(
+		context.Background(), workspaceID, "task-gate", t.TempDir(), "agent", false,
+		[]RepoData{{URL: repoURL}},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/repo/checkout", strings.NewReader(`{"url":"`+repoURL+`"}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	handlerDone := make(chan struct{})
+	go func() {
+		d.repoCheckoutHandler().ServeHTTP(rec, req)
+		close(handlerDone)
+	}()
+	select {
+	case <-cache.lookupSeen:
+	case <-time.After(time.Second):
+		t.Fatal("checkout did not reach readiness gate")
+	}
+
+	revokeDone := make(chan struct{})
+	go func() {
+		revoke()
+		close(revokeDone)
+	}()
+	select {
+	case <-handlerDone:
+	case <-time.After(time.Second):
+		unlockRefresh()
+		unlocked = true
+		t.Fatal("task revocation did not cancel refresh-gate wait")
+	}
+	select {
+	case <-revokeDone:
+	case <-time.After(time.Second):
+		unlockRefresh()
+		unlocked = true
+		t.Fatal("revocation remained blocked on checkout lease")
+	}
+	if rec.Code != http.StatusRequestTimeout || rec.Body.String() != "repo checkout canceled\n" {
+		t.Fatalf("response = %d %q, want cancellation", rec.Code, rec.Body.String())
+	}
+}
+
+func TestRepoCheckoutTaskRevocationCancelsBackendContext(t *testing.T) {
+	t.Parallel()
+
+	const workspaceID = "ws-checkout"
+	const repoURL = "https://github.com/org/repo.git"
+	cache := &cancelAwareRepoCache{started: make(chan struct{})}
+	d := newRepoCheckoutTestDaemon(t, workspaceID, repoURL, cache)
+	token, revoke, err := d.repoCheckoutCapabilities.register(
+		context.Background(), workspaceID, "task-1", t.TempDir(), "agent", false,
+		[]RepoData{{URL: repoURL}},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/repo/checkout", strings.NewReader(`{"url":"`+repoURL+`"}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	handlerDone := make(chan struct{})
+	go func() {
+		d.repoCheckoutHandler().ServeHTTP(rec, req)
+		close(handlerDone)
+	}()
+	select {
+	case <-cache.started:
+	case <-time.After(time.Second):
+		t.Fatal("checkout backend did not start")
+	}
+
+	revokeDone := make(chan struct{})
+	go func() {
+		revoke()
+		close(revokeDone)
+	}()
+	select {
+	case <-handlerDone:
+	case <-time.After(time.Second):
+		t.Fatal("handler did not return after task revocation")
+	}
+	select {
+	case <-revokeDone:
+	case <-time.After(time.Second):
+		t.Fatal("revocation did not observe checkout release")
+	}
+	if rec.Code != http.StatusRequestTimeout || rec.Body.String() != "repo checkout canceled\n" {
+		t.Fatalf("response = %d %q, want cancellation", rec.Code, rec.Body.String())
+	}
+}
+
 func TestRepoCheckoutUsesDaemonOwnedScope(t *testing.T) {
 	t.Parallel()
 
@@ -448,7 +652,7 @@ func registerRepoCheckoutTestCapability(t *testing.T, d *Daemon, workspaceID, re
 	return token
 }
 
-func newRepoCheckoutTestDaemon(t *testing.T, workspaceID, repoURL string, cache *recordingRepoCache) *Daemon {
+func newRepoCheckoutTestDaemon(t *testing.T, workspaceID, repoURL string, cache repoCacheBackend) *Daemon {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || r.URL.Path != "/api/daemon/workspaces/"+workspaceID+"/repos" {
@@ -498,7 +702,7 @@ func (c *blockingLookupRepoCache) Lookup(_, _ string) string {
 	return c.path
 }
 
-func (c *blockingLookupRepoCache) Sync(string, []repocache.RepoInfo) error {
+func (c *blockingLookupRepoCache) Sync(context.Context, string, []repocache.RepoInfo) error {
 	return nil
 }
 
@@ -506,12 +710,13 @@ func (c *blockingLookupRepoCache) WithRepoLock(_ string, fn func() error) error 
 	return fn()
 }
 
-func (c *blockingLookupRepoCache) CreateWorktree(repocache.WorktreeParams) (*repocache.WorktreeResult, error) {
+func (c *blockingLookupRepoCache) CreateWorktree(context.Context, repocache.WorktreeParams) (*repocache.WorktreeResult, error) {
 	return nil, nil
 }
 
 type recordingRepoCache struct {
 	lookupPath string
+	createErr  error
 	mu         sync.Mutex
 	params     []repocache.WorktreeParams
 }
@@ -520,7 +725,7 @@ func (c *recordingRepoCache) Lookup(_, _ string) string {
 	return c.lookupPath
 }
 
-func (c *recordingRepoCache) Sync(string, []repocache.RepoInfo) error {
+func (c *recordingRepoCache) Sync(context.Context, string, []repocache.RepoInfo) error {
 	return nil
 }
 
@@ -528,10 +733,13 @@ func (c *recordingRepoCache) WithRepoLock(_ string, fn func() error) error {
 	return fn()
 }
 
-func (c *recordingRepoCache) CreateWorktree(params repocache.WorktreeParams) (*repocache.WorktreeResult, error) {
+func (c *recordingRepoCache) CreateWorktree(_ context.Context, params repocache.WorktreeParams) (*repocache.WorktreeResult, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.params = append(c.params, params)
+	if c.createErr != nil {
+		return nil, c.createErr
+	}
 	return &repocache.WorktreeResult{Path: params.WorkDir, BranchName: "agent/test"}, nil
 }
 
@@ -542,6 +750,58 @@ func (c *recordingRepoCache) lastCreateParams() repocache.WorktreeParams {
 		return repocache.WorktreeParams{}
 	}
 	return c.params[len(c.params)-1]
+}
+
+type cancelAwareRepoCache struct {
+	started chan struct{}
+}
+
+type guardRepoCache struct {
+	lookupCalls atomic.Int32
+	syncCalls   atomic.Int32
+	createCalls atomic.Int32
+}
+
+func (c *guardRepoCache) Lookup(_, _ string) string {
+	c.lookupCalls.Add(1)
+	return ""
+}
+
+func (c *guardRepoCache) Sync(context.Context, string, []repocache.RepoInfo) error {
+	c.syncCalls.Add(1)
+	return nil
+}
+
+func (c *guardRepoCache) WithRepoLock(_ string, fn func() error) error { return fn() }
+
+func (c *guardRepoCache) CreateWorktree(context.Context, repocache.WorktreeParams) (*repocache.WorktreeResult, error) {
+	c.createCalls.Add(1)
+	return nil, nil
+}
+
+type signalingRepoCache struct {
+	recordingRepoCache
+	lookupSeen chan struct{}
+	lookupOnce sync.Once
+}
+
+func (c *signalingRepoCache) Lookup(workspaceID, url string) string {
+	c.lookupOnce.Do(func() { close(c.lookupSeen) })
+	return c.recordingRepoCache.Lookup(workspaceID, url)
+}
+
+func (c *cancelAwareRepoCache) Lookup(_, _ string) string { return "/cache/repo.git" }
+
+func (c *cancelAwareRepoCache) Sync(context.Context, string, []repocache.RepoInfo) error {
+	return nil
+}
+
+func (c *cancelAwareRepoCache) WithRepoLock(_ string, fn func() error) error { return fn() }
+
+func (c *cancelAwareRepoCache) CreateWorktree(ctx context.Context, _ repocache.WorktreeParams) (*repocache.WorktreeResult, error) {
+	close(c.started)
+	<-ctx.Done()
+	return nil, &repocache.CheckoutError{Kind: repocache.CheckoutErrorCanceled}
 }
 
 func (c *blockingLookupRepoCache) waitForLookup(t *testing.T) {

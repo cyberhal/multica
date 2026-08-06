@@ -1,6 +1,7 @@
 package repocache
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -56,13 +57,13 @@ func seedBloblessCache(t *testing.T, cache *Cache, workspaceID, sourceRepo strin
 	if err := os.MkdirAll(filepath.Dir(barePath), 0o755); err != nil {
 		t.Fatalf("create workspace cache dir: %v", err)
 	}
-	if out, err := runGitCombinedOutput("clone", "--bare", "--filter=blob:none", sourceRepo, barePath); err != nil {
+	if out, err := newGitRunner(context.Background()).combinedOutput("clone", "--bare", "--filter=blob:none", sourceRepo, barePath); err != nil {
 		t.Fatalf("seed blobless cache: %s: %v", out, err)
 	}
-	if err := ensureRemoteTrackingLayout(barePath); err != nil {
+	if err := ensureRemoteTrackingLayout(newGitRunner(context.Background()), barePath); err != nil {
 		t.Fatalf("ensure refspec: %v", err)
 	}
-	if !isPartialClone(barePath) {
+	if !isPartialClone(newGitRunner(context.Background()), barePath) {
 		t.Fatal("seeded cache is not a partial clone; the filter was ignored")
 	}
 	return barePath
@@ -73,7 +74,7 @@ func seedBloblessCache(t *testing.T, cache *Cache, workspaceID, sourceRepo strin
 // how a silently-broken partial checkout shows up.
 func assertCheckoutIsComplete(t *testing.T, checkoutPath string) {
 	t.Helper()
-	out, err := runGitOutput("-C", checkoutPath, "status", "--porcelain")
+	out, err := newGitRunner(context.Background()).output("-C", checkoutPath, "status", "--porcelain")
 	if err != nil {
 		t.Fatalf("git status: %v", err)
 	}
@@ -103,7 +104,7 @@ func TestCreateIsolatedCheckoutFromPartialCacheHasFileContents(t *testing.T) {
 	cache := New(t.TempDir(), testLogger())
 	seedBloblessCache(t, cache, "ws-1", sourceRepo)
 
-	result, err := cache.CreateWorktree(WorktreeParams{
+	result, err := cache.CreateWorktree(context.Background(), WorktreeParams{
 		WorkspaceID:         "ws-1",
 		RepoURL:             sourceRepo,
 		WorkDir:             t.TempDir(),
@@ -119,14 +120,14 @@ func TestCreateIsolatedCheckoutFromPartialCacheHasFileContents(t *testing.T) {
 	// The checkout must keep resolving blobs on its own once the cache is out
 	// of the picture, so origin stays the real remote and carries the
 	// promisor marker.
-	origin, err := runGitOutput("-C", result.Path, "remote", "get-url", "origin")
+	origin, err := newGitRunner(context.Background()).output("-C", result.Path, "remote", "get-url", "origin")
 	if err != nil {
 		t.Fatalf("get origin URL: %v", err)
 	}
 	if got := strings.TrimSpace(string(origin)); got != sourceRepo {
 		t.Fatalf("origin URL = %q, want %q", got, sourceRepo)
 	}
-	if !isPartialClone(result.Path) {
+	if !isPartialClone(newGitRunner(context.Background()), result.Path) {
 		t.Fatal("isolated checkout of a partial cache must be marked as a partial clone")
 	}
 }
@@ -148,19 +149,19 @@ func TestReusedIsolatedCheckoutRepairsPromisorConfig(t *testing.T) {
 		TaskID:              "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
 		IsolatedGitMetadata: true,
 	}
-	first, err := cache.CreateWorktree(params)
+	first, err := cache.CreateWorktree(context.Background(), params)
 	if err != nil {
 		t.Fatalf("first CreateWorktree failed: %v", err)
 	}
-	if err := runGit("-C", first.Path, "config", "--unset", "remote.origin.promisor"); err != nil {
+	if err := newGitRunner(context.Background()).run("-C", first.Path, "config", "--unset", "remote.origin.promisor"); err != nil {
 		t.Fatalf("unset promisor: %v", err)
 	}
 
-	second, err := cache.CreateWorktree(params)
+	second, err := cache.CreateWorktree(context.Background(), params)
 	if err != nil {
 		t.Fatalf("second CreateWorktree failed: %v", err)
 	}
-	if !isPartialClone(second.Path) {
+	if !isPartialClone(newGitRunner(context.Background()), second.Path) {
 		t.Fatal("reused isolated checkout must have its promisor config restored")
 	}
 	assertCheckoutIsComplete(t, second.Path)
@@ -176,7 +177,7 @@ func TestCreateWorktreeFromPartialCacheHasFileContents(t *testing.T) {
 	cache := New(t.TempDir(), testLogger())
 	seedBloblessCache(t, cache, "ws-1", sourceRepo)
 
-	result, err := cache.CreateWorktree(WorktreeParams{
+	result, err := cache.CreateWorktree(context.Background(), WorktreeParams{
 		WorkspaceID: "ws-1",
 		RepoURL:     sourceRepo,
 		WorkDir:     t.TempDir(),
@@ -189,23 +190,51 @@ func TestCreateWorktreeFromPartialCacheHasFileContents(t *testing.T) {
 	assertCheckoutIsComplete(t, result.Path)
 }
 
+func TestCreateWorktreeAtExactRefFromPartialCacheHasFileContents(t *testing.T) {
+	t.Parallel()
+	sourceRepo := createFilterableTestRepo(t)
+	cache := New(t.TempDir(), testLogger())
+	seedBloblessCache(t, cache, "ws-1", sourceRepo)
+
+	run := exec.Command("git", "-C", strings.TrimPrefix(sourceRepo, "file://"), "checkout", "-b", "review/partial")
+	if out, err := run.CombinedOutput(); err != nil {
+		t.Fatalf("create exact branch: %s: %v", out, err)
+	}
+	addEmptyCommit(t, strings.TrimPrefix(sourceRepo, "file://"), "partial exact ref")
+
+	result, err := cache.CreateWorktree(context.Background(), WorktreeParams{
+		WorkspaceID:         "ws-1",
+		RepoURL:             sourceRepo,
+		WorkDir:             t.TempDir(),
+		Ref:                 "review/partial",
+		AgentName:           "Linux Codex",
+		TaskID:              "partial-exact-ref",
+		IsolatedGitMetadata: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateWorktree exact ref failed: %v", err)
+	}
+	assertCheckoutIsComplete(t, result.Path)
+	assertTransientRefsEmpty(t, cache.Lookup("ws-1", sourceRepo))
+}
+
 func TestIsPartialClone(t *testing.T) {
 	t.Parallel()
 	sourceRepo := createFilterableTestRepo(t)
 	cache := New(t.TempDir(), testLogger())
 
-	if err := cache.Sync("ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
-	if isPartialClone(cache.Lookup("ws-1", sourceRepo)) {
+	if isPartialClone(newGitRunner(context.Background()), cache.Lookup("ws-1", sourceRepo)) {
 		t.Fatal("an ordinary full cache must not be reported as a partial clone")
 	}
 
 	blobless := seedBloblessCache(t, New(t.TempDir(), testLogger()), "ws-2", sourceRepo)
-	if !isPartialClone(blobless) {
+	if !isPartialClone(newGitRunner(context.Background()), blobless) {
 		t.Fatal("a blobless cache must be reported as a partial clone")
 	}
-	if isPartialClone(filepath.Join(t.TempDir(), "does-not-exist")) {
+	if isPartialClone(newGitRunner(context.Background()), filepath.Join(t.TempDir(), "does-not-exist")) {
 		t.Fatal("a missing repository must not be reported as a partial clone")
 	}
 }

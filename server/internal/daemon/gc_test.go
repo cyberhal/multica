@@ -1200,7 +1200,7 @@ func TestPruneWorktree_SerializesWithCreateWorktree(t *testing.T) {
 	d := newGCTestDaemon(t, http.NewServeMux())
 	sourceRepo := createGCGitRepo(t)
 	cache := repocache.New(filepath.Join(d.cfg.WorkspacesRoot, ".repos"), slog.Default())
-	if err := cache.Sync("ws1", []repocache.RepoInfo{{URL: sourceRepo}}); err != nil {
+	if err := cache.Sync(context.Background(), "ws1", []repocache.RepoInfo{{URL: sourceRepo}}); err != nil {
 		t.Fatalf("cache sync failed: %v", err)
 	}
 
@@ -1232,7 +1232,7 @@ func TestPruneWorktree_SerializesWithCreateWorktree(t *testing.T) {
 
 	createDone := make(chan error, 1)
 	go func() {
-		_, err := blockingCache.CreateWorktree(repocache.WorktreeParams{
+		_, err := blockingCache.CreateWorktree(context.Background(), repocache.WorktreeParams{
 			WorkspaceID: "ws1",
 			RepoURL:     sourceRepo,
 			WorkDir:     t.TempDir(),
@@ -1276,8 +1276,8 @@ func (c *blockingRepoCache) Lookup(workspaceID, url string) string {
 	return c.inner.Lookup(workspaceID, url)
 }
 
-func (c *blockingRepoCache) Sync(workspaceID string, repos []repocache.RepoInfo) error {
-	return c.inner.Sync(workspaceID, repos)
+func (c *blockingRepoCache) Sync(ctx context.Context, workspaceID string, repos []repocache.RepoInfo) error {
+	return c.inner.Sync(ctx, workspaceID, repos)
 }
 
 func (c *blockingRepoCache) WithRepoLock(barePath string, fn func() error) error {
@@ -1288,8 +1288,8 @@ func (c *blockingRepoCache) WithRepoLock(barePath string, fn func() error) error
 	})
 }
 
-func (c *blockingRepoCache) CreateWorktree(params repocache.WorktreeParams) (*repocache.WorktreeResult, error) {
-	return c.inner.CreateWorktree(params)
+func (c *blockingRepoCache) CreateWorktree(ctx context.Context, params repocache.WorktreeParams) (*repocache.WorktreeResult, error) {
+	return c.inner.CreateWorktree(ctx, params)
 }
 
 // TestShouldCleanTaskDir_KindDispatch covers the four GCMeta kinds across

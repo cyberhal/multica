@@ -111,8 +111,8 @@ func TestRemoveStaleRuntime_PreservesWorkspaceStatePointer(t *testing.T) {
 
 	// The Daemon contract is that workspaceState pointers must NEVER be
 	// replaced — only fields mutated — because ensureAuthorizedRepoReady holds a long
-	// repoRefreshMu through repo syncs. Regressing this turns concurrent
-	// repo refreshes into a deadlock against the wrong mutex copy. Guard it
+	// repoRefreshGate through repo syncs. Regressing this turns concurrent
+	// repo refreshes into a deadlock against the wrong gate copy. Guard it
 	// here so the invariant is observable in tests.
 	d := freshDaemon("")
 	original := &workspaceState{workspaceID: "ws-1", runtimeIDs: []string{"rt-1"}}
@@ -122,7 +122,7 @@ func TestRemoveStaleRuntime_PreservesWorkspaceStatePointer(t *testing.T) {
 	d.removeStaleRuntime("rt-1")
 
 	if d.workspaces["ws-1"] != original {
-		t.Fatalf("workspaceState pointer was replaced; ensureAuthorizedRepoReady's mutex assumption broken")
+		t.Fatalf("workspaceState pointer was replaced; ensureAuthorizedRepoReady's gate assumption broken")
 	}
 }
 

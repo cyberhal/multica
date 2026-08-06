@@ -205,23 +205,39 @@ func (d *Daemon) repoCheckoutHandler() http.HandlerFunc {
 		}
 		defer releaseCheckout()
 
+		checkoutRef := req.Ref
+		if checkoutRef == "" {
+			checkoutRef = defaultRef
+		}
+		if err := repocache.ValidateCheckoutRef(checkoutRef); err != nil {
+			d.logger.Warn("repo checkout rejected invalid ref", "url", req.URL)
+			http.Error(w, "invalid checkout ref", http.StatusBadRequest)
+			return
+		}
+
+		checkoutCtx, cancelCheckout := context.WithCancel(r.Context())
+		stopTaskCancel := context.AfterFunc(scope.Context, cancelCheckout)
+		defer func() {
+			stopTaskCancel()
+			cancelCheckout()
+		}()
+
 		if d.repoCache == nil {
 			http.Error(w, "repo cache not initialized", http.StatusInternalServerError)
 			return
 		}
 
-		if err := d.ensureAuthorizedRepoReady(r.Context(), scope.WorkspaceID, req.URL); err != nil {
+		if err := d.ensureAuthorizedRepoReady(checkoutCtx, scope.WorkspaceID, req.URL); err != nil {
 			d.logger.Error("repo checkout readiness failed", "workspace_id", scope.WorkspaceID, "url", req.URL, "error", err)
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			if checkoutCtx.Err() != nil {
+				http.Error(w, "repo checkout canceled", http.StatusRequestTimeout)
+				return
+			}
+			http.Error(w, "repo checkout unavailable", http.StatusInternalServerError)
 			return
 		}
 
-		checkoutRef := strings.TrimSpace(req.Ref)
-		if checkoutRef == "" {
-			checkoutRef = defaultRef
-		}
-
-		result, err := d.repoCache.CreateWorktree(repocache.WorktreeParams{
+		result, err := d.repoCache.CreateWorktree(checkoutCtx, repocache.WorktreeParams{
 			WorkspaceID:         scope.WorkspaceID,
 			RepoURL:             req.URL,
 			WorkDir:             scope.WorkDir,
@@ -232,8 +248,29 @@ func (d *Daemon) repoCheckoutHandler() http.HandlerFunc {
 			IsolatedGitMetadata: scope.IsolatedGitMetadata,
 		})
 		if err != nil {
-			d.logger.Error("repo checkout failed", "url", req.URL, "error", err)
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			kind := repocache.CheckoutErrorKindOf(err)
+			diagnostic := errors.Unwrap(err)
+			if diagnostic == nil {
+				diagnostic = err
+			}
+			d.logger.Error("repo checkout failed", "url", req.URL, "kind", kind, "error", diagnostic)
+			statusCode := http.StatusInternalServerError
+			message := "repo checkout failed"
+			switch kind {
+			case repocache.CheckoutErrorInvalidRef:
+				statusCode = http.StatusBadRequest
+				message = "invalid checkout ref"
+			case repocache.CheckoutErrorRefNotFound:
+				statusCode = http.StatusNotFound
+				message = "requested ref was not found"
+			case repocache.CheckoutErrorRemote:
+				statusCode = http.StatusBadGateway
+				message = "could not fetch requested ref"
+			case repocache.CheckoutErrorCanceled:
+				statusCode = http.StatusRequestTimeout
+				message = "repo checkout canceled"
+			}
+			http.Error(w, message, statusCode)
 			return
 		}
 

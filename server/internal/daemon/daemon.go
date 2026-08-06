@@ -220,7 +220,8 @@ type workspaceState struct {
 	// cache warm-up that did not refresh checkout-time workspace settings.
 	repoSettingsGeneration uint64
 	lastRepoSyncErr        string
-	repoRefreshMu          sync.Mutex
+	repoRefreshGate        chan struct{}
+	repoRefreshGateOnce    sync.Once
 	// profileSetSig is a content hash of the workspace's custom runtime
 	// profile list (MUL-3332) as last seen from the server. An on-demand
 	// refresh compares the live signature with this cached value; any drift
@@ -231,11 +232,24 @@ type workspaceState struct {
 	profileSetSig string
 }
 
+func (ws *workspaceState) lockRepoRefresh(ctx context.Context) (func(), error) {
+	ws.repoRefreshGateOnce.Do(func() {
+		ws.repoRefreshGate = make(chan struct{}, 1)
+		ws.repoRefreshGate <- struct{}{}
+	})
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-ws.repoRefreshGate:
+		return func() { ws.repoRefreshGate <- struct{}{} }, nil
+	}
+}
+
 type repoCacheBackend interface {
 	Lookup(workspaceID, url string) string
-	Sync(workspaceID string, repos []repocache.RepoInfo) error
+	Sync(ctx context.Context, workspaceID string, repos []repocache.RepoInfo) error
 	WithRepoLock(barePath string, fn func() error) error
-	CreateWorktree(params repocache.WorktreeParams) (*repocache.WorktreeResult, error)
+	CreateWorktree(ctx context.Context, params repocache.WorktreeParams) (*repocache.WorktreeResult, error)
 }
 
 // Daemon is the local agent runtime that polls for and executes tasks.
@@ -813,7 +827,7 @@ func (d *Daemon) recoveryContext() context.Context {
 // otherwise.
 //
 // Callers must NOT replace workspaceState pointers — only mutate fields in
-// place — because ensureAuthorizedRepoReady holds workspaceState.repoRefreshMu through
+// place — because ensureAuthorizedRepoReady holds workspaceState.repoRefreshGate through
 // long repo-sync calls. See syncWorkspacesFromAPI for the same invariant.
 func (d *Daemon) removeStaleRuntime(runtimeID string) (string, bool) {
 	d.mu.Lock()
@@ -873,11 +887,11 @@ func (d *Daemon) workspaceNeedsRuntimeRecovery(workspaceID string) bool {
 // duplicates for every provider that wasn't deleted.
 //
 // The workspaceState pointer is NEVER replaced (see syncWorkspacesFromAPI's
-// invariant about repoRefreshMu). Only fields are mutated.
+// invariant about repoRefreshGate). Only fields are mutated.
 // applyRegisterResponseInPlace folds a fresh /api/daemon/register response
 // back into the workspaceState and runtimeIndex without replacing the
 // workspaceState pointer (see syncWorkspacesFromAPI's invariant about
-// repoRefreshMu). It is the shared converger used by both the runtime_gone
+// repoRefreshGate). It is the shared converger used by both the runtime_gone
 // recovery and the profile-drift refresh; the two callers differ only in
 // follow-up side effects (RecoverOrphans / Deregister), so those stay at the
 // call site.
@@ -1973,7 +1987,7 @@ func (d *Daemon) prewarmTaskRepos(workspaceID string, repos []RepoData) {
 		d.bgSyncs.Add(1)
 		go func() {
 			defer d.bgSyncs.Done()
-			d.syncWorkspaceRepos(workspaceID, toSync)
+			d.syncWorkspaceRepos(context.Background(), workspaceID, toSync)
 		}()
 	}
 }
@@ -1987,11 +2001,11 @@ func (d *Daemon) waitBackgroundSyncs() {
 	d.bgSyncs.Wait()
 }
 
-func (d *Daemon) syncWorkspaceRepos(workspaceID string, repos []RepoData) {
+func (d *Daemon) syncWorkspaceRepos(ctx context.Context, workspaceID string, repos []RepoData) {
 	if d.repoCache == nil {
 		return
 	}
-	if err := d.repoCache.Sync(workspaceID, repoDataToInfo(repos)); err != nil {
+	if err := d.repoCache.Sync(ctx, workspaceID, repoDataToInfo(repos)); err != nil {
 		d.setWorkspaceRepoSyncError(workspaceID, err.Error())
 		d.logger.Warn("repo cache sync failed", "workspace_id", workspaceID, "error", err)
 		return
@@ -2200,7 +2214,7 @@ func (d *Daemon) ensureAuthorizedRepoReady(ctx context.Context, workspaceID, rep
 	}
 
 	// Record whether the cache already had this repo before we took the
-	// per-workspace mutex. The two states behave differently below:
+	// per-workspace refresh gate. The two states behave differently below:
 	//
 	//   - cacheHitOnEntry=true: the repo is already cloned; we still must
 	//     refresh `workspaceState.settings` because the /repo/checkout
@@ -2209,14 +2223,17 @@ func (d *Daemon) ensureAuthorizedRepoReady(ctx context.Context, workspaceID, rep
 	//     settings, so this is the point at which a freshly-flipped GitHub
 	//     master switch / `co_authored_by_enabled` toggle becomes live.
 	//
-	//   - cacheHitOnEntry=false but cache hit *after* we acquire the mutex:
+	//   - cacheHitOnEntry=false but cache hit *after* we acquire the gate:
 	//     a sibling goroutine on a concurrent cold-miss already refreshed
 	//     and populated the cache. We can skip the duplicate refresh — the
 	//     sibling's refresh is fresh enough for our gate read.
 	cacheHitOnEntry := d.repoCache.Lookup(workspaceID, repoURL) != ""
 
-	ws.repoRefreshMu.Lock()
-	defer ws.repoRefreshMu.Unlock()
+	unlockRefresh, err := ws.lockRepoRefresh(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlockRefresh()
 
 	if !cacheHitOnEntry && d.repoCache.Lookup(workspaceID, repoURL) != "" {
 		d.mu.Lock()
@@ -2227,7 +2244,7 @@ func (d *Daemon) ensureAuthorizedRepoReady(ctx context.Context, workspaceID, rep
 		}
 	}
 
-	_, err := d.refreshWorkspaceRepos(ctx, workspaceID)
+	_, err = d.refreshWorkspaceRepos(ctx, workspaceID)
 	if err != nil {
 		return fmt.Errorf("refresh workspace repos: %w", err)
 	}
@@ -2236,7 +2253,7 @@ func (d *Daemon) ensureAuthorizedRepoReady(ctx context.Context, workspaceID, rep
 		return nil
 	}
 
-	d.syncWorkspaceRepos(workspaceID, []RepoData{{URL: repoURL}})
+	d.syncWorkspaceRepos(ctx, workspaceID, []RepoData{{URL: repoURL}})
 
 	if d.repoCache.Lookup(workspaceID, repoURL) != "" {
 		return nil
@@ -2480,7 +2497,7 @@ func (d *Daemon) syncWorkspacesFromAPI(ctx context.Context, reconcileProfiles bo
 			// Only intervene further if the workspace lost all of its
 			// runtimes (most commonly because handleRuntimeGone pruned them
 			// and its inline re-register failed). The pointer is not replaced
-			// here either — ensureAuthorizedRepoReady holds repoRefreshMu from the
+			// here either — ensureAuthorizedRepoReady holds repoRefreshGate from the
 			// original pointer.
 			if !d.workspaceNeedsRuntimeRecovery(id) {
 				continue
@@ -2518,7 +2535,7 @@ func (d *Daemon) syncWorkspacesFromAPI(ctx context.Context, reconcileProfiles bo
 		d.mu.Unlock()
 
 		if d.repoCache != nil && len(resp.Repos) > 0 {
-			go d.syncWorkspaceRepos(id, resp.Repos)
+			go d.syncWorkspaceRepos(context.Background(), id, resp.Repos)
 		}
 
 		// Tell the server about any tasks the previous daemon process was
