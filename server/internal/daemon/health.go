@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -63,14 +64,11 @@ func (d *Daemon) listenHealth() (net.Listener, error) {
 
 // repoCheckoutRequest is the body of a POST /repo/checkout request.
 type repoCheckoutRequest struct {
-	URL          string `json:"url"`
-	WorkspaceID  string `json:"workspace_id"`
-	WorkDir      string `json:"workdir"`
-	Ref          string `json:"ref,omitempty"`
-	AgentName    string `json:"agent_name"`
-	TaskID       string `json:"task_id"`
-	CheckoutMode string `json:"checkout_mode,omitempty"`
+	URL string `json:"url"`
+	Ref string `json:"ref,omitempty"`
 }
+
+const maxRepoCheckoutRequestBytes = 64 << 10
 
 // healthHandler returns the /health HTTP handler. Extracted from serveHealth
 // so tests can exercise it without spinning up a listener.
@@ -172,9 +170,22 @@ func (d *Daemon) repoCheckoutHandler() http.HandlerFunc {
 			return
 		}
 
+		bearer, ok := repoCheckoutBearer(r.Header.Get("Authorization"))
+		if !ok {
+			http.Error(w, errRepoCheckoutUnauthorized.Error(), http.StatusUnauthorized)
+			return
+		}
+
+		r.Body = http.MaxBytesReader(w, r.Body, maxRepoCheckoutRequestBytes)
+		decoder := json.NewDecoder(r.Body)
+		decoder.DisallowUnknownFields()
 		var req repoCheckoutRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := decoder.Decode(&req); err != nil {
 			http.Error(w, "invalid request body: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+			http.Error(w, "invalid request body: expected one JSON object", http.StatusBadRequest)
 			return
 		}
 		req.URL = strings.TrimSpace(req.URL)
@@ -182,48 +193,43 @@ func (d *Daemon) repoCheckoutHandler() http.HandlerFunc {
 			http.Error(w, "url is required", http.StatusBadRequest)
 			return
 		}
-		if req.WorkspaceID == "" {
-			http.Error(w, "workspace_id is required", http.StatusBadRequest)
+
+		scope, defaultRef, releaseCheckout, err := d.repoCheckoutCapabilities.authorize(bearer, req.URL)
+		if err != nil {
+			statusCode := http.StatusUnauthorized
+			if errors.Is(err, errRepoCheckoutForbidden) {
+				statusCode = http.StatusForbidden
+			}
+			http.Error(w, err.Error(), statusCode)
 			return
 		}
-		if req.WorkDir == "" {
-			http.Error(w, "workdir is required", http.StatusBadRequest)
-			return
-		}
-		if req.CheckoutMode != "" && req.CheckoutMode != repoCheckoutModeIsolated {
-			http.Error(w, "invalid checkout_mode", http.StatusBadRequest)
-			return
-		}
+		defer releaseCheckout()
 
 		if d.repoCache == nil {
 			http.Error(w, "repo cache not initialized", http.StatusInternalServerError)
 			return
 		}
 
-		if err := d.ensureRepoReady(r.Context(), req.WorkspaceID, req.URL); err != nil {
-			statusCode := http.StatusInternalServerError
-			if errors.Is(err, ErrRepoNotConfigured) {
-				statusCode = http.StatusBadRequest
-			}
-			d.logger.Error("repo checkout readiness failed", "workspace_id", req.WorkspaceID, "url", req.URL, "error", err)
-			http.Error(w, err.Error(), statusCode)
+		if err := d.ensureAuthorizedRepoReady(r.Context(), scope.WorkspaceID, req.URL); err != nil {
+			d.logger.Error("repo checkout readiness failed", "workspace_id", scope.WorkspaceID, "url", req.URL, "error", err)
+			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
 
 		checkoutRef := strings.TrimSpace(req.Ref)
 		if checkoutRef == "" {
-			checkoutRef = d.taskRepoDefaultRef(req.WorkspaceID, req.TaskID, req.URL)
+			checkoutRef = defaultRef
 		}
 
 		result, err := d.repoCache.CreateWorktree(repocache.WorktreeParams{
-			WorkspaceID:         req.WorkspaceID,
+			WorkspaceID:         scope.WorkspaceID,
 			RepoURL:             req.URL,
-			WorkDir:             req.WorkDir,
+			WorkDir:             scope.WorkDir,
 			Ref:                 checkoutRef,
-			AgentName:           req.AgentName,
-			TaskID:              req.TaskID,
-			CoAuthoredByEnabled: d.workspaceCoAuthoredByEnabled(req.WorkspaceID),
-			IsolatedGitMetadata: req.CheckoutMode == repoCheckoutModeIsolated,
+			AgentName:           scope.AgentName,
+			TaskID:              scope.TaskID,
+			CoAuthoredByEnabled: d.workspaceCoAuthoredByEnabled(scope.WorkspaceID),
+			IsolatedGitMetadata: scope.IsolatedGitMetadata,
 		})
 		if err != nil {
 			d.logger.Error("repo checkout failed", "url", req.URL, "error", err)
@@ -234,4 +240,12 @@ func (d *Daemon) repoCheckoutHandler() http.HandlerFunc {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(result)
 	}
+}
+
+func repoCheckoutBearer(header string) (string, bool) {
+	parts := strings.Fields(header)
+	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") || parts[1] == "" {
+		return "", false
+	}
+	return parts[1], true
 }

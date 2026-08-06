@@ -16,6 +16,8 @@ This ledger records choices that future work inherits. It is not a commit log.
 | C-10 | Support only typed branch/tag/full-ID and exact GitHub/GitLab review refs | Meets the issue workflow without generic refspec or wildcard acquisition | locked |
 | C-11 | Join request and task cancellation into context-aware Git materialization | Daemon writes and locks must not outlive the authorizing task/request | locked |
 | C-12 | Keep plain-text CLI errors with typed internal classification | Avoid unrelated public error-schema work while preventing sensitive diagnostic leakage | locked |
+| C-13 | Revoke removes/cancels a capability and waits for already-authorized handler leases | Prevent parent task return from racing a daemon checkout that already passed authentication; Slice 02 adds prompt Git-child cancellation | implemented in Slice 01 |
+| C-14 | Track checkout-settings refresh generation separately from cache presence | A background cache warm-up must not masquerade as the checkout-time settings refresh required for live co-author toggles | implemented in Slice 01 |
 
 ## Planning provenance
 

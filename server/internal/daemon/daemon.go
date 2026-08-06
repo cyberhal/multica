@@ -34,11 +34,6 @@ import (
 	"github.com/multica-ai/multica/server/pkg/taskfailure"
 )
 
-// ErrRepoNotConfigured is returned by ensureRepoReady when the requested repo
-// URL is not present in the workspace's repo configuration after a fresh
-// server refresh.
-var ErrRepoNotConfigured = errors.New("repo is not configured for this workspace")
-
 // ErrNoRuntimesToRegister is returned by registerRuntimesForWorkspace when
 // the daemon has nothing to host on a workspace — typically a custom-only
 // daemon whose only enabled custom runtime profile was just disabled, leaving
@@ -69,7 +64,6 @@ var errSkillBundleUnavailable = errors.New("skill bundle unavailable")
 const (
 	taskSlotWaitTimeout      = 2 * time.Second
 	taskSlotCapacityBackoff  = 5 * time.Second
-	repoCheckoutModeEnv      = "MULTICA_REPO_CHECKOUT_MODE"
 	repoCheckoutModeIsolated = "isolated"
 	// defaultTaskPrepareTimeout is a hard liveness bound for everything after
 	// claim and before StartTask succeeds: runtime resolution, skill bundles,
@@ -215,24 +209,18 @@ var (
 
 // workspaceState tracks registered runtimes for a single workspace.
 //
-// allowedRepoURLs covers the workspace-level repo bindings; it gets rebuilt on
-// every refresh from the server. taskRepoURLs covers repos that the server
-// surfaced through a per-task claim (project github_repo resources today,
-// possibly other typed sources later) — those don't show up in
-// GetWorkspaceRepos, so they would be wiped on refresh if we shared one map.
-// taskRepoRefs tracks optional checkout refs for the specific task that
-// surfaced each project repo so two projects using the same URL don't leak refs
-// into each other.
+// Repository checkout authority lives only in the active checkout capability
+// registry, never in this long-lived workspace state.
 type workspaceState struct {
-	workspaceID     string
-	runtimeIDs      []string
-	reposVersion    string // stored for future use: skip refresh when version unchanged
-	allowedRepoURLs map[string]struct{}
-	taskRepoURLs    map[string]struct{}
-	taskRepoRefs    map[string]map[string]string // taskID -> repo URL -> checkout ref
-	settings        json.RawMessage              // workspace settings (JSONB)
-	lastRepoSyncErr string
-	repoRefreshMu   sync.Mutex
+	workspaceID  string
+	runtimeIDs   []string
+	reposVersion string          // stored for future use: skip refresh when version unchanged
+	settings     json.RawMessage // workspace settings (JSONB)
+	// repoSettingsGeneration distinguishes a sibling checkout refresh from a
+	// cache warm-up that did not refresh checkout-time workspace settings.
+	repoSettingsGeneration uint64
+	lastRepoSyncErr        string
+	repoRefreshMu          sync.Mutex
 	// profileSetSig is a content hash of the workspace's custom runtime
 	// profile list (MUL-3332) as last seen from the server. An on-demand
 	// refresh compares the live signature with this cached value; any drift
@@ -403,12 +391,16 @@ type Daemon struct {
 	// waits. See MUL-2663.
 	localPathLocks *LocalPathLocker
 
-	// bgSyncs tracks background goroutines started by registerTaskRepos so
+	// bgSyncs tracks background goroutines started by prewarmTaskRepos so
 	// callers (notably tests using t.TempDir-backed cache roots) can wait for
 	// them to drain before tearing the daemon down. Without this the bg
 	// goroutine can race against t.TempDir cleanup, leaving a partially
 	// deleted bare clone and an unrelated `not empty` cleanup failure.
 	bgSyncs sync.WaitGroup
+
+	// repoCheckoutCapabilities is the sole authority for the daemon-owned
+	// /repo/checkout broker. Its zero value is ready for focused test daemons.
+	repoCheckoutCapabilities repoCheckoutCapabilityRegistry
 
 	runner             taskRunner    // executes agent tasks; set to d.runTask by New(), overridable in tests
 	cancelPollInterval time.Duration // how often handleTask polls for server-side cancellation; overridable in tests
@@ -821,7 +813,7 @@ func (d *Daemon) recoveryContext() context.Context {
 // otherwise.
 //
 // Callers must NOT replace workspaceState pointers — only mutate fields in
-// place — because ensureRepoReady holds workspaceState.repoRefreshMu through
+// place — because ensureAuthorizedRepoReady holds workspaceState.repoRefreshMu through
 // long repo-sync calls. See syncWorkspacesFromAPI for the same invariant.
 func (d *Daemon) removeStaleRuntime(runtimeID string) (string, bool) {
 	d.mu.Lock()
@@ -941,10 +933,10 @@ func (d *Daemon) applyRegisterResponseInPlace(workspaceID string, resp *Register
 	ws.runtimeIDs = newIDs
 	if resp.ReposVersion != "" {
 		ws.reposVersion = resp.ReposVersion
-		ws.allowedRepoURLs = repoAllowlist(resp.Repos)
 	}
 	if len(resp.Settings) > 0 {
 		ws.settings = resp.Settings
+		ws.repoSettingsGeneration++
 	}
 	// Refresh the cached profile signature only when the fetch succeeded;
 	// an empty sig means the GetRuntimeProfiles call failed and we must
@@ -1033,10 +1025,10 @@ func (d *Daemon) mergeBuiltinRegisterResponse(workspaceID string, resp *Register
 
 	if resp.ReposVersion != "" {
 		ws.reposVersion = resp.ReposVersion
-		ws.allowedRepoURLs = repoAllowlist(resp.Repos)
 	}
 	if len(resp.Settings) > 0 {
 		ws.settings = resp.Settings
+		ws.repoSettingsGeneration++
 	}
 	return newIDs, true
 }
@@ -1884,25 +1876,13 @@ func profileSetSignature(profiles []RuntimeProfile) string {
 	return strconv.FormatUint(h.Sum64(), 16)
 }
 
-func newWorkspaceState(workspaceID string, runtimeIDs []string, reposVersion string, repos []RepoData, settings json.RawMessage) *workspaceState {
+func newWorkspaceState(workspaceID string, runtimeIDs []string, reposVersion string, settings json.RawMessage) *workspaceState {
 	return &workspaceState{
-		workspaceID:     workspaceID,
-		runtimeIDs:      runtimeIDs,
-		reposVersion:    reposVersion,
-		allowedRepoURLs: repoAllowlist(repos),
-		settings:        settings,
+		workspaceID:  workspaceID,
+		runtimeIDs:   runtimeIDs,
+		reposVersion: reposVersion,
+		settings:     settings,
 	}
-}
-
-func repoAllowlist(repos []RepoData) map[string]struct{} {
-	allowed := make(map[string]struct{}, len(repos))
-	for _, repo := range repos {
-		if repo.URL == "" {
-			continue
-		}
-		allowed[repo.URL] = struct{}{}
-	}
-	return allowed
 }
 
 func (d *Daemon) setWorkspaceRepoSyncError(workspaceID, syncErr string) {
@@ -1911,22 +1891,6 @@ func (d *Daemon) setWorkspaceRepoSyncError(workspaceID, syncErr string) {
 	if ws, ok := d.workspaces[workspaceID]; ok {
 		ws.lastRepoSyncErr = syncErr
 	}
-}
-
-func (d *Daemon) workspaceRepoAllowed(workspaceID, repoURL string) bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	ws, ok := d.workspaces[workspaceID]
-	if !ok {
-		return false
-	}
-	if _, allowed := ws.allowedRepoURLs[repoURL]; allowed {
-		return true
-	}
-	if _, allowed := ws.taskRepoURLs[repoURL]; allowed {
-		return true
-	}
-	return false
 }
 
 func (d *Daemon) workspaceLastRepoSyncErr(workspaceID string) string {
@@ -1970,75 +1934,42 @@ func (d *Daemon) workspaceCoAuthoredByEnabled(workspaceID string) bool {
 	return *s.CoAuthoredByEnabled
 }
 
-// registerTaskRepos merges task-scoped repos (e.g. project github_repo
-// resources lifted into resp.Repos by the claim handler) into the workspace's
-// allowlist and kicks off a cache sync for any URLs that aren't yet cached.
-//
-// It's safe to call with the workspace's own repos — duplicates are
-// idempotent. Called from runTask before the agent spawns so
-// `multica repo checkout` accepts project-only URLs without an extra round
-// trip back to GetWorkspaceRepos (which doesn't carry project resources).
-func (d *Daemon) registerTaskRepos(workspaceID, taskID string, repos []RepoData) {
+// prewarmTaskRepos kicks off a cache sync for task-scoped repositories that
+// are not already cached. It does not grant checkout authority: the active
+// task capability owns the exact repo snapshot and default refs.
+func (d *Daemon) prewarmTaskRepos(workspaceID string, repos []RepoData) {
 	if len(repos) == 0 {
 		return
 	}
 
-	type repoCandidate struct {
-		url     string
-		tracked bool
-	}
-
 	d.mu.Lock()
-	ws, ok := d.workspaces[workspaceID]
+	_, ok := d.workspaces[workspaceID]
+	d.mu.Unlock()
 	if !ok {
-		d.mu.Unlock()
 		return
 	}
-	if ws.taskRepoURLs == nil {
-		ws.taskRepoURLs = make(map[string]struct{}, len(repos))
-	}
-	if taskID != "" && ws.taskRepoRefs == nil {
-		ws.taskRepoRefs = make(map[string]map[string]string)
-	}
-	candidates := make([]repoCandidate, 0, len(repos))
+
+	seen := make(map[string]struct{}, len(repos))
+	toSync := make([]RepoData, 0, len(repos))
 	for _, repo := range repos {
 		url := strings.TrimSpace(repo.URL)
 		if url == "" {
 			continue
 		}
-		// Don't re-sync if the URL is already tracked (workspace or task-scoped)
-		// AND the cache already has it.
-		_, inWorkspace := ws.allowedRepoURLs[url]
-		_, inTask := ws.taskRepoURLs[url]
-		ws.taskRepoURLs[url] = struct{}{}
-		if taskID != "" {
-			if ws.taskRepoRefs[taskID] == nil {
-				ws.taskRepoRefs[taskID] = make(map[string]string, len(repos))
-			}
-			if _, exists := ws.taskRepoRefs[taskID][url]; !exists {
-				ws.taskRepoRefs[taskID][url] = strings.TrimSpace(repo.Ref)
-			}
-		}
-		candidates = append(candidates, repoCandidate{
-			url:     url,
-			tracked: inWorkspace || inTask,
-		})
-	}
-	d.mu.Unlock()
-
-	toSync := make([]RepoData, 0, len(candidates))
-	for _, candidate := range candidates {
-		if candidate.tracked && d.repoCache != nil && d.repoCache.Lookup(workspaceID, candidate.url) != "" {
+		if _, duplicate := seen[url]; duplicate {
 			continue
 		}
-		toSync = append(toSync, RepoData{URL: candidate.url})
+		seen[url] = struct{}{}
+		if d.repoCache != nil && d.repoCache.Lookup(workspaceID, url) != "" {
+			continue
+		}
+		toSync = append(toSync, RepoData{URL: url})
 	}
 
 	if d.repoCache != nil && len(toSync) > 0 {
 		// Sync in the background — same shape used at workspace registration.
-		// `ensureRepoReady` reports a meaningful error if the cache isn't ready
-		// yet, so the agent's first checkout will surface a sync failure
-		// without silently treating it as a config bug.
+		// An authenticated checkout fills an authorized cold cache synchronously
+		// if this warm-up has not completed yet.
 		d.bgSyncs.Add(1)
 		go func() {
 			defer d.bgSyncs.Done()
@@ -2047,35 +1978,8 @@ func (d *Daemon) registerTaskRepos(workspaceID, taskID string, repos []RepoData)
 	}
 }
 
-func (d *Daemon) taskRepoDefaultRef(workspaceID, taskID, repoURL string) string {
-	taskID = strings.TrimSpace(taskID)
-	repoURL = strings.TrimSpace(repoURL)
-	if taskID == "" || repoURL == "" {
-		return ""
-	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	ws, ok := d.workspaces[workspaceID]
-	if !ok || ws.taskRepoRefs == nil {
-		return ""
-	}
-	return strings.TrimSpace(ws.taskRepoRefs[taskID][repoURL])
-}
-
-func (d *Daemon) clearTaskRepoRefs(workspaceID, taskID string) {
-	taskID = strings.TrimSpace(taskID)
-	if taskID == "" {
-		return
-	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if ws, ok := d.workspaces[workspaceID]; ok && ws.taskRepoRefs != nil {
-		delete(ws.taskRepoRefs, taskID)
-	}
-}
-
 // waitBackgroundSyncs blocks until every background sync started by
-// registerTaskRepos has finished. Intended for test teardown: tests that
+// prewarmTaskRepos has finished. Intended for test teardown: tests that
 // hand the daemon a t.TempDir-backed repo cache must call this before
 // returning, otherwise an in-flight clone/fetch can race against TempDir
 // cleanup and surface as an unrelated "directory not empty" failure.
@@ -2107,13 +2011,13 @@ func (d *Daemon) refreshWorkspaceRepos(ctx context.Context, workspaceID string) 
 	d.mu.Lock()
 	if ws, ok := d.workspaces[workspaceID]; ok {
 		ws.reposVersion = resp.ReposVersion
-		ws.allowedRepoURLs = repoAllowlist(resp.Repos)
 		// Keep the cached settings in sync with the server. The daemon's
 		// feature gates (e.g. workspaceCoAuthoredByEnabled) read directly from
 		// this field, so toggling a Setting in the web UI must update it here
 		// without requiring a daemon restart. An empty payload from the server
 		// clears the override and falls back to defaults.
 		ws.settings = resp.Settings
+		ws.repoSettingsGeneration++
 	}
 	d.mu.Unlock()
 
@@ -2273,7 +2177,11 @@ func (d *Daemon) convergeWorkspaceRuntimesToZero(ctx context.Context, workspaceI
 	return nil
 }
 
-func (d *Daemon) ensureRepoReady(ctx context.Context, workspaceID, repoURL string) error {
+// ensureAuthorizedRepoReady refreshes checkout-time workspace settings and
+// ensures a capability-authorized repository is present in the cache. Repo
+// authorization has already happened in the active task capability registry;
+// refreshed workspace bindings must not widen that immutable task scope.
+func (d *Daemon) ensureAuthorizedRepoReady(ctx context.Context, workspaceID, repoURL string) error {
 	if d.repoCache == nil {
 		return fmt.Errorf("repo cache not initialized")
 	}
@@ -2282,6 +2190,10 @@ func (d *Daemon) ensureRepoReady(ctx context.Context, workspaceID, repoURL strin
 
 	d.mu.Lock()
 	ws, ok := d.workspaces[workspaceID]
+	settingsGenerationOnEntry := uint64(0)
+	if ok {
+		settingsGenerationOnEntry = ws.repoSettingsGeneration
+	}
 	d.mu.Unlock()
 	if !ok {
 		return fmt.Errorf("workspace is not watched by this daemon: %s", workspaceID)
@@ -2301,29 +2213,30 @@ func (d *Daemon) ensureRepoReady(ctx context.Context, workspaceID, repoURL strin
 	//     a sibling goroutine on a concurrent cold-miss already refreshed
 	//     and populated the cache. We can skip the duplicate refresh — the
 	//     sibling's refresh is fresh enough for our gate read.
-	cacheHitOnEntry := d.workspaceRepoAllowed(workspaceID, repoURL) && d.repoCache.Lookup(workspaceID, repoURL) != ""
+	cacheHitOnEntry := d.repoCache.Lookup(workspaceID, repoURL) != ""
 
 	ws.repoRefreshMu.Lock()
 	defer ws.repoRefreshMu.Unlock()
 
-	if !cacheHitOnEntry && d.workspaceRepoAllowed(workspaceID, repoURL) && d.repoCache.Lookup(workspaceID, repoURL) != "" {
-		return nil
+	if !cacheHitOnEntry && d.repoCache.Lookup(workspaceID, repoURL) != "" {
+		d.mu.Lock()
+		settingsWereRefreshed := ws.repoSettingsGeneration != settingsGenerationOnEntry
+		d.mu.Unlock()
+		if settingsWereRefreshed {
+			return nil
+		}
 	}
 
-	resp, err := d.refreshWorkspaceRepos(ctx, workspaceID)
+	_, err := d.refreshWorkspaceRepos(ctx, workspaceID)
 	if err != nil {
 		return fmt.Errorf("refresh workspace repos: %w", err)
-	}
-
-	if !d.workspaceRepoAllowed(workspaceID, repoURL) {
-		return ErrRepoNotConfigured
 	}
 
 	if d.repoCache.Lookup(workspaceID, repoURL) != "" {
 		return nil
 	}
 
-	d.syncWorkspaceRepos(workspaceID, resp.Repos)
+	d.syncWorkspaceRepos(workspaceID, []RepoData{{URL: repoURL}})
 
 	if d.repoCache.Lookup(workspaceID, repoURL) != "" {
 		return nil
@@ -2567,7 +2480,7 @@ func (d *Daemon) syncWorkspacesFromAPI(ctx context.Context, reconcileProfiles bo
 			// Only intervene further if the workspace lost all of its
 			// runtimes (most commonly because handleRuntimeGone pruned them
 			// and its inline re-register failed). The pointer is not replaced
-			// here either — ensureRepoReady holds repoRefreshMu from the
+			// here either — ensureAuthorizedRepoReady holds repoRefreshMu from the
 			// original pointer.
 			if !d.workspaceNeedsRuntimeRecovery(id) {
 				continue
@@ -2591,7 +2504,7 @@ func (d *Daemon) syncWorkspacesFromAPI(ctx context.Context, reconcileProfiles bo
 			d.logger.Info("registered runtime", "workspace_id", id, "runtime_id", rt.ID, "provider", rt.Provider)
 		}
 		d.mu.Lock()
-		ws := newWorkspaceState(id, runtimeIDs, resp.ReposVersion, resp.Repos, resp.Settings)
+		ws := newWorkspaceState(id, runtimeIDs, resp.ReposVersion, resp.Settings)
 		// Seed the profile signature so later on-demand change notifications can
 		// detect drift without re-registering on duplicates (empty sig is the
 		// explicit "unknown — keep the previous value" sentinel from
@@ -4703,12 +4616,10 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 
 	// task.Repos is the authoritative repo list for this task — when the
 	// claimed task belongs to a project with github_repo resources the server
-	// has already narrowed it to project repos only. Make sure those URLs are
-	// in the per-workspace allowlist and the local cache, otherwise
-	// `multica repo checkout` would reject project-only URLs that aren't also
-	// bound at the workspace level.
-	d.registerTaskRepos(task.WorkspaceID, task.ID, task.Repos)
-	defer d.clearTaskRepoRefs(task.WorkspaceID, task.ID)
+	// has already narrowed it to project repos only. Warm those caches early;
+	// the active checkout capability registered below remains the sole
+	// authorization owner.
+	d.prewarmTaskRepos(task.WorkspaceID, task.Repos)
 
 	entry, ok := d.agents()[provider]
 	// A custom runtime profile (MUL-3284) overrides the executable path: the
@@ -5087,6 +4998,19 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		taskLog.Error("task auth token invalid; refusing to start agent", "error", err)
 		return TaskResult{}, err
 	}
+	repoCheckoutToken, revokeRepoCheckout, err := d.repoCheckoutCapabilities.register(
+		ctx,
+		task.WorkspaceID,
+		task.ID,
+		env.WorkDir,
+		agentName,
+		repoCheckoutModeFor(provider, runtime.GOOS) == repoCheckoutModeIsolated,
+		task.Repos,
+	)
+	if err != nil {
+		return TaskResult{}, fmt.Errorf("register repo checkout capability: %w", err)
+	}
+	defer revokeRepoCheckout()
 	agentEnv := map[string]string{
 		"MULTICA_TOKEN":        agentToken,
 		"MULTICA_SERVER_URL":   d.cfg.ServerBaseURL,
@@ -5096,12 +5020,10 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		"MULTICA_AGENT_ID":     task.AgentID,
 		"MULTICA_TASK_ID":      task.ID,
 		"MULTICA_TASK_SLOT":    strconv.Itoa(slot),
+		repoCheckoutTokenEnv:   repoCheckoutToken,
 		"TMPDIR":               taskTempDir,
 		"TMP":                  taskTempDir,
 		"TEMP":                 taskTempDir,
-	}
-	if checkoutMode := repoCheckoutModeFor(provider, runtime.GOOS); checkoutMode != "" {
-		agentEnv[repoCheckoutModeEnv] = checkoutMode
 	}
 	if task.AutopilotRunID != "" {
 		agentEnv["MULTICA_AUTOPILOT_RUN_ID"] = task.AutopilotRunID

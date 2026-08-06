@@ -5,6 +5,7 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -87,6 +88,7 @@ func TestRunTaskAnthropicSRTStartsOnlyAfterCodexPolicyProofAndOwnsCleanup(t *tes
 		IssueID:     "issue-srt-codex",
 		WorkspaceID: "workspace-srt-codex",
 		AuthToken:   "mat_srt_codex",
+		Repos:       []RepoData{{URL: "https://github.com/org/task-repo.git"}},
 		Agent: &AgentData{
 			ID:   "agent-srt-codex",
 			Name: "SRT Codex",
@@ -111,13 +113,17 @@ func TestRunTaskAnthropicSRTStartsOnlyAfterCodexPolicyProofAndOwnsCleanup(t *tes
 		t.Fatalf("runtime launch specs = %d, want exactly one", len(specs))
 	}
 	runtimeEnv := environmentSliceMap(specs[0].Env)
-	for _, key := range []string{"HOME", "TMPDIR", "CODEX_HOME", "MULTICA_SERVER_URL", "MULTICA_DAEMON_URL"} {
+	for _, key := range []string{"HOME", "TMPDIR", "CODEX_HOME", "MULTICA_SERVER_URL", "MULTICA_DAEMON_URL", repoCheckoutTokenEnv} {
 		if strings.TrimSpace(runtimeEnv[key]) == "" {
 			t.Fatalf("runtime environment missing managed %s", key)
 		}
 	}
 	if runtimeEnv["MULTICA_SERVER_URL"] != strings.Replace(server.URL, "127.0.0.1", "127.1", 1) {
 		t.Fatalf("MULTICA_SERVER_URL = %q, want proxy-routable server URL", runtimeEnv["MULTICA_SERVER_URL"])
+	}
+	checkoutToken := runtimeEnv[repoCheckoutTokenEnv]
+	if _, _, _, authErr := d.repoCheckoutCapabilities.authorize(checkoutToken, task.Repos[0].URL); !errors.Is(authErr, errRepoCheckoutUnauthorized) {
+		t.Fatalf("checkout capability survived parent runtime return: %v", authErr)
 	}
 	for _, taskLocal := range []string{runtimeEnv["HOME"], runtimeEnv["TMPDIR"]} {
 		if _, statErr := os.Stat(taskLocal); !os.IsNotExist(statErr) {
@@ -131,7 +137,7 @@ func TestRunTaskAnthropicSRTStartsOnlyAfterCodexPolicyProofAndOwnsCleanup(t *tes
 		!strings.Contains(logOutput.String(), "readiness=runtime-and-effective-policy") {
 		t.Fatalf("SRT readiness evidence missing from task log: %s", logOutput.String())
 	}
-	for _, secret := range []string{codexPath, result.WorkDir, runtimeEnv["HOME"], runtimeEnv["TMPDIR"], runtimeEnv["CODEX_HOME"], task.AuthToken} {
+	for _, secret := range []string{codexPath, result.WorkDir, runtimeEnv["HOME"], runtimeEnv["TMPDIR"], runtimeEnv["CODEX_HOME"], task.AuthToken, checkoutToken} {
 		if secret != "" && strings.Contains(logOutput.String(), secret) {
 			t.Fatalf("SRT task log exposed launch path or credential %q", secret)
 		}

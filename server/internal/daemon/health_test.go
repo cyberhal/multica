@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -186,10 +187,8 @@ func TestHealthHandlerRespondsWhileTaskRepoLookupWaits(t *testing.T) {
 		cfg: Config{CLIVersion: "v1.0.0"},
 		workspaces: map[string]*workspaceState{
 			workspaceID: {
-				workspaceID:     workspaceID,
-				runtimeIDs:      []string{"rt-1"},
-				allowedRepoURLs: map[string]struct{}{repoURL: {}},
-				taskRepoURLs:    map[string]struct{}{},
+				workspaceID: workspaceID,
+				runtimeIDs:  []string{"rt-1"},
 			},
 		},
 		repoCache: cache,
@@ -199,7 +198,7 @@ func TestHealthHandlerRespondsWhileTaskRepoLookupWaits(t *testing.T) {
 
 	registerDone := make(chan struct{})
 	go func() {
-		d.registerTaskRepos(workspaceID, "task-health", []RepoData{{URL: repoURL}})
+		d.prewarmTaskRepos(workspaceID, []RepoData{{URL: repoURL}})
 		close(registerDone)
 	}()
 	cache.waitForLookup(t)
@@ -224,7 +223,7 @@ func TestHealthHandlerRespondsWhileTaskRepoLookupWaits(t *testing.T) {
 	select {
 	case <-registerDone:
 	case <-time.After(time.Second):
-		t.Fatal("registerTaskRepos did not unblock after repo lookup finished")
+		t.Fatal("prewarmTaskRepos did not unblock after repo lookup finished")
 	}
 }
 
@@ -235,11 +234,12 @@ func TestRepoCheckoutUsesTaskScopedProjectRefByDefault(t *testing.T) {
 	const repoURL = "https://github.com/org/repo.git"
 	cache := &recordingRepoCache{lookupPath: "/cache/org/repo.git"}
 	d := newRepoCheckoutTestDaemon(t, workspaceID, repoURL, cache)
-	d.registerTaskRepos(workspaceID, "task-1", []RepoData{{URL: repoURL, Ref: "release/v2"}})
+	token := registerRepoCheckoutTestCapability(t, d, workspaceID, repoURL, "release/v2", false)
 
 	rec := httptest.NewRecorder()
-	body := strings.NewReader(`{"url":"` + repoURL + `","workspace_id":"` + workspaceID + `","workdir":"/tmp/work","task_id":"task-1"}`)
-	d.repoCheckoutHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/repo/checkout", body))
+	req := httptest.NewRequest(http.MethodPost, "/repo/checkout", strings.NewReader(`{"url":"`+repoURL+`"}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	d.repoCheckoutHandler().ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
@@ -256,11 +256,12 @@ func TestRepoCheckoutExplicitRefOverridesProjectDefault(t *testing.T) {
 	const repoURL = "https://github.com/org/repo.git"
 	cache := &recordingRepoCache{lookupPath: "/cache/org/repo.git"}
 	d := newRepoCheckoutTestDaemon(t, workspaceID, repoURL, cache)
-	d.registerTaskRepos(workspaceID, "task-1", []RepoData{{URL: repoURL, Ref: "release/v2"}})
+	token := registerRepoCheckoutTestCapability(t, d, workspaceID, repoURL, "release/v2", false)
 
 	rec := httptest.NewRecorder()
-	body := strings.NewReader(`{"url":"` + repoURL + `","workspace_id":"` + workspaceID + `","workdir":"/tmp/work","task_id":"task-1","ref":"hotfix"}`)
-	d.repoCheckoutHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/repo/checkout", body))
+	req := httptest.NewRequest(http.MethodPost, "/repo/checkout", strings.NewReader(`{"url":"`+repoURL+`","ref":"hotfix"}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	d.repoCheckoutHandler().ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
@@ -270,44 +271,181 @@ func TestRepoCheckoutExplicitRefOverridesProjectDefault(t *testing.T) {
 	}
 }
 
-func TestRepoCheckoutForwardsIsolatedMode(t *testing.T) {
+func TestRepoCheckoutUsesDaemonOwnedScope(t *testing.T) {
 	t.Parallel()
 
 	const workspaceID = "ws-checkout"
 	const repoURL = "https://github.com/org/repo.git"
 	cache := &recordingRepoCache{lookupPath: "/cache/org/repo.git"}
 	d := newRepoCheckoutTestDaemon(t, workspaceID, repoURL, cache)
+	workDir := t.TempDir()
+	token, revoke, err := d.repoCheckoutCapabilities.register(
+		context.Background(), workspaceID, "task-1", workDir, "Checkout Agent", true,
+		[]RepoData{{URL: repoURL}},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(revoke)
 
 	rec := httptest.NewRecorder()
-	body := strings.NewReader(`{"url":"` + repoURL + `","workspace_id":"` + workspaceID + `","workdir":"/tmp/work","task_id":"task-1","checkout_mode":"isolated"}`)
-	d.repoCheckoutHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/repo/checkout", body))
+	req := httptest.NewRequest(http.MethodPost, "/repo/checkout", strings.NewReader(`{"url":"`+repoURL+`"}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	d.repoCheckoutHandler().ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
-	if !cache.lastCreateParams().IsolatedGitMetadata {
-		t.Fatal("isolated checkout_mode was not forwarded to repo cache")
+	params := cache.lastCreateParams()
+	canonicalWorkDir, err := filepath.EvalSymlinks(workDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !params.IsolatedGitMetadata || params.WorkspaceID != workspaceID || params.TaskID != "task-1" || params.AgentName != "Checkout Agent" || params.WorkDir != canonicalWorkDir {
+		t.Fatalf("CreateWorktree params = %+v, want daemon-owned task scope", params)
 	}
 }
 
-func TestRepoCheckoutRejectsUnknownMode(t *testing.T) {
+func TestRepoCheckoutRejectsLegacyAuthorityFields(t *testing.T) {
 	t.Parallel()
 
 	const workspaceID = "ws-checkout"
 	const repoURL = "https://github.com/org/repo.git"
 	cache := &recordingRepoCache{lookupPath: "/cache/org/repo.git"}
 	d := newRepoCheckoutTestDaemon(t, workspaceID, repoURL, cache)
+	token := registerRepoCheckoutTestCapability(t, d, workspaceID, repoURL, "", false)
 
 	rec := httptest.NewRecorder()
-	body := strings.NewReader(`{"url":"` + repoURL + `","workspace_id":"` + workspaceID + `","workdir":"/tmp/work","task_id":"task-1","checkout_mode":"unsafe"}`)
-	d.repoCheckoutHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/repo/checkout", body))
+	body := strings.NewReader(`{"url":"` + repoURL + `","workdir":"/tmp/forged","checkout_mode":"isolated"}`)
+	req := httptest.NewRequest(http.MethodPost, "/repo/checkout", body)
+	req.Header.Set("Authorization", "Bearer "+token)
+	d.repoCheckoutHandler().ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400, got %d: %s", rec.Code, rec.Body.String())
 	}
 	if got := cache.lastCreateParams(); got != (repocache.WorktreeParams{}) {
-		t.Fatalf("invalid checkout mode reached repo cache: %+v", got)
+		t.Fatalf("legacy authority fields reached repo cache: %+v", got)
 	}
+}
+
+func TestRepoCheckoutRejectsMalformedOrOversizedBody(t *testing.T) {
+	t.Parallel()
+
+	const workspaceID = "ws-checkout"
+	const repoURL = "https://github.com/org/repo.git"
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "trailing JSON", body: `{"url":"` + repoURL + `"}{}`},
+		{name: "oversized", body: `{"url":"` + repoURL + `","ref":"` + strings.Repeat("x", maxRepoCheckoutRequestBytes) + `"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cache := &recordingRepoCache{lookupPath: "/cache/org/repo.git"}
+			d := newRepoCheckoutTestDaemon(t, workspaceID, repoURL, cache)
+			token := registerRepoCheckoutTestCapability(t, d, workspaceID, repoURL, "", false)
+			req := httptest.NewRequest(http.MethodPost, "/repo/checkout", strings.NewReader(tc.body))
+			req.Header.Set("Authorization", "Bearer "+token)
+			rec := httptest.NewRecorder()
+			d.repoCheckoutHandler().ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body.String())
+			}
+			if got := cache.lastCreateParams(); got != (repocache.WorktreeParams{}) {
+				t.Fatalf("invalid body reached repo cache: %+v", got)
+			}
+		})
+	}
+}
+
+func TestRepoCheckoutRequiresActiveCapability(t *testing.T) {
+	t.Parallel()
+
+	const workspaceID = "ws-checkout"
+	const repoURL = "https://github.com/org/repo.git"
+	for _, tc := range []struct {
+		name   string
+		header string
+	}{
+		{name: "missing"},
+		{name: "malformed", header: "Basic secret"},
+		{name: "unknown", header: "Bearer unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cache := &recordingRepoCache{lookupPath: "/cache/org/repo.git"}
+			d := newRepoCheckoutTestDaemon(t, workspaceID, repoURL, cache)
+			req := httptest.NewRequest(http.MethodPost, "/repo/checkout", strings.NewReader(`{"url":"`+repoURL+`"}`))
+			if tc.header != "" {
+				req.Header.Set("Authorization", tc.header)
+			}
+			rec := httptest.NewRecorder()
+			d.repoCheckoutHandler().ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("status = %d, want 401", rec.Code)
+			}
+			if got := cache.lastCreateParams(); got != (repocache.WorktreeParams{}) {
+				t.Fatalf("unauthorized request reached repo cache: %+v", got)
+			}
+		})
+	}
+}
+
+func TestRepoCheckoutRejectsRepoOutsideCapability(t *testing.T) {
+	t.Parallel()
+
+	const workspaceID = "ws-checkout"
+	const repoURL = "https://github.com/org/repo.git"
+	cache := &recordingRepoCache{lookupPath: "/cache/org/repo.git"}
+	d := newRepoCheckoutTestDaemon(t, workspaceID, repoURL, cache)
+	token := registerRepoCheckoutTestCapability(t, d, workspaceID, repoURL, "", false)
+	req := httptest.NewRequest(http.MethodPost, "/repo/checkout", strings.NewReader(`{"url":"https://github.com/org/other.git"}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	d.repoCheckoutHandler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403: %s", rec.Code, rec.Body.String())
+	}
+	if got := cache.lastCreateParams(); got != (repocache.WorktreeParams{}) {
+		t.Fatalf("forbidden repo reached repo cache: %+v", got)
+	}
+}
+
+func TestRepoCheckoutRejectsRevokedCapability(t *testing.T) {
+	t.Parallel()
+
+	const workspaceID = "ws-checkout"
+	const repoURL = "https://github.com/org/repo.git"
+	cache := &recordingRepoCache{lookupPath: "/cache/org/repo.git"}
+	d := newRepoCheckoutTestDaemon(t, workspaceID, repoURL, cache)
+	workDir := t.TempDir()
+	token, revoke, err := d.repoCheckoutCapabilities.register(context.Background(), workspaceID, "task-1", workDir, "agent", false, []RepoData{{URL: repoURL}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	revoke()
+	req := httptest.NewRequest(http.MethodPost, "/repo/checkout", strings.NewReader(`{"url":"`+repoURL+`"}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	d.repoCheckoutHandler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", rec.Code)
+	}
+}
+
+func registerRepoCheckoutTestCapability(t *testing.T, d *Daemon, workspaceID, repoURL, defaultRef string, isolated bool) string {
+	t.Helper()
+	token, revoke, err := d.repoCheckoutCapabilities.register(
+		context.Background(), workspaceID, "task-1", t.TempDir(), "agent", isolated,
+		[]RepoData{{URL: repoURL, Ref: defaultRef}},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(revoke)
+	return token
 }
 
 func newRepoCheckoutTestDaemon(t *testing.T, workspaceID, repoURL string, cache *recordingRepoCache) *Daemon {
@@ -329,7 +467,7 @@ func newRepoCheckoutTestDaemon(t *testing.T, workspaceID, repoURL string, cache 
 		client:    NewClient(srv.URL),
 		repoCache: cache,
 		workspaces: map[string]*workspaceState{
-			workspaceID: newWorkspaceState(workspaceID, nil, "", []RepoData{{URL: repoURL}}, nil),
+			workspaceID: newWorkspaceState(workspaceID, nil, "", nil),
 		},
 		logger: slog.Default(),
 	}
@@ -411,7 +549,7 @@ func (c *blockingLookupRepoCache) waitForLookup(t *testing.T) {
 	select {
 	case <-c.lookupSeen:
 	case <-time.After(time.Second):
-		t.Fatal("registerTaskRepos did not call repo lookup")
+		t.Fatal("prewarmTaskRepos did not call repo lookup")
 	}
 }
 

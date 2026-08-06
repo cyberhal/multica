@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -334,6 +335,10 @@ func runRepoRemove(cmd *cobra.Command, args []string) error {
 
 func runRepoCheckout(cmd *cobra.Command, args []string) error {
 	repoURL := args[0]
+	checkoutToken := strings.TrimSpace(os.Getenv("MULTICA_REPO_CHECKOUT_TOKEN"))
+	if checkoutToken == "" {
+		return errors.New("MULTICA_REPO_CHECKOUT_TOKEN not set (this command is intended to be run by an agent inside an active daemon task)")
+	}
 
 	daemonPort := os.Getenv("MULTICA_DAEMON_PORT")
 	endpoint, err := repoCheckoutEndpoint(daemonPort, os.Getenv("MULTICA_DAEMON_URL"))
@@ -341,24 +346,9 @@ func runRepoCheckout(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	workspaceID := os.Getenv("MULTICA_WORKSPACE_ID")
-	agentName := os.Getenv("MULTICA_AGENT_NAME")
-	taskID := os.Getenv("MULTICA_TASK_ID")
-
-	// Use current working directory as the checkout target.
-	workDir, err := os.Getwd()
-	if err != nil {
-		return fmt.Errorf("get working directory: %w", err)
-	}
-
 	reqBody := map[string]string{
-		"url":           repoURL,
-		"workspace_id":  workspaceID,
-		"workdir":       workDir,
-		"ref":           repoCheckoutRef,
-		"agent_name":    agentName,
-		"task_id":       taskID,
-		"checkout_mode": strings.TrimSpace(os.Getenv("MULTICA_REPO_CHECKOUT_MODE")),
+		"url": repoURL,
+		"ref": repoCheckoutRef,
 	}
 
 	data, err := json.Marshal(reqBody)
@@ -367,11 +357,17 @@ func runRepoCheckout(cmd *cobra.Command, args []string) error {
 	}
 
 	client := &http.Client{Timeout: 5 * time.Minute}
-	resp, err := client.Post(
-		endpoint,
-		"application/json",
-		bytes.NewReader(data),
-	)
+	requestContext := cmd.Context()
+	if requestContext == nil {
+		requestContext = context.Background()
+	}
+	req, err := http.NewRequestWithContext(requestContext, http.MethodPost, endpoint, bytes.NewReader(data))
+	if err != nil {
+		return fmt.Errorf("create checkout request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+checkoutToken)
+	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("connect to daemon: %w", err)
 	}

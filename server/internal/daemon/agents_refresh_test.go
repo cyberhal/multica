@@ -569,7 +569,7 @@ func TestHealth_ReportsSkippedAgents(t *testing.T) {
 // the daemon would run two heartbeat goroutines for one runtime.
 func TestMergeBuiltinRegisterResponse_ReplacesRotatedRuntimeID(t *testing.T) {
 	d := freshDaemon("http://localhost:0")
-	d.workspaces["ws-1"] = newWorkspaceState("ws-1", []string{"rt-old"}, "", nil, nil)
+	d.workspaces["ws-1"] = newWorkspaceState("ws-1", []string{"rt-old"}, "", nil)
 	d.runtimeIndex["rt-old"] = Runtime{ID: "rt-old", Provider: "codex"}
 
 	newIDs, ok := d.mergeBuiltinRegisterResponse("ws-1", &RegisterResponse{
@@ -594,7 +594,7 @@ func TestMergeBuiltinRegisterResponse_ReplacesRotatedRuntimeID(t *testing.T) {
 // a profile-bearing entry arriving here must be ignored rather than adopted.
 func TestMergeBuiltinRegisterResponse_IgnoresCustomProfileRuntimes(t *testing.T) {
 	d := freshDaemon("http://localhost:0")
-	d.workspaces["ws-1"] = newWorkspaceState("ws-1", nil, "", nil, nil)
+	d.workspaces["ws-1"] = newWorkspaceState("ws-1", nil, "", nil)
 
 	newIDs, ok := d.mergeBuiltinRegisterResponse("ws-1", &RegisterResponse{
 		Runtimes: []Runtime{
@@ -617,7 +617,7 @@ func TestMergeBuiltinRegisterResponse_IgnoresCustomProfileRuntimes(t *testing.T)
 // unit-level pin for the second review round's P1.
 func TestMergeBuiltinRegisterResponse_NeverTouchesProfileSignature(t *testing.T) {
 	d := freshDaemon("http://localhost:0")
-	ws := newWorkspaceState("ws-1", nil, "", nil, nil)
+	ws := newWorkspaceState("ws-1", nil, "", nil)
 	ws.profileSetSig = "sig-before"
 	d.workspaces["ws-1"] = ws
 

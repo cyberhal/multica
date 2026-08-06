@@ -51,7 +51,7 @@ func TestWorkspaceCoAuthoredByEnabled(t *testing.T) {
 				if tc.settings != "" {
 					raw = json.RawMessage(tc.settings)
 				}
-				d.workspaces["ws"] = newWorkspaceState("ws", nil, "", nil, raw)
+				d.workspaces["ws"] = newWorkspaceState("ws", nil, "", raw)
 			}
 			if got := d.workspaceCoAuthoredByEnabled("ws"); got != tc.want {
 				t.Fatalf("workspaceCoAuthoredByEnabled(%q) = %v, want %v",
@@ -63,7 +63,7 @@ func TestWorkspaceCoAuthoredByEnabled(t *testing.T) {
 
 // syncWorkspacesFromAPI must not refresh repos or settings for an already-
 // tracked workspace. They are only consumed by repo checkout, whose
-// ensureRepoReady path refreshes them immediately before use. Keeping this
+// ensureAuthorizedRepoReady path refreshes them immediately before use. Keeping this
 // periodic sync to workspace/runtime duties prevents idle daemons from
 // repeatedly hitting the workspace repos endpoint.
 func TestSyncWorkspacesSkipsReposRefreshOnExistingWorkspace(t *testing.T) {
@@ -105,7 +105,6 @@ func TestSyncWorkspacesSkipsReposRefreshOnExistingWorkspace(t *testing.T) {
 		workspaceID,
 		[]string{"rt-1"},
 		"v1",
-		nil,
 		json.RawMessage(`{"github_enabled":true,"co_authored_by_enabled":true}`),
 	)
 

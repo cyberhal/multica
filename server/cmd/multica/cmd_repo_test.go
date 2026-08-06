@@ -189,8 +189,9 @@ func TestRunRepoRemoveRejectsMissingRepoWithoutPatch(t *testing.T) {
 	}
 }
 
-func TestRunRepoCheckoutForwardsManagedCheckoutMode(t *testing.T) {
+func TestRunRepoCheckoutSendsTaskCapabilityAndMinimalBody(t *testing.T) {
 	var body map[string]string
+	var authorization string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/repo/checkout" {
 			http.NotFound(w, r)
@@ -199,6 +200,7 @@ func TestRunRepoCheckoutForwardsManagedCheckoutMode(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Fatalf("decode checkout body: %v", err)
 		}
+		authorization = r.Header.Get("Authorization")
 		json.NewEncoder(w).Encode(map[string]string{
 			"path":        "/work/repo",
 			"branch_name": "agent/test/task",
@@ -210,7 +212,7 @@ func TestRunRepoCheckoutForwardsManagedCheckoutMode(t *testing.T) {
 	t.Setenv("MULTICA_WORKSPACE_ID", "ws-1")
 	t.Setenv("MULTICA_AGENT_NAME", "Test Agent")
 	t.Setenv("MULTICA_TASK_ID", "task-1")
-	t.Setenv("MULTICA_REPO_CHECKOUT_MODE", "isolated")
+	t.Setenv("MULTICA_REPO_CHECKOUT_TOKEN", "checkout-secret")
 
 	previousRef := repoCheckoutRef
 	repoCheckoutRef = "release/v2"
@@ -219,11 +221,37 @@ func TestRunRepoCheckoutForwardsManagedCheckoutMode(t *testing.T) {
 	if err := runRepoCheckout(&cobra.Command{}, []string{"https://github.com/org/repo.git"}); err != nil {
 		t.Fatalf("runRepoCheckout: %v", err)
 	}
-	if got := body["checkout_mode"]; got != "isolated" {
-		t.Fatalf("checkout_mode = %q, want isolated", got)
+	if authorization != "Bearer checkout-secret" {
+		t.Fatalf("Authorization = %q", authorization)
 	}
 	if got := body["ref"]; got != "release/v2" {
 		t.Fatalf("ref = %q, want release/v2", got)
+	}
+	if got := body["url"]; got != "https://github.com/org/repo.git" {
+		t.Fatalf("url = %q", got)
+	}
+	if len(body) != 2 {
+		t.Fatalf("checkout body = %#v, want only url/ref", body)
+	}
+}
+
+func TestRunRepoCheckoutRequiresTaskCapabilityBeforeRequest(t *testing.T) {
+	called := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called = true
+		http.Error(w, "unexpected request", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	t.Setenv("MULTICA_DAEMON_PORT", strings.TrimPrefix(srv.URL, "http://127.0.0.1:"))
+	t.Setenv("MULTICA_REPO_CHECKOUT_TOKEN", "")
+
+	err := runRepoCheckout(&cobra.Command{}, []string{"https://github.com/org/repo.git"})
+	if err == nil || !strings.Contains(err.Error(), "MULTICA_REPO_CHECKOUT_TOKEN not set") {
+		t.Fatalf("error = %v", err)
+	}
+	if called {
+		t.Fatal("missing capability reached daemon")
 	}
 }
 

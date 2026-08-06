@@ -346,7 +346,7 @@ func TestSyncWorkspaces_SkipsProbeWhenNothingToRegister(t *testing.T) {
 	d := fx.daemon
 	d.cfg.Agents = map[string]AgentEntry{"claude": {Path: "/fake/claude"}}
 	fx.setWorkspaces(WorkspaceInfo{ID: "ws-1", Name: "one"})
-	d.workspaces["ws-1"] = newWorkspaceState("ws-1", []string{"rt-1"}, "", nil, nil)
+	d.workspaces["ws-1"] = newWorkspaceState("ws-1", []string{"rt-1"}, "", nil)
 	d.runtimeIndex["rt-1"] = Runtime{ID: "rt-1", Provider: "claude"}
 
 	if err := d.syncWorkspacesFromAPI(context.Background(), false); err != nil {
