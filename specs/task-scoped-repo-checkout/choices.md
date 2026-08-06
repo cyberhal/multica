@@ -249,6 +249,54 @@ provides.
   pass. Future docs must not describe this slice as protection from every
   actively racing same-UID process.
 
+## Slice 04 decision audit
+
+### Locked by user
+
+#### A-04-01 — Require full host E2E for Codex, Claude, and Grok
+
+- **When:** Slice 04.
+- **The choice:** Compiled credential-free Codex, Claude, and Grok leaders each
+  prove the full daemon-produced environment, real SRT loopback, CLI checkout,
+  isolated Git authoring, cache integrity, and parent-return revocation path.
+  Kimi is not a required full host E2E. It remains in the four-provider
+  production-selector and real endpoint/repocache fixture, managed-environment
+  composition test, native protocol contracts, and opt-in admitted-artifact
+  snapshot.
+- **The gap:** Kimi's exact production artifact identity contract makes a
+  hermetic fake incompatible with a complete host E2E unless the test weakens
+  production policy, adds a backend bypass, or runs a real provider turn.
+- **Alternatives:** Add a daemon backend factory used only by tests, weaken
+  Kimi's production executable allowlist to admit a fake, or resolve ambient
+  user-installed CLIs in the default suite.
+- **The reach:** Future checkout changes must keep all three full host rows and
+  the Kimi contract composition without a second production abstraction, paid
+  model calls, or a runtime-identity escape hatch.
+- **Verdict:** **locked by user** — the user explicitly said validation of the
+  other three runtimes is sufficient after the Kimi constraint was explained.
+- **Confidence:** high.
+
+### Sound — medium confidence
+
+#### A-04-03 — Keep the task brief generic and the ref grammar single-owned
+
+- **When:** Slice 04.
+- **The choice:** The routine task brief says `--ref <revision>`. The built-in
+  runtime/repository skill and source map own the detailed branch, tag, full
+  object ID, exact GitHub PR, and exact GitLab MR grammar and its rejection
+  rules.
+- **The gap:** The spec required the built-in skill to document the grammar but
+  did not decide how much of it to repeat in every task brief.
+- **Alternatives:** Copy the complete grammar into each task brief in addition
+  to the built-in skill.
+- **The reach:** Prompt size and cache stability remain bounded, and future ref
+  grammar changes retain one detailed documentation owner. Agents must consult
+  that skill when they need the exact accepted forms.
+- **Verdict:** **sound** — the brief exposes the capability without duplicating
+  a matrix that could drift from its authoritative runtime guidance.
+- **Confidence:** medium because discoverability depends on the built-in skill
+  remaining present in the task environment.
+
 ## Planning provenance
 
 - Fewest-slices draft: favored three coarse passes and found the hardlink gap.

@@ -412,7 +412,7 @@ func TestPrepareWithRepoContext(t *testing.T) {
 	for _, want := range []string{
 		"multica repo checkout",
 		"https://github.com/org/backend",
-		"[--ref <branch-or-sha>]",
+		"[--ref <revision>]",
 		"https://github.com/org/frontend",
 	} {
 		if !strings.Contains(s, want) {

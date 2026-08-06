@@ -92,8 +92,8 @@ func assertCheckoutIsComplete(t *testing.T, checkoutPath string) {
 	}
 }
 
-// The isolated-checkout path (Linux Codex) clones the cache with
-// `git clone --local`. That command neither inherits a promisor remote's
+// The isolated-checkout path clones the cache locally. A plain local clone
+// neither inherits a promisor remote's
 // configuration nor refuses to run against an incomplete object store: it
 // exits 0 and leaves every tracked file missing from the working tree. Without
 // the promisor config restored on the new checkout, an agent starts work in
@@ -215,10 +215,10 @@ func TestReusedIsolatedCheckoutRepairsPromisorConfig(t *testing.T) {
 	assertCheckoutIsComplete(t, second.Path)
 }
 
-// The linked-worktree path used by every other runtime shares the cache's own
-// object store and config, so it lazily fetches without any extra wiring. This
-// pins that difference so the promisor handling is not "fixed" by pushing it
-// into the shared cache later.
+// The retained linked-worktree path shares the cache's own object store and
+// config, so it lazily fetches without any extra wiring. This pins that
+// difference so the promisor handling is not "fixed" by pushing it into the
+// shared cache later.
 func TestCreateWorktreeFromPartialCacheHasFileContents(t *testing.T) {
 	t.Parallel()
 	sourceRepo := createFilterableTestRepo(t)

@@ -211,15 +211,17 @@ func TestRunTaskAnthropicSRTStartsClaudeAfterProbeAndBeforePrompt(t *testing.T) 
 		return readinessLauncher, nil
 	}
 
-	result, err := d.runTask(context.Background(), Task{
+	task := Task{
 		ID:          taskID,
 		AgentID:     "agent-srt-claude",
 		RuntimeID:   "runtime-srt-claude",
 		IssueID:     "issue-srt-claude",
 		WorkspaceID: "workspace-srt-claude",
 		AuthToken:   "mat_srt_claude",
+		Repos:       []RepoData{{URL: "https://github.com/org/claude-task-repo.git"}},
 		Agent:       &AgentData{ID: "agent-srt-claude", Name: "SRT Claude"},
-	}, "claude", 0, logger)
+	}
+	result, err := d.runTask(context.Background(), task, "claude", 0, logger)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -233,8 +235,16 @@ func TestRunTaskAnthropicSRTStartsClaudeAfterProbeAndBeforePrompt(t *testing.T) 
 	if _, err := os.Stat(promptReadMarker); err != nil {
 		t.Fatalf("Claude did not receive prompt after StartTask: %v", err)
 	}
-	if specs := readinessLauncher.specsSnapshot(); len(specs) != 2 {
+	specs := readinessLauncher.specsSnapshot()
+	if len(specs) != 2 {
 		t.Fatalf("Claude SRT launch specs = %d, want one policy probe and one runtime", len(specs))
+	}
+	runtimeEnv := environmentSliceMap(specs[1].Env)
+	if runtimeEnv["MULTICA_DAEMON_URL"] != "http://127.1:19514" || runtimeEnv[repoCheckoutTokenEnv] == "" {
+		t.Fatalf("Claude runtime checkout environment = route:%q token_present:%v", runtimeEnv["MULTICA_DAEMON_URL"], runtimeEnv[repoCheckoutTokenEnv] != "")
+	}
+	if _, _, _, authErr := d.repoCheckoutCapabilities.authorize(runtimeEnv[repoCheckoutTokenEnv], task.Repos[0].URL); !errors.Is(authErr, errRepoCheckoutUnauthorized) {
+		t.Fatalf("Claude checkout capability survived parent runtime return: %v", authErr)
 	}
 }
 

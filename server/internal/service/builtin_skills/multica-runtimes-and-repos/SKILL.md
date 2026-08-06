@@ -42,12 +42,14 @@ multica runtime activity <runtime-id> --output json
 multica runtime update <runtime-id> --target-version <version> --output json
 multica runtime delete <runtime-id>
 multica repo checkout <url>
-multica repo checkout <url> --ref <branch-or-sha>
+multica repo checkout <url> --ref <revision>
 ```
 
-`runtime update` and `runtime delete` are writes. Starting a runtime update is limited to its owner or a workspace owner/admin; the original initiator may keep polling that specific in-flight request if their admin role changes. `runtime delete` removes a runtime registration; if active agents are still bound, it refuses unless the user explicitly passes `--cascade`, which archives those agents and cancels their queued/running tasks before deleting the runtime. `repo checkout` creates a dedicated branch in the task working directory. Most runtimes use a linked worktree; Linux Codex uses task-local Git metadata so its `workspace-write` sandbox can stage and commit without making the shared `.repos` cache writable.
+`runtime update` and `runtime delete` are writes. Starting a runtime update is limited to its owner or a workspace owner/admin; the original initiator may keep polling that specific in-flight request if their admin role changes. `runtime delete` removes a runtime registration; if active agents are still bound, it refuses unless the user explicitly passes `--cascade`, which archives those agents and cancels their queued/running tasks before deleting the runtime. `repo checkout` creates a dedicated branch in the task working directory. Anthropic SRT tasks for Codex, Claude Code, Kimi Code, and Grok Build use task-local Git metadata on macOS and Linux, so normal staging and commits cannot mutate the daemon's shared repo cache. Linux Codex also uses this layout outside SRT. macOS Codex named permission profiles and other legacy runtimes retain linked worktrees.
 
-`repo checkout` requires the active task's daemon endpoint (`MULTICA_DAEMON_PORT`) and checkout capability (`MULTICA_REPO_CHECKOUT_TOKEN`); it is intended to run only inside a daemon task. If either is absent, you are not in the normal agent checkout path. The daemon, not the command body, owns the workspace, task, workdir, agent, allowed repo URLs, and checkout layout. When a project `github_repo` resource has `resource_ref.ref`, `repo checkout <url>` uses that ref by default for the current task; an explicit `repo checkout <url> --ref <branch-or-sha>` overrides it.
+`repo checkout` requires the active task's daemon endpoint (`MULTICA_DAEMON_PORT`) and checkout capability (`MULTICA_REPO_CHECKOUT_TOKEN`); it is intended to run only inside a daemon task. If either is absent, you are not in the normal agent checkout path. The daemon, not the command body, owns the workspace, task, workdir, agent, exact repo URLs available to that task, and checkout layout. A task with several repos checks out only the URL requested by the agent.
+
+When a project `github_repo` resource has `resource_ref.ref`, `repo checkout <url>` uses that ref by default for the current task. `--ref` accepts a branch, tag, full commit ID, or an exact GitHub pull-request/GitLab merge-request ref; it does not accept arbitrary refspecs or abbreviated commit IDs. Branches, tags, and review refs must resolve from the remote at checkout time. A full commit ID may already be present in the cache or be fetched by that exact ID. A missing ref or remote/authentication failure is reported as a checkout error instead of silently using a stale named revision.
 
 ## Debugging an agent that did not run
 
@@ -64,7 +66,7 @@ Check in this order:
 
 ## Repos
 
-The runtime brief lists repos available to this task. Treat that list as the authority for agent checkout unless the user explicitly asks to bind a new project resource.
+The runtime brief lists the exact repo URLs available to this task. Treat that task snapshot as the checkout authority. Adding or changing a project resource affects future task context; it does not widen a capability that is already running.
 
 Workspace repos and project resources are not the same thing:
 

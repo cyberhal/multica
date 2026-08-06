@@ -43,6 +43,26 @@ func TestConfigureAnthropicSRTDaemonEnvironmentOwnsLoopbackRoutes(t *testing.T) 
 	}
 }
 
+func TestKimiManagedStateLayerPreservesCheckoutCapabilityAndLoopbackRoute(t *testing.T) {
+	environment := map[string]string{
+		repoCheckoutTokenEnv: "checkout-capability-canary",
+		"MULTICA_DAEMON_URL": "http://attacker.invalid",
+	}
+	layerExactManagedEnvironment(environment, map[string]string{"KIMI_CODE_HOME": "/task/kimi"})
+	if err := configureAnthropicSRTDaemonEnvironment(environment, "http://localhost:8080", 19514); err != nil {
+		t.Fatal(err)
+	}
+	if environment[repoCheckoutTokenEnv] != "checkout-capability-canary" {
+		t.Fatal("Kimi state layering removed the task checkout capability")
+	}
+	if environment["MULTICA_DAEMON_URL"] != "http://127.1:19514" {
+		t.Fatalf("Kimi daemon route = %q, want proxy loopback", environment["MULTICA_DAEMON_URL"])
+	}
+	if environment["KIMI_CODE_HOME"] != "/task/kimi" {
+		t.Fatal("Kimi managed state was not applied")
+	}
+}
+
 func TestConfigureAnthropicSRTDaemonEnvironmentRejectsHTTPSLoopback(t *testing.T) {
 	if err := configureAnthropicSRTDaemonEnvironment(map[string]string{}, "https://localhost:8443", 19514); err == nil {
 		t.Fatal("expected HTTPS loopback rewrite to fail closed")

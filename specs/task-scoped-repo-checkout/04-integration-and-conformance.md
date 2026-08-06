@@ -20,14 +20,19 @@ legacy behavior and reproducible macOS/Linux evidence.
 3. Describe the agent-visible contract rather than implementation internals:
    checkout is task-only, exact task repo URLs are available, explicit refs are
    bounded, and failure to resolve a remote ref is actionable.
-4. Add deterministic daemon/fake-runtime integration fixtures for Codex, Claude,
-   Kimi, and Grok. They must not invoke real agent CLIs in the default suite.
+4. Add deterministic daemon/fake-runtime integration fixtures for Codex,
+   Claude, and Grok, plus production-selector/endpoint conformance for Kimi.
+   They must not invoke real agent CLIs in the default suite.
 
 ## Integrated evidence
 
-- For each of the four providers, a daemon-produced SRT task environment carries
+- For Codex, Claude, and Grok, a daemon-produced SRT task environment carries
   the local capability, reaches the daemon through the SRT loopback proxy, and
-  gets daemon-selected isolated metadata.
+  gets daemon-selected isolated metadata. Kimi retains production-selector,
+  real endpoint/repocache, managed-environment composition, protocol-contract,
+  and opt-in exact-artifact snapshot evidence; the user explicitly accepted
+  that its exact allowlist prevents a hermetic full-proxy fake from being a
+  release blocker.
 - Parent runtime return revokes the capability; no checkout or Git child remains
   active, and no transient cache ref survives.
 - Default, branch, tag, full SHA, GitHub pull ref, and GitLab merge-request ref

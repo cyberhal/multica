@@ -288,7 +288,7 @@ type CachedRepo struct {
 type Cache struct {
 	root   string // base directory for all caches (e.g. ~/multica_workspaces/.repos)
 	logger *slog.Logger
-	// repoLocks maps bare repo path → dedicated mutex. Any mutating operation
+	// repoLocks maps bare repo path → dedicated context-aware gate. Any mutating operation
 	// on a given bare repo (clone, fetch, worktree add, ref update) must
 	// hold its lock — git's own lockfiles (packed-refs.lock, config.lock,
 	// worktree admin dirs) don't tolerate parallel mutations on the same
@@ -313,7 +313,7 @@ func New(root string, logger *slog.Logger) *Cache {
 	return &Cache{root: root, logger: logger}
 }
 
-// lockForRepo returns the mutex dedicated to the given bare repo path. See
+// lockForRepo returns the gate dedicated to the given bare repo path. See
 // the Cache.repoLocks field comment for semantics.
 func (c *Cache) lockForRepo(barePath string) *repoMutex {
 	if l, ok := c.repoLocks.Load(barePath); ok {

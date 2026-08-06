@@ -58,6 +58,7 @@ func TestPrepareAnthropicSRTLaunchSnapshotOwnsCodexStateEnvironmentAndLauncher(t
 		"CODEX_HOME":         "/custom/codex",
 		"Multica_Server_URL": "http://attacker.invalid",
 		"MULTICA_DAEMON_URL": "http://attacker.invalid",
+		repoCheckoutTokenEnv: "checkout-capability-canary",
 		"NO_PROXY":           "localhost,::1",
 		"UNRELATED":          "kept",
 	}
@@ -86,6 +87,9 @@ func TestPrepareAnthropicSRTLaunchSnapshotOwnsCodexStateEnvironmentAndLauncher(t
 	}
 	if snapshot.environment["MULTICA_SERVER_URL"] != "http://127.1:8080/api" || snapshot.environment["MULTICA_DAEMON_URL"] != "http://127.1:19514" {
 		t.Fatalf("managed daemon routes = %#v", snapshot.environment)
+	}
+	if snapshot.environment[repoCheckoutTokenEnv] != "checkout-capability-canary" {
+		t.Fatal("Codex snapshot lost the task checkout capability")
 	}
 	if snapshot.environment["NO_PROXY"] != "localhost,::1" || snapshot.environment["UNRELATED"] != "kept" {
 		t.Fatal("snapshot changed an environment name it does not own")
@@ -269,6 +273,7 @@ func TestPrepareAnthropicSRTLaunchSnapshotSeedsClaudeFromAncestorHome(t *testing
 	}
 	snapshot, err := d.prepareAnthropicSRTLaunchSnapshot(context.Background(), anthropicSRTLaunchInput{
 		Provider: "claude", ExecutablePath: claudePath, CLIVersion: agent.ClaudeSRTVerifiedVersion, Paths: paths,
+		BaseEnvironment: map[string]string{repoCheckoutTokenEnv: "checkout-capability-canary"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -284,6 +289,7 @@ func TestPrepareAnthropicSRTLaunchSnapshotSeedsClaudeFromAncestorHome(t *testing
 	if snapshot.claudeRuntimePolicy == nil {
 		t.Fatal("Claude snapshot omitted the verified external-SRT policy")
 	}
+	assertSnapshotCheckoutEnvironment(t, snapshot.environment)
 	if len(launcher.specs) != 0 {
 		t.Fatal("snapshot preparation launched Claude before task execution readiness")
 	}
@@ -356,6 +362,7 @@ func TestPrepareAnthropicSRTLaunchSnapshotGrokReadinessUsesSelectedLauncher(t *t
 			requestsPath := filepath.Join(t.TempDir(), "requests.jsonl")
 			baseEnvironment := map[string]string{
 				"GROK_REQUESTS_FILE": requestsPath,
+				repoCheckoutTokenEnv: "checkout-capability-canary",
 			}
 			if tc.requireAuth {
 				baseEnvironment["GROK_REQUIRE_AUTH"] = "1"
@@ -378,6 +385,7 @@ func TestPrepareAnthropicSRTLaunchSnapshotGrokReadinessUsesSelectedLauncher(t *t
 			if err != nil {
 				t.Fatal(err)
 			}
+			assertSnapshotCheckoutEnvironment(t, snapshot.environment)
 			backend, err := agent.New("grok", agent.Config{
 				ExecutablePath:         snapshot.backendExecutablePath,
 				CLIVersion:             snapshot.backendCLIVersion,
@@ -424,6 +432,16 @@ func TestPrepareAnthropicSRTLaunchSnapshotGrokReadinessUsesSelectedLauncher(t *t
 				t.Fatalf("selected executable identity = %+v, want path=%q sha256=%q", identity, canonicalPath, wantDigest)
 			}
 		})
+	}
+}
+
+func assertSnapshotCheckoutEnvironment(t *testing.T, environment map[string]string) {
+	t.Helper()
+	if environment[repoCheckoutTokenEnv] != "checkout-capability-canary" {
+		t.Fatal("SRT snapshot lost the task checkout capability")
+	}
+	if environment["MULTICA_DAEMON_URL"] != "http://127.1:19514" {
+		t.Fatalf("SRT snapshot daemon route = %q, want proxy loopback", environment["MULTICA_DAEMON_URL"])
 	}
 }
 

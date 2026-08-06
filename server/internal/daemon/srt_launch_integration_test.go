@@ -72,6 +72,7 @@ func TestPrepareAnthropicSRTLaunchSnapshotKimiRealVariantsNoPrompt(t *testing.T)
 			}
 			snapshot, err := d.prepareAnthropicSRTLaunchSnapshot(context.Background(), anthropicSRTLaunchInput{
 				Provider: "kimi", ExecutablePath: test.executable, Paths: paths,
+				BaseEnvironment: map[string]string{repoCheckoutTokenEnv: "checkout-capability-canary"},
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -85,6 +86,7 @@ func TestPrepareAnthropicSRTLaunchSnapshotKimiRealVariantsNoPrompt(t *testing.T)
 			if snapshot.environment["KIMI_CODE_HOME"] != issueState {
 				t.Fatalf("Kimi snapshot state home = %q, want %q", snapshot.environment["KIMI_CODE_HOME"], issueState)
 			}
+			assertSnapshotCheckoutEnvironment(t, snapshot.environment)
 			seededConfig, err := os.ReadFile(filepath.Join(issueState, "config.toml"))
 			if err != nil || string(seededConfig) != "default_model = 'integration-canary'\n" {
 				t.Fatalf("Kimi snapshot seeded config = %q, %v", seededConfig, err)

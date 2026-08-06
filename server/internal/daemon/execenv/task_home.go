@@ -39,7 +39,7 @@ import (
 // `git commit` inside a linked worktree has the same root sandbox constraint:
 // Codex resolves the worktree's `.git` pointer and keeps the external gitdir
 // read-only even inside a writable_root. The repo checkout path handles that
-// separately by giving Linux Codex tasks an isolated, task-local `.git`
+// separately by giving policy-selected tasks an isolated, task-local `.git`
 // directory instead of widening this writable-root grant (#2925).
 
 // taskHomeSeedEntries are top-level entries symlinked from the user's real home
