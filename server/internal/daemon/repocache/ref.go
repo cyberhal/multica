@@ -189,13 +189,19 @@ func validRefName(name string) bool {
 type materializedRef struct {
 	baseRef string
 	commit  string
-	cleanup func()
+	cleanup func() error
 }
 
-func (m materializedRef) close() {
+func (m materializedRef) close() error {
 	if m.cleanup != nil {
-		m.cleanup()
+		return m.cleanup()
 	}
+	return nil
+}
+
+type remoteRefSource struct {
+	ref      string
+	objectID string
 }
 
 func materializeRequestedRef(runner gitRunner, barePath string, requested requestedRef) (materializedRef, error) {
@@ -222,11 +228,11 @@ func materializeRequestedRef(runner gitRunner, barePath string, requested reques
 		return materializeObjectID(runner, barePath, requested.name)
 	}
 
-	sourceRef, err := resolveRemoteSource(runner, barePath, requested)
+	source, err := resolveRemoteSource(runner, barePath, requested)
 	if err != nil {
 		return materializedRef{}, err
 	}
-	return fetchTransientRef(runner, barePath, sourceRef)
+	return fetchTransientRef(runner, barePath, source)
 }
 
 func materializeObjectID(runner gitRunner, barePath, objectID string) (materializedRef, error) {
@@ -252,10 +258,10 @@ func materializeObjectID(runner gitRunner, barePath, objectID string) (materiali
 	if err := localRunner.run("-C", barePath, "cat-file", "-e", objectID); err == nil {
 		return materializedRef{}, newCheckoutError(CheckoutErrorInvalidRef, fmt.Errorf("object is not a commit"))
 	}
-	return fetchTransientRef(runner, barePath, objectID)
+	return fetchTransientRef(runner, barePath, remoteRefSource{ref: objectID, objectID: objectID})
 }
 
-func resolveRemoteSource(runner gitRunner, barePath string, requested requestedRef) (string, error) {
+func resolveRemoteSource(runner gitRunner, barePath string, requested requestedRef) (remoteRefSource, error) {
 	var candidates []string
 	switch requested.kind {
 	case requestedRefName:
@@ -263,7 +269,7 @@ func resolveRemoteSource(runner gitRunner, barePath string, requested requestedR
 	case requestedRefBranch, requestedRefTag, requestedRefPseudo:
 		candidates = []string{requested.name}
 	default:
-		return "", newCheckoutError(CheckoutErrorInvalidRef, fmt.Errorf("unsupported ref kind"))
+		return remoteRefSource{}, newCheckoutError(CheckoutErrorInvalidRef, fmt.Errorf("unsupported ref kind"))
 	}
 
 	args := []string{"-C", barePath, "ls-remote", "--exit-code", "--refs", "origin"}
@@ -271,59 +277,89 @@ func resolveRemoteSource(runner gitRunner, barePath string, requested requestedR
 	out, err := runner.combinedOutput(args...)
 	if err != nil {
 		if runner.ctx.Err() != nil {
-			return "", checkoutCanceled(runner.ctx.Err())
+			return remoteRefSource{}, checkoutCanceled(runner.ctx.Err())
 		}
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) && exitErr.ExitCode() == 2 {
-			return "", newCheckoutError(CheckoutErrorRefNotFound, err)
+			return remoteRefSource{}, newCheckoutError(CheckoutErrorRefNotFound, err)
 		}
-		return "", newCheckoutError(CheckoutErrorRemote, err)
+		return remoteRefSource{}, newCheckoutError(CheckoutErrorRemote, err)
 	}
-	found := make(map[string]bool, len(candidates))
+	found := make(map[string]string, len(candidates))
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 		fields := strings.Fields(line)
-		if len(fields) == 2 {
-			found[fields[1]] = true
+		if len(fields) != 2 {
+			continue
 		}
+		objectID := strings.ToLower(fields[0])
+		if (len(objectID) != 40 && len(objectID) != 64) || !isHex(objectID) {
+			return remoteRefSource{}, newCheckoutError(CheckoutErrorRemote, fmt.Errorf("remote returned an invalid object id"))
+		}
+		if previous, exists := found[fields[1]]; exists && previous != objectID {
+			return remoteRefSource{}, newCheckoutError(CheckoutErrorRemote, fmt.Errorf("remote returned conflicting object ids"))
+		}
+		found[fields[1]] = objectID
 	}
 	for _, candidate := range candidates {
-		if found[candidate] {
-			return candidate, nil
+		if objectID, ok := found[candidate]; ok {
+			return remoteRefSource{ref: candidate, objectID: objectID}, nil
 		}
 	}
-	return "", newCheckoutError(CheckoutErrorRefNotFound, fmt.Errorf("remote returned no exact match"))
+	return remoteRefSource{}, newCheckoutError(CheckoutErrorRefNotFound, fmt.Errorf("remote returned no exact match"))
 }
 
 const transientRefNamespace = "refs/multica/checkouts/"
 
-func fetchTransientRef(runner gitRunner, barePath, sourceRef string) (materializedRef, error) {
+func fetchTransientRef(runner gitRunner, barePath string, source remoteRefSource) (materializedRef, error) {
 	transientRef, err := newTransientRef()
 	if err != nil {
 		return materializedRef{}, newCheckoutError(CheckoutErrorInternal, err)
 	}
-	cleanup := func() {
+	cleanup := func() error {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		_ = newGitRunner(cleanupCtx).run("-C", barePath, "update-ref", "-d", transientRef)
+		return newGitRunner(cleanupCtx).run("-C", barePath, "update-ref", "-d", transientRef)
 	}
 	if _, err := runner.combinedOutput(
-		"-C", barePath, "fetch", "--force", "--no-tags", "origin", sourceRef+":"+transientRef,
+		"-C", barePath, "fetch", "--force", "--no-tags", "origin", source.ref+":"+transientRef,
 	); err != nil {
-		cleanup()
+		var primary error
 		if runner.ctx.Err() != nil {
-			return materializedRef{}, checkoutCanceled(runner.ctx.Err())
+			primary = checkoutCanceled(runner.ctx.Err())
+		} else {
+			primary = newCheckoutError(CheckoutErrorRemote, err)
 		}
-		return materializedRef{}, newCheckoutError(CheckoutErrorRemote, err)
+		return materializedRef{}, joinTransientCleanupError(primary, cleanup())
 	}
-	commit, err := resolveCommit(runner, barePath, transientRef)
+
+	// The transient ref makes the fetched object reachable in the shared bare
+	// cache, but it is not an authority for commit selection. A linked task can
+	// write the same bare repository outside this process, so bind checkout to
+	// the exact object ID advertised by ls-remote (or explicitly requested by
+	// full object ID). A hostile rewrite can at most make checkout fail; it
+	// cannot steer checkout to a different commit.
+	commit, err := resolveCommit(runner.withoutLazyFetch(), barePath, source.objectID)
 	if err != nil {
-		cleanup()
+		var primary error
 		if runner.ctx.Err() != nil {
-			return materializedRef{}, checkoutCanceled(runner.ctx.Err())
+			primary = checkoutCanceled(runner.ctx.Err())
+		} else {
+			primary = newCheckoutError(CheckoutErrorInvalidRef, fmt.Errorf("fetched object does not peel to a commit: %w", err))
 		}
-		return materializedRef{}, newCheckoutError(CheckoutErrorInvalidRef, fmt.Errorf("fetched ref does not peel to a commit: %w", err))
+		return materializedRef{}, joinTransientCleanupError(primary, cleanup())
 	}
 	return materializedRef{baseRef: transientRef, commit: commit, cleanup: cleanup}, nil
+}
+
+func joinTransientCleanupError(primary, cleanupErr error) error {
+	if cleanupErr == nil {
+		return primary
+	}
+	cleanupErr = newCheckoutError(CheckoutErrorInternal, fmt.Errorf("delete transient ref: %w", cleanupErr))
+	if primary == nil {
+		return cleanupErr
+	}
+	return errors.Join(primary, cleanupErr)
 }
 
 func newTransientRef() (string, error) {

@@ -715,7 +715,12 @@ func (c *Cache) CreateWorktree(ctx context.Context, params WorktreeParams) (_ *W
 	if err != nil {
 		return nil, err
 	}
-	defer materialized.close()
+	defer func() {
+		if cleanupErr := materialized.close(); cleanupErr != nil {
+			retErr = checkoutMaterializationError(runner.ctx, retErr)
+			retErr = joinTransientCleanupError(retErr, cleanupErr)
+		}
+	}()
 	baseRef := materialized.baseRef
 	baseCommit := materialized.commit
 

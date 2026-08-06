@@ -6,9 +6,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestParseRequestedRef(t *testing.T) {
@@ -334,6 +336,118 @@ func TestConcurrentExactCheckoutsNeverCrossCommits(t *testing.T) {
 	assertTransientRefsEmpty(t, cache.Lookup("ws-1", sourceRepo))
 }
 
+func TestExplicitRefIsBoundToAdvertisedObjectID(t *testing.T) {
+	sourceRepo, cache := syncedTestCache(t)
+	attackerCommit := gitHead(t, sourceRepo)
+	runGitAuthored(t, sourceRepo, "checkout", "-b", "hostile/target")
+	addEmptyCommit(t, sourceRepo, "advertised target")
+	want := gitHead(t, sourceRepo)
+
+	installGitInterposer(t)
+	t.Setenv("MULTICA_TEST_TAMPER_TRANSIENT", attackerCommit)
+
+	result := createCheckoutAtRef(t, cache, sourceRepo, "hostile/target", "hostile-ref")
+	if got := gitHead(t, result.Path); got != want {
+		t.Fatalf("worktree HEAD = %s, want advertised commit %s (attacker commit %s)", got, want, attackerCommit)
+	}
+	assertTransientRefsEmpty(t, cache.Lookup("ws-1", sourceRepo))
+}
+
+func TestTransientRefCleanupFailureIsReported(t *testing.T) {
+	sourceRepo, cache := syncedTestCache(t)
+	runGitAuthored(t, sourceRepo, "checkout", "-b", "cleanup/failure")
+	addEmptyCommit(t, sourceRepo, "cleanup target")
+	barePath := cache.Lookup("ws-1", sourceRepo)
+
+	installGitInterposer(t)
+	t.Setenv("MULTICA_TEST_FAIL_TRANSIENT_DELETE", "1")
+
+	_, err := cache.CreateWorktree(context.Background(), WorktreeParams{
+		WorkspaceID: "ws-1", RepoURL: sourceRepo, WorkDir: t.TempDir(), Ref: "cleanup/failure",
+		AgentName: "reviewer", TaskID: "cleanup-failure",
+	})
+	if got := CheckoutErrorKindOf(err); got != CheckoutErrorInternal {
+		t.Fatalf("cleanup failure kind = %q, want %q: %v", got, CheckoutErrorInternal, err)
+	}
+	out, listErr := exec.Command("git", "-C", barePath, "for-each-ref", "--format=%(refname)", transientRefNamespace).Output()
+	if listErr != nil {
+		t.Fatalf("list transient refs: %v", listErr)
+	}
+	if refs := strings.TrimSpace(string(out)); refs == "" {
+		t.Fatal("cleanup failure did not leave the transient ref needed to prove deletion failed")
+	}
+
+	t.Setenv("MULTICA_TEST_FAIL_TRANSIENT_DELETE", "")
+	if err := pruneTransientRefs(newGitRunner(context.Background()), barePath); err != nil {
+		t.Fatalf("prune transient refs after injected failure: %v", err)
+	}
+}
+
+func TestTransientRefCleanupFailurePreservesPrimaryClassification(t *testing.T) {
+	sourceRepo := createTestRepo(t)
+	blobPath := filepath.Join(sourceRepo, "blob.txt")
+	if err := os.WriteFile(blobPath, []byte("not a commit"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command("git", "-C", sourceRepo, "hash-object", "-w", blobPath).Output()
+	if err != nil {
+		t.Fatalf("hash blob: %v", err)
+	}
+	runGitAuthored(t, sourceRepo, "tag", "cleanup-blob", strings.TrimSpace(string(out)))
+	cache := New(t.TempDir(), testLogger())
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
+		t.Fatal(err)
+	}
+	barePath := cache.Lookup("ws-1", sourceRepo)
+
+	installGitInterposer(t)
+	t.Setenv("MULTICA_TEST_FAIL_TRANSIENT_DELETE", "1")
+	_, err = cache.CreateWorktree(context.Background(), WorktreeParams{
+		WorkspaceID: "ws-1", RepoURL: sourceRepo, WorkDir: t.TempDir(), Ref: "refs/tags/cleanup-blob",
+		AgentName: "reviewer", TaskID: "cleanup-primary",
+	})
+	if got := CheckoutErrorKindOf(err); got != CheckoutErrorInvalidRef {
+		t.Fatalf("combined failure kind = %q, want primary %q: %v", got, CheckoutErrorInvalidRef, err)
+	}
+
+	t.Setenv("MULTICA_TEST_FAIL_TRANSIENT_DELETE", "")
+	if err := pruneTransientRefs(newGitRunner(context.Background()), barePath); err != nil {
+		t.Fatalf("prune transient refs after injected failure: %v", err)
+	}
+}
+
+func TestTransientRefCleanupFailurePreservesMaterializationCancellation(t *testing.T) {
+	sourceRepo, cache := syncedTestCache(t)
+	runGitAuthored(t, sourceRepo, "checkout", "-b", "cleanup/canceled")
+	addEmptyCommit(t, sourceRepo, "canceled target")
+	barePath := cache.Lookup("ws-1", sourceRepo)
+
+	installGitInterposer(t)
+	t.Setenv("MULTICA_TEST_FAIL_TRANSIENT_DELETE", "1")
+	t.Setenv("MULTICA_TEST_DELAY_WORKTREE_ADD", "1")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, err := cache.CreateWorktree(ctx, WorktreeParams{
+		WorkspaceID: "ws-1", RepoURL: sourceRepo, WorkDir: t.TempDir(), Ref: "cleanup/canceled",
+		AgentName: "reviewer", TaskID: "cleanup-canceled",
+	})
+	if got := CheckoutErrorKindOf(err); got != CheckoutErrorCanceled || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("combined cancellation kind = %q, want %q with deadline cause: %v", got, CheckoutErrorCanceled, err)
+	}
+	out, listErr := exec.Command("git", "-C", barePath, "for-each-ref", "--format=%(refname)", transientRefNamespace).Output()
+	if listErr != nil {
+		t.Fatalf("list transient refs: %v", listErr)
+	}
+	if refs := strings.TrimSpace(string(out)); refs == "" {
+		t.Fatal("cleanup failure did not leave a transient ref")
+	}
+
+	t.Setenv("MULTICA_TEST_FAIL_TRANSIENT_DELETE", "")
+	if err := pruneTransientRefs(newGitRunner(context.Background()), barePath); err != nil {
+		t.Fatalf("prune transient refs after injected failure: %v", err)
+	}
+}
+
 func TestCanceledCheckoutDoesNotWaitForRepoLock(t *testing.T) {
 	t.Parallel()
 	sourceRepo, cache := syncedTestCache(t)
@@ -401,4 +515,62 @@ func assertTransientRefsEmpty(t *testing.T, barePath string) {
 	if refs := strings.TrimSpace(string(out)); refs != "" {
 		t.Fatalf("transient refs leaked:\n%s", refs)
 	}
+}
+
+func installGitInterposer(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("Git interposer fixture requires a POSIX shell")
+	}
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("find git: %v", err)
+	}
+	interposerDir := t.TempDir()
+	interposerPath := filepath.Join(interposerDir, "git")
+	const script = `#!/bin/sh
+if [ -n "$MULTICA_TEST_FAIL_TRANSIENT_DELETE" ] &&
+   [ "$3" = "update-ref" ] &&
+   [ "$4" = "-d" ]; then
+	case "$5" in
+		refs/multica/checkouts/*) exit 73 ;;
+	esac
+fi
+if [ -n "$MULTICA_TEST_DELAY_WORKTREE_ADD" ] &&
+   [ "$3" = "worktree" ] &&
+   [ "$4" = "add" ]; then
+	sleep 5
+fi
+
+"$MULTICA_TEST_REAL_GIT" "$@"
+status=$?
+if [ "$status" -ne 0 ]; then
+	exit "$status"
+fi
+
+last=
+bare=
+previous=
+for argument in "$@"; do
+	if [ "$previous" = "-C" ] && [ -z "$bare" ]; then
+		bare="$argument"
+	fi
+	previous="$argument"
+	last="$argument"
+done
+if [ -n "$MULTICA_TEST_TAMPER_TRANSIENT" ]; then
+	case "$last" in
+		*:refs/multica/checkouts/*)
+			transient_ref=${last#*:}
+			"$MULTICA_TEST_REAL_GIT" -C "$bare" update-ref "$transient_ref" "$MULTICA_TEST_TAMPER_TRANSIENT" || exit $?
+			;;
+	esac
+fi
+exit 0
+`
+	if err := os.WriteFile(interposerPath, []byte(script), 0o755); err != nil {
+		t.Fatalf("write git interposer: %v", err)
+	}
+	t.Setenv("MULTICA_TEST_REAL_GIT", realGit)
+	t.Setenv("PATH", interposerDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
