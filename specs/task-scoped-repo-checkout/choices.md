@@ -150,6 +150,105 @@ following choices inside the boundaries the plan left open.
   normal branch name or user-facing workflow.
 - **Confidence:** high.
 
+## Slice 03 decision audit
+
+No remaining high- or medium-severity implementation defect was found in the
+final independent review. The checkout-only boundary intentionally leaves one
+container/VM concern visible instead of claiming stronger isolation than it
+provides.
+
+### Sound — high confidence
+
+#### A-03-01 — Keep checkout control state with the task root
+
+- **The choice:** Fresh staging, reuse quarantine, and final/pending ownership
+  proofs live in a daemon-controlled sibling of the task workdir. The location
+  is on the checkout filesystem, outside the runtime writable root, and is
+  removed with the task root. Checkout-path locks count holders and waiters and
+  delete their entry after the last release or cancellation.
+- **Alternatives:** Put staging and proofs under the bare cache, assume cache
+  and workdir share a mount, or retain one lock/marker forever per task path.
+- **Consequence:** Publication and recovery use atomic rename even when the
+  cache is on another volume, without leaking memory keys or marker inodes for
+  historical task paths.
+- **Verdict:** **sound** — it gives the state one lifecycle owner and prevents
+  different repositories with the same basename from both reporting success.
+
+#### A-03-02 — Treat task-owned Git as offline, executable input
+
+- **The choice:** Before touching task metadata, partial-clone trees are
+  hydrated in the daemon-owned cache with the daemon credential environment.
+  Task-owned Git then has no inherited `GIT_*`, system/global config, hooks,
+  fsmonitor, replace objects, or lazy fetch. Local config is rebuilt from a
+  same-filesystem `git init` probe plus an exact daemon allowlist; replace refs
+  and grafts are removed.
+- **Alternatives:** Carry credential helpers and global config into privileged
+  Git operations on task files, or let checkout/reset lazy-fetch from origin.
+- **Consequence:** Private partial repositories retain daemon authentication,
+  while task config cannot turn a local checkout operation into code execution,
+  alternate object resolution, or a different authorized tree.
+- **Verdict:** **sound** — the daemon-only URL-rewrite fixture proves the
+  credential seam without exposing it to task-owned Git.
+
+#### A-03-03 — Validate and privatize before privileged reuse
+
+- **The choice:** Reuse first moves the stable `O_NOFOLLOW`-opened root into
+  quarantine, then performs a context-aware, bounded no-follow walk over
+  `.git`. Symlinks, special nodes, case variants of `commondir`, alternates,
+  and HTTP alternates are rejected. Metadata reads are capped at 1 MiB. A v1
+  object store is copied file-by-file with fsync and atomic replacement, then
+  full-fscked before a daemon-owned final proof is written.
+- **Alternatives:** Maintain a blacklist of executable config keys, trust a
+  task-side marker, copy only currently shared objects, or recreate the repo
+  and lose local refs.
+- **Consequence:** The first v1 reuse is proportional to the object store and
+  unusual task-local Git customizations fail closed, but cache inodes, refs,
+  modes, and object bytes cannot be mutated through the published checkout.
+- **Verdict:** **sound** — tests cover hostile reflog symlinks, path redirects,
+  oversized sparse metadata, hardlink mutation, and local-commit preservation.
+
+#### A-03-04 — Use pending proof for the last-hardlink interruption window
+
+- **The choice:** After legacy identity is proven but before the first object
+  replacement, write an identity-bound pending proof. A retry may use it when
+  every former hardlink is already private but fsck/final proof did not finish.
+- **Alternatives:** Require one shared inode forever, or accept task-writable
+  config alone as ownership proof.
+- **Consequence:** Cancellation or crash after the final replacement remains
+  retryable without weakening repository identity.
+- **Verdict:** **sound** — the exact last-hardlink-before-marker window has a
+  deterministic regression fixture.
+
+### Deliberately fail closed — medium confidence
+
+#### A-03-05 — Do not adopt an unproved legacy checkout after cache repack
+
+- **The choice:** A genuine pre-proof v1 checkout still needs an object inode
+  shared with the authorized cache. If cache GC/repack already removed every
+  matching path and no pending/final proof exists, checkout refuses adoption.
+- **Alternatives:** Trust task-writable legacy config and origin, or delete and
+  recreate the checkout.
+- **Consequence:** This rare legacy state may require manual recovery of local
+  refs/commits.
+- **Verdict:** **sound for the current security boundary** — fail-closed identity
+  is safer than silently taking ownership of an arbitrary same-name directory.
+
+### Deferred boundary — accepted by user
+
+#### A-03-06 — Quarantine does not revoke already-open file descriptors
+
+- **The choice:** Treat removal from the runtime-writable pathname namespace as
+  the checkout-only boundary. Do not claim that rename revokes a file or
+  directory descriptor opened by a deliberately racing background process.
+- **Alternatives:** Pause the runtime, perform checkout before runtime launch,
+  run daemon Git under a different UID, or use a container/VM boundary.
+- **Consequence:** Static and pathname races are covered, but a hostile process
+  that deliberately pre-opens writable descriptors could still interfere with
+  quarantined inodes on platforms where the sandbox does not re-check writes.
+- **Verdict:** **deferred by user** — Docker/VM was explicitly left for a later
+  pass. Future docs must not describe this slice as protection from every
+  actively racing same-UID process.
+
 ## Planning provenance
 
 - Fewest-slices draft: favored three coarse passes and found the hardlink gap.

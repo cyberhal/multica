@@ -313,17 +313,31 @@ func TestRepoCheckoutModeFor(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name, provider, goos, want string
+		policy                     SandboxPolicy
 	}{
-		{name: "Linux Codex isolates Git metadata", provider: "codex", goos: "linux", want: repoCheckoutModeIsolated},
-		{name: "macOS Codex keeps worktree", provider: "codex", goos: "darwin"},
-		{name: "Windows Codex keeps worktree", provider: "codex", goos: "windows"},
-		{name: "Linux Claude keeps worktree", provider: "claude", goos: "linux"},
+		{name: "SRT macOS Codex", policy: SandboxAnthropicSRT, provider: "codex", goos: "darwin", want: repoCheckoutModeIsolated},
+		{name: "SRT Linux Codex", policy: SandboxAnthropicSRT, provider: "codex", goos: "linux", want: repoCheckoutModeIsolated},
+		{name: "SRT macOS Claude", policy: SandboxAnthropicSRT, provider: "claude", goos: "darwin", want: repoCheckoutModeIsolated},
+		{name: "SRT Linux Claude", policy: SandboxAnthropicSRT, provider: "claude", goos: "linux", want: repoCheckoutModeIsolated},
+		{name: "SRT macOS Kimi", policy: SandboxAnthropicSRT, provider: "kimi", goos: "darwin", want: repoCheckoutModeIsolated},
+		{name: "SRT Linux Kimi", policy: SandboxAnthropicSRT, provider: "kimi", goos: "linux", want: repoCheckoutModeIsolated},
+		{name: "SRT macOS Grok", policy: SandboxAnthropicSRT, provider: "grok", goos: "darwin", want: repoCheckoutModeIsolated},
+		{name: "SRT Linux Grok", policy: SandboxAnthropicSRT, provider: "grok", goos: "linux", want: repoCheckoutModeIsolated},
+		{name: "SRT Windows Codex keeps worktree", policy: SandboxAnthropicSRT, provider: "codex", goos: "windows"},
+		{name: "SRT unsupported provider keeps worktree", policy: SandboxAnthropicSRT, provider: "opencode", goos: "linux"},
+		{name: "implicit Linux Codex", provider: "codex", goos: "linux", want: repoCheckoutModeIsolated},
+		{name: "legacy Linux Codex", policy: SandboxLegacy, provider: "codex", goos: "linux", want: repoCheckoutModeIsolated},
+		{name: "named profile Linux Codex", policy: SandboxCodexPermissionProfile, provider: "codex", goos: "linux", want: repoCheckoutModeIsolated},
+		{name: "named profile macOS Codex keeps worktree", policy: SandboxCodexPermissionProfile, provider: "codex", goos: "darwin"},
+		{name: "legacy Linux Claude keeps worktree", policy: SandboxLegacy, provider: "claude", goos: "linux"},
+		{name: "legacy Linux Kimi keeps worktree", policy: SandboxLegacy, provider: "kimi", goos: "linux"},
+		{name: "legacy Linux Grok keeps worktree", policy: SandboxLegacy, provider: "grok", goos: "linux"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			if got := repoCheckoutModeFor(tt.provider, tt.goos); got != tt.want {
-				t.Fatalf("repoCheckoutModeFor(%q, %q) = %q, want %q", tt.provider, tt.goos, got, tt.want)
+			if got := repoCheckoutModeFor(tt.policy, tt.provider, tt.goos); got != tt.want {
+				t.Fatalf("repoCheckoutModeFor(%q, %q, %q) = %q, want %q", tt.policy, tt.provider, tt.goos, got, tt.want)
 			}
 		})
 	}

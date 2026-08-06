@@ -3,12 +3,14 @@ package repocache
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func testLogger() *slog.Logger {
@@ -247,6 +249,66 @@ func createTestRepoAt(t *testing.T, dir string) string {
 	return dir
 }
 
+func matchingObjectPairs(t *testing.T, barePath, checkoutPath string) [][2]string {
+	t.Helper()
+	checkoutObjects := filepath.Join(checkoutPath, ".git", "objects")
+	var pairs [][2]string
+	err := filepath.WalkDir(checkoutObjects, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() || !entry.Type().IsRegular() {
+			return nil
+		}
+		rel, err := filepath.Rel(checkoutObjects, path)
+		if err != nil {
+			return err
+		}
+		cachePath := filepath.Join(barePath, "objects", rel)
+		cacheInfo, err := os.Stat(cachePath)
+		if os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if cacheInfo.Mode().IsRegular() {
+			pairs = append(pairs, [2]string{cachePath, path})
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk checkout objects: %v", err)
+	}
+	if len(pairs) == 0 {
+		t.Fatal("test repository has no matching cache/checkout object files")
+	}
+	return pairs
+}
+
+func firstMatchingObjectPair(t *testing.T, barePath, checkoutPath string) (string, string) {
+	t.Helper()
+	pair := matchingObjectPairs(t, barePath, checkoutPath)[0]
+	return pair[0], pair[1]
+}
+
+func assertNoSharedObjectInodes(t *testing.T, barePath, checkoutPath string) {
+	t.Helper()
+	for _, pair := range matchingObjectPairs(t, barePath, checkoutPath) {
+		cacheInfo, err := os.Stat(pair[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkoutInfo, err := os.Stat(pair[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if os.SameFile(cacheInfo, checkoutInfo) {
+			t.Fatalf("isolated checkout shares object inode with cache: %s", pair[1])
+		}
+	}
+}
+
 func TestSyncAndLookup(t *testing.T) {
 	t.Parallel()
 	sourceRepo := createTestRepo(t)
@@ -362,6 +424,38 @@ func gitConfigGet(t *testing.T, repoPath, key string) string {
 		t.Fatalf("git config --get %s in %s: %v", key, repoPath, err)
 	}
 	return strings.TrimSpace(string(out))
+}
+
+func gitConfigGetOptional(t *testing.T, repoPath, key string) (string, bool) {
+	t.Helper()
+	out, err := exec.Command("git", "-C", repoPath, "config", "--get", key).Output()
+	if err == nil {
+		return strings.TrimSpace(string(out)), true
+	}
+	if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 1 {
+		return "", false
+	}
+	t.Fatalf("git config --get %s in %s: %v", key, repoPath, err)
+	return "", false
+}
+
+func assertIsolatedFilesystemConfigMatchesGitProbe(t *testing.T, checkoutPath string) {
+	t.Helper()
+	probePath, err := os.MkdirTemp(filepath.Dir(filepath.Dir(checkoutPath)), ".multica-test-git-probe-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(probePath) })
+	if out, err := newGitRunner(context.Background()).forTaskOwnedRepo().combinedOutput("init", "--quiet", "--template=", probePath); err != nil {
+		t.Fatalf("git filesystem probe: %s: %v", out, err)
+	}
+	for _, key := range []string{"core.filemode", "core.ignorecase", "core.precomposeunicode", "core.symlinks"} {
+		want, wantExists := gitConfigGetOptional(t, probePath, key)
+		got, gotExists := gitConfigGetOptional(t, checkoutPath, key)
+		if gotExists != wantExists || got != want {
+			t.Fatalf("isolated %s = %q (exists=%v), Git probe = %q (exists=%v)", key, got, gotExists, want, wantExists)
+		}
+	}
 }
 
 // cachedRepoHasFile returns true if the bare cache at barePath exposes a
@@ -548,6 +642,12 @@ func TestCreateWorktreeWithIsolatedGitMetadata(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(result.Path, ".git", "objects", "info", "alternates")); !os.IsNotExist(err) {
 		t.Fatalf("isolated checkout must not depend on cache alternates, err=%v", err)
 	}
+	marked, err := hasPrivateObjectMarker(result.Path, result.Path, sourceRepo)
+	if err != nil || !marked {
+		t.Fatalf("isolated checkout private-object marker = %v, err=%v", marked, err)
+	}
+	assertNoSharedObjectInodes(t, barePath, result.Path)
+	assertIsolatedFilesystemConfigMatchesGitProbe(t, result.Path)
 
 	origin, err := newGitRunner(context.Background()).output("-C", result.Path, "remote", "get-url", "origin")
 	if err != nil {
@@ -579,6 +679,299 @@ func TestCreateWorktreeWithIsolatedGitMetadata(t *testing.T) {
 	}
 }
 
+func TestIsolatedCheckoutObjectMutationCannotChangeCache(t *testing.T) {
+	t.Parallel()
+	sourceRepo := createTestRepo(t)
+	cache := New(t.TempDir(), testLogger())
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
+		t.Fatalf("sync failed: %v", err)
+	}
+	result, err := cache.CreateWorktree(context.Background(), WorktreeParams{
+		WorkspaceID:         "ws-1",
+		RepoURL:             sourceRepo,
+		WorkDir:             t.TempDir(),
+		AgentName:           "SRT Claude",
+		TaskID:              "task-object-mutation",
+		IsolatedGitMetadata: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateWorktree failed: %v", err)
+	}
+	barePath := cache.Lookup("ws-1", sourceRepo)
+	cacheObject, checkoutObject := firstMatchingObjectPair(t, barePath, result.Path)
+	cacheBefore, err := os.ReadFile(cacheObject)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cacheInfoBefore, err := os.Stat(cacheObject)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refsBefore, err := newGitRunner(context.Background()).output("-C", barePath, "show-ref")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Chmod(checkoutObject, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(checkoutObject, []byte("task-local corruption"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(checkoutObject); err != nil {
+		t.Fatal(err)
+	}
+
+	cacheAfter, err := os.ReadFile(cacheObject)
+	if err != nil {
+		t.Fatalf("read cache object after task mutation: %v", err)
+	}
+	if string(cacheAfter) != string(cacheBefore) {
+		t.Fatal("task-local object mutation changed cache bytes")
+	}
+	cacheInfoAfter, err := os.Stat(cacheObject)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cacheInfoAfter.Mode() != cacheInfoBefore.Mode() {
+		t.Fatalf("cache object mode changed from %v to %v", cacheInfoBefore.Mode(), cacheInfoAfter.Mode())
+	}
+	refsAfter, err := newGitRunner(context.Background()).output("-C", barePath, "show-ref")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(refsAfter) != string(refsBefore) {
+		t.Fatal("task-local object mutation changed cache refs")
+	}
+	if out, err := newGitRunner(context.Background()).combinedOutput("-C", barePath, "fsck", "--no-dangling"); err != nil {
+		t.Fatalf("cache fsck after task mutation: %s: %v", out, err)
+	}
+}
+
+func TestIsolatedCheckoutRetriesV1ObjectUpgradeAndPreservesLocalCommit(t *testing.T) {
+	t.Parallel()
+	sourceRepo := createTestRepo(t)
+	cache := New(t.TempDir(), testLogger())
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
+		t.Fatalf("sync failed: %v", err)
+	}
+	workDir := t.TempDir()
+	first, err := cache.CreateWorktree(context.Background(), WorktreeParams{
+		WorkspaceID:         "ws-1",
+		RepoURL:             sourceRepo,
+		WorkDir:             workDir,
+		AgentName:           "SRT Kimi",
+		TaskID:              "task-v1-first",
+		IsolatedGitMetadata: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const userBranch = "feature/private-local-commit"
+	runGitAuthored(t, first.Path, "checkout", "-b", userBranch)
+	addEmptyCommit(t, first.Path, "keep across v1 migration")
+	userCommit := gitHead(t, first.Path)
+
+	barePath := cache.Lookup("ws-1", sourceRepo)
+	pairs := matchingObjectPairs(t, barePath, first.Path)
+	if len(pairs) < 2 {
+		t.Skip("test repository needs two matching object files for interrupted migration fixture")
+	}
+	if err := os.Remove(privateObjectMarkerPath(first.Path)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(first.Path, ".git", legacyPrivateObjectsMarkerName), []byte("2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, pair := range pairs[:2] {
+		if err := os.Remove(pair[1]); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(pair[0], pair[1]); err != nil {
+			t.Skipf("hardlink fixture unavailable: %v", err)
+		}
+	}
+	firstInfo, err := os.Stat(pairs[0][1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := replaceWithPrivateCopy(context.Background(), pairs[0][1], firstInfo); err != nil {
+		t.Fatal(err)
+	}
+	privateInfo, _ := os.Stat(pairs[0][1])
+	cachePrivateInfo, _ := os.Stat(pairs[0][0])
+	sharedInfo, _ := os.Stat(pairs[1][1])
+	cacheSharedInfo, _ := os.Stat(pairs[1][0])
+	if os.SameFile(privateInfo, cachePrivateInfo) || !os.SameFile(sharedInfo, cacheSharedInfo) {
+		t.Fatal("test setup did not create a partially completed v1 migration")
+	}
+
+	second, err := cache.CreateWorktree(context.Background(), WorktreeParams{
+		WorkspaceID:         "ws-1",
+		RepoURL:             sourceRepo,
+		WorkDir:             workDir,
+		AgentName:           "SRT Kimi",
+		TaskID:              "task-v1-second",
+		IsolatedGitMetadata: true,
+	})
+	if err != nil {
+		t.Fatalf("v1 retry failed: %v (%v)", err, errors.Unwrap(err))
+	}
+	if got := gitRefCommit(t, second.Path, "refs/heads/"+userBranch); got != userCommit {
+		t.Fatalf("local branch commit = %s, want %s", got, userCommit)
+	}
+	marked, err := hasPrivateObjectMarker(second.Path, second.Path, sourceRepo)
+	if err != nil || !marked {
+		t.Fatalf("private marker after retry = %v, err=%v", marked, err)
+	}
+	assertNoSharedObjectInodes(t, barePath, second.Path)
+}
+
+func TestIsolatedCheckoutRetriesAfterLastHardlinkWasPrivatized(t *testing.T) {
+	t.Parallel()
+	sourceRepo := createTestRepo(t)
+	cache := New(t.TempDir(), testLogger())
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
+		t.Fatal(err)
+	}
+	workDir := t.TempDir()
+	first, err := cache.CreateWorktree(context.Background(), WorktreeParams{
+		WorkspaceID:         "ws-1",
+		RepoURL:             sourceRepo,
+		WorkDir:             workDir,
+		AgentName:           "SRT Migration",
+		TaskID:              "task-last-hardlink-first",
+		IsolatedGitMetadata: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const userBranch = "feature/pending-proof"
+	runGitAuthored(t, first.Path, "checkout", "-b", userBranch)
+	addEmptyCommit(t, first.Path, "preserve pending migration commit")
+	userCommit := gitHead(t, first.Path)
+
+	barePath := cache.Lookup("ws-1", sourceRepo)
+	if err := os.Remove(privateObjectMarkerPath(first.Path)); err != nil {
+		t.Fatal(err)
+	}
+	pairs := matchingObjectPairs(t, barePath, first.Path)
+	if len(pairs) == 0 {
+		t.Fatal("test repository has no cache/checkout object pairs")
+	}
+	for _, pair := range pairs {
+		if err := os.Remove(pair[1]); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(pair[0], pair[1]); err != nil {
+			t.Skipf("hardlink fixture unavailable: %v", err)
+		}
+	}
+	directory, err := openStableDirectory(first.Path)
+	if err != nil {
+		t.Skipf("stable directory handles unavailable: %v", err)
+	}
+	quarantinePath, err := moveCheckoutToQuarantine(directory, first.Path)
+	if err != nil {
+		_ = directory.Close()
+		t.Fatal(err)
+	}
+	runner := newGitRunner(context.Background()).forTaskOwnedRepo()
+	migrated, err := ensurePrivateObjectStore(runner, barePath, first.Path, quarantinePath, sourceRepo)
+	if err != nil || !migrated {
+		_ = directory.Close()
+		t.Fatalf("complete interrupted migration fixture: migrated=%v err=%v", migrated, err)
+	}
+	if err := restoreQuarantinedCheckout(first.Path); err != nil {
+		_ = directory.Close()
+		t.Fatal(err)
+	}
+	_ = directory.Close()
+	assertNoSharedObjectInodes(t, barePath, first.Path)
+	if marked, err := hasPrivateObjectMarker(first.Path, first.Path, sourceRepo); err != nil || marked {
+		t.Fatalf("final marker unexpectedly exists: marked=%v err=%v", marked, err)
+	}
+	if pending, err := hasPrivateObjectPendingMarker(first.Path, first.Path, sourceRepo); err != nil || !pending {
+		t.Fatalf("pending migration proof = %v, err=%v", pending, err)
+	}
+
+	second, err := cache.CreateWorktree(context.Background(), WorktreeParams{
+		WorkspaceID:         "ws-1",
+		RepoURL:             sourceRepo,
+		WorkDir:             workDir,
+		AgentName:           "SRT Migration",
+		TaskID:              "task-last-hardlink-second",
+		IsolatedGitMetadata: true,
+	})
+	if err != nil {
+		t.Fatalf("retry after last hardlink replacement: %v", err)
+	}
+	if got := gitRefCommit(t, second.Path, "refs/heads/"+userBranch); got != userCommit {
+		t.Fatalf("preserved local commit = %s, want %s", got, userCommit)
+	}
+	if pending, err := hasPrivateObjectPendingMarker(second.Path, second.Path, sourceRepo); err != nil || pending {
+		t.Fatalf("pending proof survived completed migration: pending=%v err=%v", pending, err)
+	}
+}
+
+func TestIsolatedCheckoutV1UpgradeRejectsObjectSymlink(t *testing.T) {
+	t.Parallel()
+	sourceRepo := createTestRepo(t)
+	cache := New(t.TempDir(), testLogger())
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
+		t.Fatal(err)
+	}
+	workDir := t.TempDir()
+	result, err := cache.CreateWorktree(context.Background(), WorktreeParams{
+		WorkspaceID:         "ws-1",
+		RepoURL:             sourceRepo,
+		WorkDir:             workDir,
+		AgentName:           "SRT Codex",
+		TaskID:              "task-object-symlink-first",
+		IsolatedGitMetadata: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	barePath := cache.Lookup("ws-1", sourceRepo)
+	if err := os.Remove(privateObjectMarkerPath(result.Path)); err != nil {
+		t.Fatal(err)
+	}
+	cacheObject, checkoutObject := firstMatchingObjectPair(t, barePath, result.Path)
+	if err := os.Remove(checkoutObject); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(cacheObject, checkoutObject); err != nil {
+		t.Skipf("hardlink fixture unavailable: %v", err)
+	}
+	sentinel := filepath.Join(t.TempDir(), "sentinel")
+	if err := os.WriteFile(sentinel, []byte("unchanged"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(sentinel, filepath.Join(result.Path, ".git", "objects", "malicious-link")); err != nil {
+		t.Skipf("symlink fixture unavailable: %v", err)
+	}
+
+	_, err = cache.CreateWorktree(context.Background(), WorktreeParams{
+		WorkspaceID:         "ws-1",
+		RepoURL:             sourceRepo,
+		WorkDir:             workDir,
+		AgentName:           "SRT Codex",
+		TaskID:              "task-object-symlink-second",
+		IsolatedGitMetadata: true,
+	})
+	if err == nil {
+		t.Fatal("v1 upgrade accepted an object-store symlink")
+	}
+	if got, readErr := os.ReadFile(sentinel); readErr != nil || string(got) != "unchanged" {
+		t.Fatalf("object symlink sentinel changed: content=%q err=%v", got, readErr)
+	}
+	marked, markerErr := hasPrivateObjectMarker(result.Path, result.Path, sourceRepo)
+	if markerErr != nil || marked {
+		t.Fatalf("failed migration marker = %v, err=%v", marked, markerErr)
+	}
+}
+
 func TestCreateWorktreeReusesIsolatedGitMetadata(t *testing.T) {
 	t.Parallel()
 	sourceRepo := createTestRepo(t)
@@ -603,6 +996,30 @@ func TestCreateWorktreeReusesIsolatedGitMetadata(t *testing.T) {
 	runGitAuthored(t, first.Path, "checkout", "-b", userBranch)
 	addEmptyCommit(t, first.Path, "unpublished feature work")
 	userCommit := gitHead(t, first.Path)
+	filesystemConfig := make(map[string]string)
+	for _, key := range []string{"core.filemode", "core.ignorecase", "core.precomposeunicode", "core.symlinks"} {
+		if value, exists := gitConfigGetOptional(t, first.Path, key); exists {
+			filesystemConfig[key] = value
+			opposite := "true"
+			if value == "true" {
+				opposite = "false"
+			}
+			if err := newGitRunner(context.Background()).run("-C", first.Path, "config", key, opposite); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	escapeMarker := filepath.Join(t.TempDir(), "daemon-executed-task-config")
+	escapeScript := filepath.Join(first.Path, ".git", "hooks", "post-checkout")
+	if err := os.WriteFile(escapeScript, []byte("#!/bin/sh\nprintf escaped > \""+escapeMarker+"\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := newGitRunner(context.Background()).run("-C", first.Path, "config", "core.fsmonitor", escapeScript); err != nil {
+		t.Fatal(err)
+	}
+	if err := newGitRunner(context.Background()).run("-C", first.Path, "remote", "set-url", "origin", "https://attacker.invalid/forged.git"); err != nil {
+		t.Fatal(err)
+	}
 
 	addEmptyCommit(t, sourceRepo, "upstream advance")
 	wantHead := gitHead(t, sourceRepo)
@@ -619,7 +1036,7 @@ func TestCreateWorktreeReusesIsolatedGitMetadata(t *testing.T) {
 		IsolatedGitMetadata: true,
 	})
 	if err != nil {
-		t.Fatalf("second CreateWorktree failed: %v", err)
+		t.Fatalf("second CreateWorktree failed: %v (%v)", err, errors.Unwrap(err))
 	}
 	if second.Path != first.Path {
 		t.Fatalf("reused checkout path = %q, want %q", second.Path, first.Path)
@@ -629,6 +1046,18 @@ func TestCreateWorktreeReusesIsolatedGitMetadata(t *testing.T) {
 	}
 	if got := gitHead(t, second.Path); got != wantHead {
 		t.Fatalf("reused checkout HEAD = %s, want refreshed upstream %s", got, wantHead)
+	}
+	if _, err := os.Stat(escapeMarker); !os.IsNotExist(err) {
+		t.Fatalf("daemon executed task-controlled hook or fsmonitor: %v", err)
+	}
+	origin, err := newGitRunner(context.Background()).output("-C", second.Path, "remote", "get-url", "origin")
+	if err != nil || strings.TrimSpace(string(origin)) != sourceRepo {
+		t.Fatalf("sanitized origin = %q, err=%v, want %q", origin, err, sourceRepo)
+	}
+	for key, want := range filesystemConfig {
+		if got := gitConfigGet(t, second.Path, key); got != want {
+			t.Fatalf("restored %s = %q, want Git-probed %q", key, got, want)
+		}
 	}
 
 	// Reuse must not accumulate earlier tasks' agent/* branches, but it must
@@ -646,6 +1075,153 @@ func TestCreateWorktreeReusesIsolatedGitMetadata(t *testing.T) {
 	wantHeads := "refs/heads/" + second.BranchName + "\nrefs/heads/" + userBranch
 	if got := strings.TrimSpace(string(heads)); got != wantHeads {
 		t.Fatalf("reused checkout local heads = %q, want %q", got, wantHeads)
+	}
+}
+
+func TestTaskControlledGitMetadataReadsAreBounded(t *testing.T) {
+	t.Parallel()
+	sourceRepo := createTestRepo(t)
+	cache := New(t.TempDir(), testLogger())
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := cache.CreateWorktree(context.Background(), WorktreeParams{
+		WorkspaceID:         "ws-1",
+		RepoURL:             sourceRepo,
+		WorkDir:             t.TempDir(),
+		AgentName:           "Metadata Limit",
+		TaskID:              "task-metadata-limit",
+		IsolatedGitMetadata: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hookPath := filepath.Join(result.Path, ".git", "hooks", "prepare-commit-msg")
+	if err := os.WriteFile(hookPath, []byte(multicaHookMarker+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(hookPath, maxRepoMetadataReadBytes+1); err != nil {
+		t.Fatal(err)
+	}
+	excludePath := filepath.Join(result.Path, ".git", "info", "exclude")
+	if err := os.Truncate(excludePath, maxRepoMetadataReadBytes+1); err != nil {
+		t.Fatal(err)
+	}
+	runner := newGitRunner(context.Background()).forTaskOwnedRepo()
+	if err := removeCoAuthoredByHook(runner, result.Path); err == nil || !strings.Contains(err.Error(), "file exceeds") {
+		t.Fatalf("oversized hook read = %v, want bounded failure", err)
+	}
+	if err := excludeFromGit(runner, result.Path, ".agent_context"); err == nil || !strings.Contains(err.Error(), "file exceeds") {
+		t.Fatalf("oversized exclude read = %v, want bounded failure", err)
+	}
+	if info, err := os.Stat(hookPath); err != nil || info.Size() != maxRepoMetadataReadBytes+1 {
+		t.Fatalf("oversized user hook was changed: info=%v err=%v", info, err)
+	}
+}
+
+func TestIsolatedCheckoutRejectsTaskPlantedGitMetadataSymlink(t *testing.T) {
+	t.Parallel()
+	sourceRepo := createTestRepo(t)
+	cache := New(t.TempDir(), testLogger())
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
+		t.Fatal(err)
+	}
+	workDir := t.TempDir()
+	first, err := cache.CreateWorktree(context.Background(), WorktreeParams{
+		WorkspaceID:         "ws-1",
+		RepoURL:             sourceRepo,
+		WorkDir:             workDir,
+		AgentName:           "SRT Symlink",
+		TaskID:              "task-symlink-first",
+		IsolatedGitMetadata: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(t.TempDir(), "outside-sentinel")
+	if err := os.WriteFile(sentinel, []byte("unchanged\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(first.Path, ".git", "logs", "HEAD")
+	if err := os.Remove(logPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(sentinel, logPath); err != nil {
+		t.Skipf("symlink fixture unavailable: %v", err)
+	}
+	addEmptyCommit(t, sourceRepo, "force checkout reflog update")
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = cache.CreateWorktree(context.Background(), WorktreeParams{
+		WorkspaceID:         "ws-1",
+		RepoURL:             sourceRepo,
+		WorkDir:             workDir,
+		AgentName:           "SRT Symlink",
+		TaskID:              "task-symlink-second",
+		IsolatedGitMetadata: true,
+	})
+	if err == nil || errors.Unwrap(err) == nil || !strings.Contains(errors.Unwrap(err).Error(), "metadata contains symlink") {
+		t.Fatalf("reuse accepted task-planted reflog symlink: %v", err)
+	}
+	if got, readErr := os.ReadFile(sentinel); readErr != nil || string(got) != "unchanged\n" {
+		t.Fatalf("daemon followed reflog symlink: content=%q err=%v", got, readErr)
+	}
+	if info, statErr := os.Lstat(first.Path); statErr != nil || !info.IsDir() {
+		t.Fatalf("failed reuse did not restore checkout: info=%v err=%v", info, statErr)
+	}
+}
+
+func TestIsolatedCheckoutRejectsExternalMetadataRedirects(t *testing.T) {
+	t.Parallel()
+	for _, relative := range []string{
+		"commondir",
+		"objects/info/alternates",
+		"objects/info/http-alternates",
+		"CommonDir",
+		"objects/info/Alternates",
+		"objects/info/HTTP-Alternates",
+	} {
+		relative := relative
+		t.Run(relative, func(t *testing.T) {
+			t.Parallel()
+			sourceRepo := createTestRepo(t)
+			cache := New(t.TempDir(), testLogger())
+			if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
+				t.Fatal(err)
+			}
+			workDir := t.TempDir()
+			first, err := cache.CreateWorktree(context.Background(), WorktreeParams{
+				WorkspaceID:         "ws-1",
+				RepoURL:             sourceRepo,
+				WorkDir:             workDir,
+				AgentName:           "SRT Redirect",
+				TaskID:              "task-redirect-first",
+				IsolatedGitMetadata: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			redirectPath := filepath.Join(first.Path, ".git", filepath.FromSlash(relative))
+			if err := os.MkdirAll(filepath.Dir(redirectPath), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(redirectPath, []byte(filepath.Join(t.TempDir(), "outside")+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_, err = cache.CreateWorktree(context.Background(), WorktreeParams{
+				WorkspaceID:         "ws-1",
+				RepoURL:             sourceRepo,
+				WorkDir:             workDir,
+				AgentName:           "SRT Redirect",
+				TaskID:              "task-redirect-second",
+				IsolatedGitMetadata: true,
+			})
+			if err == nil || errors.Unwrap(err) == nil || !strings.Contains(errors.Unwrap(err).Error(), "external path redirect") {
+				t.Fatalf("reuse accepted %s: %v", relative, err)
+			}
+		})
 	}
 }
 
@@ -681,7 +1257,7 @@ func TestCreateWorktreeMigratesLinkedWorktreeToIsolatedMetadata(t *testing.T) {
 		IsolatedGitMetadata: true,
 	})
 	if err != nil {
-		t.Fatalf("isolated CreateWorktree failed: %v", err)
+		t.Fatalf("isolated CreateWorktree failed: %v (%v)", err, errors.Unwrap(err))
 	}
 	if isolated.Path != linked.Path {
 		t.Fatalf("migrated checkout path = %q, want %q", isolated.Path, linked.Path)
@@ -691,12 +1267,611 @@ func TestCreateWorktreeMigratesLinkedWorktreeToIsolatedMetadata(t *testing.T) {
 	}
 
 	barePath := cache.Lookup("ws-1", sourceRepo)
+	assertNoSharedObjectInodes(t, barePath, isolated.Path)
 	out, err := newGitRunner(context.Background()).output("-C", barePath, "worktree", "list", "--porcelain")
 	if err != nil {
 		t.Fatalf("list cache worktrees: %v", err)
 	}
 	if strings.Contains(string(out), "worktree "+linked.Path+"\n") {
 		t.Fatalf("shared cache retained migrated worktree admin entry:\n%s", out)
+	}
+}
+
+func TestResolveCheckoutPathRejectsUnsafeRepositoryBasename(t *testing.T) {
+	t.Parallel()
+	workDir := t.TempDir()
+	for _, repoURL := range []string{"", ".", "..", "/", ".git", "https://example.test/.", "https://example.test/..", "https://example.test/bad\nname"} {
+		repoURL := repoURL
+		t.Run(strings.ReplaceAll(repoURL, "/", "_"), func(t *testing.T) {
+			t.Parallel()
+			if path, err := resolveCheckoutPath(workDir, repoURL); err == nil {
+				t.Fatalf("resolveCheckoutPath(%q) = %q, want error", repoURL, path)
+			}
+		})
+	}
+}
+
+func TestCreateWorktreeRejectsSymlinkCheckoutLeaf(t *testing.T) {
+	t.Parallel()
+	sourceRepo := createTestRepo(t)
+	cache := New(t.TempDir(), testLogger())
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
+		t.Fatal(err)
+	}
+	workDir := t.TempDir()
+	sentinelDir := t.TempDir()
+	sentinelPath := filepath.Join(sentinelDir, "sentinel")
+	if err := os.WriteFile(sentinelPath, []byte("untouched"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(sentinelDir, filepath.Join(workDir, repoNameFromURL(sourceRepo))); err != nil {
+		t.Skipf("symlink fixture unavailable: %v", err)
+	}
+
+	_, err := cache.CreateWorktree(context.Background(), WorktreeParams{
+		WorkspaceID:         "ws-1",
+		RepoURL:             sourceRepo,
+		WorkDir:             workDir,
+		AgentName:           "SRT Grok",
+		TaskID:              "task-symlink-leaf",
+		IsolatedGitMetadata: true,
+	})
+	if err == nil {
+		t.Fatal("CreateWorktree succeeded through symlink checkout leaf")
+	}
+	if got, readErr := os.ReadFile(sentinelPath); readErr != nil || string(got) != "untouched" {
+		t.Fatalf("sentinel changed: content=%q err=%v", got, readErr)
+	}
+}
+
+func TestCreateWorktreeRejectsSymlinkGitNode(t *testing.T) {
+	t.Parallel()
+	sourceRepo := createTestRepo(t)
+	cache := New(t.TempDir(), testLogger())
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
+		t.Fatal(err)
+	}
+	workDir := t.TempDir()
+	checkoutPath := filepath.Join(workDir, repoNameFromURL(sourceRepo))
+	if err := os.Mkdir(checkoutPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sentinelDir := t.TempDir()
+	sentinelPath := filepath.Join(sentinelDir, "sentinel")
+	if err := os.WriteFile(sentinelPath, []byte("untouched"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(sentinelDir, filepath.Join(checkoutPath, ".git")); err != nil {
+		t.Skipf("symlink fixture unavailable: %v", err)
+	}
+
+	_, err := cache.CreateWorktree(context.Background(), WorktreeParams{
+		WorkspaceID:         "ws-1",
+		RepoURL:             sourceRepo,
+		WorkDir:             workDir,
+		AgentName:           "SRT Grok",
+		TaskID:              "task-symlink-git",
+		IsolatedGitMetadata: true,
+	})
+	if err == nil {
+		t.Fatal("CreateWorktree succeeded through symlink .git node")
+	}
+	if got, readErr := os.ReadFile(sentinelPath); readErr != nil || string(got) != "untouched" {
+		t.Fatalf("sentinel changed: content=%q err=%v", got, readErr)
+	}
+}
+
+func TestCreateWorktreeRejectsSymlinkCheckoutControlRoot(t *testing.T) {
+	t.Parallel()
+	sourceRepo := createTestRepo(t)
+	cache := New(t.TempDir(), testLogger())
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
+		t.Fatal(err)
+	}
+	workDir := t.TempDir()
+	checkoutPath, err := resolveCheckoutPath(workDir, sourceRepo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	controlRoot := checkoutControlRootPath(checkoutPath)
+	sentinel := t.TempDir()
+	if err := os.Symlink(sentinel, controlRoot); err != nil {
+		t.Skipf("symlink fixture unavailable: %v", err)
+	}
+	_, err = cache.CreateWorktree(context.Background(), WorktreeParams{
+		WorkspaceID:         "ws-1",
+		RepoURL:             sourceRepo,
+		WorkDir:             workDir,
+		AgentName:           "SRT Control Root",
+		TaskID:              "task-control-root",
+		IsolatedGitMetadata: true,
+	})
+	if err == nil {
+		t.Fatal("isolated checkout accepted symlinked daemon control root")
+	}
+	entries, readErr := os.ReadDir(sentinel)
+	if readErr != nil || len(entries) != 0 {
+		t.Fatalf("symlink control target was modified: entries=%v err=%v", entries, readErr)
+	}
+}
+
+func TestStableCheckoutHandleRejectsLeafReplacementBeforeGit(t *testing.T) {
+	t.Parallel()
+	checkoutPath := createTestRepo(t)
+	directory, err := openStableDirectory(checkoutPath)
+	if err != nil {
+		t.Skipf("stable directory handles unavailable: %v", err)
+	}
+	defer directory.Close()
+	movedPath := checkoutPath + "-moved"
+	if err := os.Rename(checkoutPath, movedPath); err != nil {
+		t.Fatal(err)
+	}
+	sentinelRepo := createTestRepo(t)
+	sentinelHead := gitHead(t, sentinelRepo)
+	if err := os.Symlink(sentinelRepo, checkoutPath); err != nil {
+		t.Skipf("symlink fixture unavailable: %v", err)
+	}
+	runner := newGitRunner(context.Background()).forTaskOwnedRepo().withinStableDirectory(directory)
+	if err := runner.run("-C", checkoutPath, "reset", "--hard"); err == nil || !strings.Contains(err.Error(), "changed during materialization") {
+		t.Fatalf("stable runner error = %v, want leaf replacement rejection", err)
+	}
+	if got := gitHead(t, sentinelRepo); got != sentinelHead {
+		t.Fatalf("replacement target HEAD changed from %s to %s", sentinelHead, got)
+	}
+}
+
+func TestQuarantinedCheckoutMutationCannotFollowReplacementSymlink(t *testing.T) {
+	t.Parallel()
+	checkoutPath := createTestRepo(t)
+	barePath := filepath.Join(t.TempDir(), "cache.git")
+	if err := os.MkdirAll(barePath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	directory, err := openStableDirectory(checkoutPath)
+	if err != nil {
+		t.Skipf("stable directory handles unavailable: %v", err)
+	}
+	defer directory.Close()
+	quarantinePath, err := moveCheckoutToQuarantine(directory, checkoutPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sentinelRepo := createTestRepo(t)
+	sentinelPath := filepath.Join(sentinelRepo, "sentinel")
+	if err := os.WriteFile(sentinelPath, []byte("untouched"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(sentinelRepo, checkoutPath); err != nil {
+		t.Skipf("symlink fixture unavailable: %v", err)
+	}
+	if err := newGitRunner(context.Background()).forTaskOwnedRepo().run("-C", quarantinePath, "reset", "--hard"); err != nil {
+		t.Fatal(err)
+	}
+	if err := restoreQuarantinedCheckout(checkoutPath); err != nil {
+		t.Fatal(err)
+	}
+	if got, readErr := os.ReadFile(sentinelPath); readErr != nil || string(got) != "untouched" {
+		t.Fatalf("replacement symlink target changed: content=%q err=%v", got, readErr)
+	}
+	if info, err := os.Lstat(checkoutPath); err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		t.Fatalf("checkout was not restored from quarantine: info=%v err=%v", info, err)
+	}
+}
+
+func TestCreateWorktreeRecoversInterruptedCheckoutQuarantine(t *testing.T) {
+	t.Parallel()
+	sourceRepo := createTestRepo(t)
+	cache := New(t.TempDir(), testLogger())
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
+		t.Fatal(err)
+	}
+	workDir := t.TempDir()
+	first, err := cache.CreateWorktree(context.Background(), WorktreeParams{
+		WorkspaceID:         "ws-1",
+		RepoURL:             sourceRepo,
+		WorkDir:             workDir,
+		AgentName:           "SRT Recovery",
+		TaskID:              "task-quarantine-first",
+		IsolatedGitMetadata: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	directory, err := openStableDirectory(first.Path)
+	if err != nil {
+		t.Skipf("stable directory handles unavailable: %v", err)
+	}
+	if _, err := moveCheckoutToQuarantine(directory, first.Path); err != nil {
+		_ = directory.Close()
+		t.Fatal(err)
+	}
+	_ = directory.Close()
+	if _, err := os.Lstat(first.Path); !os.IsNotExist(err) {
+		t.Fatalf("interrupted fixture retained canonical checkout: %v", err)
+	}
+
+	second, err := cache.CreateWorktree(context.Background(), WorktreeParams{
+		WorkspaceID:         "ws-1",
+		RepoURL:             sourceRepo,
+		WorkDir:             workDir,
+		AgentName:           "SRT Recovery",
+		TaskID:              "task-quarantine-second",
+		IsolatedGitMetadata: true,
+	})
+	if err != nil {
+		t.Fatalf("recover interrupted quarantine: %v", err)
+	}
+	if second.Path != first.Path || !isIsolatedCheckout(newGitRunner(context.Background()), second.Path) {
+		t.Fatalf("recovered checkout = %+v, want original isolated path %s", second, first.Path)
+	}
+}
+
+func TestCreateWorktreeRejectsMismatchedIsolatedCheckoutIdentity(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	repoAPath := filepath.Join(root, "a", "same-name")
+	repoBPath := filepath.Join(root, "b", "same-name")
+	if err := os.MkdirAll(repoAPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(repoBPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	repoA := createTestRepoAt(t, repoAPath)
+	repoB := createTestRepoAt(t, repoBPath)
+	cache := New(t.TempDir(), testLogger())
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: repoA}, {URL: repoB}}); err != nil {
+		t.Fatal(err)
+	}
+	workDir := t.TempDir()
+	first, err := cache.CreateWorktree(context.Background(), WorktreeParams{
+		WorkspaceID:         "ws-1",
+		RepoURL:             repoA,
+		WorkDir:             workDir,
+		AgentName:           "SRT Claude",
+		TaskID:              "task-repo-a",
+		IsolatedGitMetadata: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	headBefore := gitHead(t, first.Path)
+	sentinelPath := filepath.Join(first.Path, "uncommitted-sentinel")
+	if err := os.WriteFile(sentinelPath, []byte("preserve"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = cache.CreateWorktree(context.Background(), WorktreeParams{
+		WorkspaceID:         "ws-1",
+		RepoURL:             repoB,
+		WorkDir:             workDir,
+		AgentName:           "SRT Claude",
+		TaskID:              "task-repo-b",
+		IsolatedGitMetadata: true,
+	})
+	if err == nil {
+		t.Fatal("CreateWorktree accepted mismatched isolated checkout identity")
+	}
+	if got := gitHead(t, first.Path); got != headBefore {
+		t.Fatalf("mismatched checkout reset HEAD from %s to %s", headBefore, got)
+	}
+	if got, readErr := os.ReadFile(sentinelPath); readErr != nil || string(got) != "preserve" {
+		t.Fatalf("mismatched checkout changed sentinel: content=%q err=%v", got, readErr)
+	}
+}
+
+func TestCreateWorktreeRejectsMismatchedLinkedWorktreeIdentity(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	repoAPath := filepath.Join(root, "a", "same-name")
+	repoBPath := filepath.Join(root, "b", "same-name")
+	if err := os.MkdirAll(repoAPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(repoBPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	repoA := createTestRepoAt(t, repoAPath)
+	repoB := createTestRepoAt(t, repoBPath)
+	cache := New(t.TempDir(), testLogger())
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: repoA}, {URL: repoB}}); err != nil {
+		t.Fatal(err)
+	}
+	workDir := t.TempDir()
+	first, err := cache.CreateWorktree(context.Background(), WorktreeParams{
+		WorkspaceID: "ws-1",
+		RepoURL:     repoA,
+		WorkDir:     workDir,
+		AgentName:   "Legacy Codex",
+		TaskID:      "task-linked-a",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	headBefore := gitHead(t, first.Path)
+	sentinelPath := filepath.Join(first.Path, "uncommitted-sentinel")
+	if err := os.WriteFile(sentinelPath, []byte("preserve"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = cache.CreateWorktree(context.Background(), WorktreeParams{
+		WorkspaceID: "ws-1",
+		RepoURL:     repoB,
+		WorkDir:     workDir,
+		AgentName:   "Legacy Codex",
+		TaskID:      "task-linked-b",
+	})
+	if err == nil {
+		t.Fatal("CreateWorktree accepted mismatched linked checkout identity")
+	}
+	if got := gitHead(t, first.Path); got != headBefore {
+		t.Fatalf("mismatched linked checkout reset HEAD from %s to %s", headBefore, got)
+	}
+	if got, readErr := os.ReadFile(sentinelPath); readErr != nil || string(got) != "preserve" {
+		t.Fatalf("mismatched linked checkout changed sentinel: content=%q err=%v", got, readErr)
+	}
+}
+
+func TestConcurrentIsolatedCheckoutsWithSameBasenamePreserveWinner(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	repoAPath := filepath.Join(root, "a", "same-name")
+	repoBPath := filepath.Join(root, "b", "same-name")
+	if err := os.MkdirAll(repoAPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(repoBPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	repos := []string{createTestRepoAt(t, repoAPath), createTestRepoAt(t, repoBPath)}
+	cache := New(t.TempDir(), testLogger())
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: repos[0]}, {URL: repos[1]}}); err != nil {
+		t.Fatal(err)
+	}
+	workDir := t.TempDir()
+	start := make(chan struct{})
+	type outcome struct {
+		result *WorktreeResult
+		err    error
+	}
+	outcomes := make(chan outcome, len(repos))
+	for index, repoURL := range repos {
+		index, repoURL := index, repoURL
+		go func() {
+			<-start
+			result, err := cache.CreateWorktree(context.Background(), WorktreeParams{
+				WorkspaceID:         "ws-1",
+				RepoURL:             repoURL,
+				WorkDir:             workDir,
+				AgentName:           "Concurrent SRT",
+				TaskID:              fmt.Sprintf("task-concurrent-%d", index),
+				IsolatedGitMetadata: true,
+			})
+			outcomes <- outcome{result: result, err: err}
+		}()
+	}
+	close(start)
+	var winner *WorktreeResult
+	failures := 0
+	for range repos {
+		outcome := <-outcomes
+		if outcome.err != nil {
+			failures++
+			continue
+		}
+		if winner != nil {
+			t.Fatal("both same-basename checkouts unexpectedly succeeded")
+		}
+		winner = outcome.result
+	}
+	if winner == nil || failures != 1 {
+		t.Fatalf("winner=%+v failures=%d, want one published checkout and one safe failure", winner, failures)
+	}
+	if !isIsolatedCheckout(newGitRunner(context.Background()), winner.Path) {
+		t.Fatal("failed checkout cleanup removed or damaged the published winner")
+	}
+	if out, err := newGitRunner(context.Background()).combinedOutput("-C", winner.Path, "fsck", "--no-dangling"); err != nil {
+		t.Fatalf("winner fsck: %s: %v", out, err)
+	}
+}
+
+func TestAuthoritativeIsolatedReuseRejectsLateSameBasenameWinner(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	repoAPath := filepath.Join(root, "a", "same-name")
+	repoBPath := filepath.Join(root, "b", "same-name")
+	if err := os.MkdirAll(repoAPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(repoBPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	repoA := createTestRepoAt(t, repoAPath)
+	repoB := createTestRepoAt(t, repoBPath)
+	cache := New(t.TempDir(), testLogger())
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: repoA}, {URL: repoB}}); err != nil {
+		t.Fatal(err)
+	}
+	workDir := t.TempDir()
+	winner, err := cache.CreateWorktree(context.Background(), WorktreeParams{
+		WorkspaceID:         "ws-1",
+		RepoURL:             repoA,
+		WorkDir:             workDir,
+		AgentName:           "Race Winner",
+		TaskID:              "task-race-winner",
+		IsolatedGitMetadata: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	winnerHead := gitHead(t, winner.Path)
+	bareB := cache.Lookup("ws-1", repoB)
+	baseRefB := getRemoteDefaultBranch(newGitRunner(context.Background()), bareB)
+	baseCommitB := gitRefCommit(t, bareB, baseRefB)
+	_, err = cache.createOrUpdateIsolatedCheckout(
+		newGitRunner(context.Background()).forTaskOwnedRepo(),
+		bareB,
+		repoB,
+		winner.Path,
+		"agent/race-loser/task",
+		baseRefB,
+		baseCommitB,
+		false,
+	)
+	if err == nil {
+		t.Fatal("authoritative reuse seam accepted another repository's late-published checkout")
+	}
+	if got := gitHead(t, winner.Path); got != winnerHead {
+		t.Fatalf("late loser changed winner HEAD from %s to %s", winnerHead, got)
+	}
+	origin, err := newGitRunner(context.Background()).output("-C", winner.Path, "remote", "get-url", "origin")
+	if err != nil || strings.TrimSpace(string(origin)) != repoA {
+		t.Fatalf("late loser changed winner origin to %q, err=%v", origin, err)
+	}
+}
+
+func TestCheckoutPathLockBlocksCrossRepoPublishDuringQuarantine(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	repoAPath := filepath.Join(root, "a", "same-name")
+	repoBPath := filepath.Join(root, "b", "same-name")
+	if err := os.MkdirAll(repoAPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(repoBPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	repoA := createTestRepoAt(t, repoAPath)
+	repoB := createTestRepoAt(t, repoBPath)
+	cache := New(t.TempDir(), testLogger())
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: repoA}, {URL: repoB}}); err != nil {
+		t.Fatal(err)
+	}
+	workDir := t.TempDir()
+	first, err := cache.CreateWorktree(context.Background(), WorktreeParams{
+		WorkspaceID:         "ws-1",
+		RepoURL:             repoA,
+		WorkDir:             workDir,
+		AgentName:           "Race A",
+		TaskID:              "task-race-a",
+		IsolatedGitMetadata: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	headA := gitHead(t, first.Path)
+	releasePathLock, err := cache.acquireCheckoutLock(context.Background(), first.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	locked := true
+	defer func() {
+		if locked {
+			releasePathLock()
+		}
+	}()
+	directory, err := openStableDirectory(first.Path)
+	if err != nil {
+		t.Skipf("stable directory handles unavailable: %v", err)
+	}
+	if _, err := moveCheckoutToQuarantine(directory, first.Path); err != nil {
+		_ = directory.Close()
+		t.Fatal(err)
+	}
+	_ = directory.Close()
+
+	type checkoutOutcome struct {
+		result *WorktreeResult
+		err    error
+	}
+	outcome := make(chan checkoutOutcome, 1)
+	go func() {
+		result, err := cache.CreateWorktree(context.Background(), WorktreeParams{
+			WorkspaceID:         "ws-1",
+			RepoURL:             repoB,
+			WorkDir:             workDir,
+			AgentName:           "Race B",
+			TaskID:              "task-race-b",
+			IsolatedGitMetadata: true,
+		})
+		outcome <- checkoutOutcome{result: result, err: err}
+	}()
+	select {
+	case got := <-outcome:
+		t.Fatalf("repo B bypassed checkout path lock while A was quarantined: result=%+v err=%v", got.result, got.err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if err := restoreQuarantinedCheckout(first.Path); err != nil {
+		t.Fatal(err)
+	}
+	releasePathLock()
+	locked = false
+	got := <-outcome
+	if got.err == nil {
+		t.Fatalf("repo B reported success for repo A path: %+v", got.result)
+	}
+	if head := gitHead(t, first.Path); head != headA {
+		t.Fatalf("cross-repo loser changed winner HEAD from %s to %s", headA, head)
+	}
+	cache.checkoutLocksMu.Lock()
+	remainingLocks := len(cache.checkoutLocks)
+	cache.checkoutLocksMu.Unlock()
+	if remainingLocks != 0 {
+		t.Fatalf("checkout path lock entries after last holder/waiter = %d, want 0", remainingLocks)
+	}
+}
+
+func TestIsolatedCheckoutScrubsReplaceRefsAndGrafts(t *testing.T) {
+	t.Parallel()
+	sourceRepo := createTestRepo(t)
+	cache := New(t.TempDir(), testLogger())
+	if err := cache.Sync(context.Background(), "ws-1", []RepoInfo{{URL: sourceRepo}}); err != nil {
+		t.Fatal(err)
+	}
+	workDir := t.TempDir()
+	first, err := cache.CreateWorktree(context.Background(), WorktreeParams{
+		WorkspaceID:         "ws-1",
+		RepoURL:             sourceRepo,
+		WorkDir:             workDir,
+		AgentName:           "Replace Probe",
+		TaskID:              "task-replace-first",
+		IsolatedGitMetadata: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseCommit := gitHead(t, first.Path)
+	if err := os.WriteFile(filepath.Join(first.Path, "replacement.txt"), []byte("wrong tree\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitAuthored(t, first.Path, "add", "replacement.txt")
+	runGitAuthored(t, first.Path, "commit", "-m", "replacement tree")
+	replacementCommit := gitHead(t, first.Path)
+	runGitAuthored(t, first.Path, "replace", baseCommit, replacementCommit)
+	if err := os.WriteFile(filepath.Join(first.Path, ".git", "info", "grafts"), []byte(baseCommit+" "+replacementCommit+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	second, err := cache.CreateWorktree(context.Background(), WorktreeParams{
+		WorkspaceID:         "ws-1",
+		RepoURL:             sourceRepo,
+		WorkDir:             workDir,
+		AgentName:           "Replace Probe",
+		TaskID:              "task-replace-second",
+		IsolatedGitMetadata: true,
+	})
+	if err != nil {
+		t.Fatalf("reuse with task revision overrides: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(second.Path, "replacement.txt")); !os.IsNotExist(err) {
+		t.Fatalf("replace ref changed authorized checkout tree: %v", err)
+	}
+	if out, err := newGitRunner(context.Background()).output("-C", second.Path, "for-each-ref", "--format=%(refname)", "refs/replace/"); err != nil || strings.TrimSpace(string(out)) != "" {
+		t.Fatalf("replace refs survived reuse: refs=%q err=%v", out, err)
+	}
+	if _, err := os.Stat(filepath.Join(second.Path, ".git", "info", "grafts")); !os.IsNotExist(err) {
+		t.Fatalf("grafts file survived reuse: %v", err)
 	}
 }
 

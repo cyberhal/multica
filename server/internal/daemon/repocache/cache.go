@@ -4,7 +4,9 @@ package repocache
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/url"
 	"os"
@@ -65,6 +67,8 @@ var agentGitExcludePatterns = []string{
 
 const repoCacheGitTimeout = 10 * time.Minute
 
+const maxRepoMetadataReadBytes = 1 << 20
+
 func newGitCommand(ctx context.Context, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Env = gitEnv()
@@ -76,6 +80,8 @@ func newGitCommand(ctx context.Context, args ...string) *exec.Cmd {
 type gitRunner struct {
 	ctx         context.Context
 	noLazyFetch bool
+	taskOwned   bool
+	stableDir   *stableDirectory
 }
 
 func newGitRunner(ctx context.Context) gitRunner {
@@ -87,12 +93,56 @@ func (r gitRunner) withoutLazyFetch() gitRunner {
 	return r
 }
 
+func (r gitRunner) forTaskOwnedRepo() gitRunner {
+	r.taskOwned = true
+	r.noLazyFetch = true
+	return r
+}
+
+func (r gitRunner) withinStableDirectory(directory *stableDirectory) gitRunner {
+	r.stableDir = directory
+	return r
+}
+
+func (r gitRunner) withoutStableDirectory() gitRunner {
+	r.stableDir = nil
+	return r
+}
+
 func (r gitRunner) command(ctx context.Context, args ...string) *exec.Cmd {
 	cmd := newGitCommand(ctx, args...)
+	if r.taskOwned {
+		cmd.Env = taskOwnedGitEnv()
+	}
 	if r.noLazyFetch {
 		cmd.Env = setEnvValue(cmd.Env, "GIT_NO_LAZY_FETCH", "1")
 	}
 	return cmd
+}
+
+func taskOwnedGitEnv() []string {
+	base := make([]string, 0, len(os.Environ())+11)
+	for _, entry := range os.Environ() {
+		name, _, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(name, "GIT_") {
+			continue
+		}
+		base = append(base, entry)
+	}
+	return append(base,
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL="+os.DevNull,
+		"GIT_ATTR_NOSYSTEM=1",
+		"GIT_NO_REPLACE_OBJECTS=1",
+		"GIT_CONFIG_COUNT=3",
+		"GIT_CONFIG_KEY_0=safe.directory",
+		"GIT_CONFIG_VALUE_0=*",
+		"GIT_CONFIG_KEY_1=core.hooksPath",
+		"GIT_CONFIG_VALUE_1="+os.DevNull,
+		"GIT_CONFIG_KEY_2=core.fsmonitor",
+		"GIT_CONFIG_VALUE_2=false",
+	)
 }
 
 func setEnvValue(env []string, key, value string) []string {
@@ -106,16 +156,42 @@ func setEnvValue(env []string, key, value string) []string {
 	return append(env, prefix+value)
 }
 
+func readFileLimited(path string, maxBytes int64) ([]byte, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	contents, err := io.ReadAll(io.LimitReader(file, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(contents)) > maxBytes {
+		return nil, fmt.Errorf("file exceeds %d bytes", maxBytes)
+	}
+	return contents, nil
+}
+
 func (r gitRunner) combinedOutput(args ...string) ([]byte, error) {
 	return r.combinedOutputWithTimeout(repoCacheGitTimeout, args...)
 }
 
 func (r gitRunner) combinedOutputWithTimeout(timeout time.Duration, args ...string) ([]byte, error) {
+	if r.stableDir != nil {
+		if err := r.stableDir.verify(); err != nil {
+			return nil, err
+		}
+	}
 	ctx, cancel := context.WithTimeout(r.ctx, timeout)
 	defer cancel()
 
 	cmd := r.command(ctx, args...)
 	out, err := cmd.CombinedOutput()
+	if r.stableDir != nil {
+		if stableErr := r.stableDir.verify(); stableErr != nil {
+			return out, stableErr
+		}
+	}
 	if ctx.Err() != nil {
 		return out, fmt.Errorf("git command stopped: %w", ctx.Err())
 	}
@@ -127,11 +203,21 @@ func (r gitRunner) output(args ...string) ([]byte, error) {
 }
 
 func (r gitRunner) outputWithTimeout(timeout time.Duration, args ...string) ([]byte, error) {
+	if r.stableDir != nil {
+		if err := r.stableDir.verify(); err != nil {
+			return nil, err
+		}
+	}
 	ctx, cancel := context.WithTimeout(r.ctx, timeout)
 	defer cancel()
 
 	cmd := r.command(ctx, args...)
 	out, err := cmd.Output()
+	if r.stableDir != nil {
+		if stableErr := r.stableDir.verify(); stableErr != nil {
+			return out, stableErr
+		}
+	}
 	if ctx.Err() != nil {
 		return out, fmt.Errorf("git command stopped: %w", ctx.Err())
 	}
@@ -143,11 +229,21 @@ func (r gitRunner) run(args ...string) error {
 }
 
 func (r gitRunner) runWithTimeout(timeout time.Duration, args ...string) error {
+	if r.stableDir != nil {
+		if err := r.stableDir.verify(); err != nil {
+			return err
+		}
+	}
 	ctx, cancel := context.WithTimeout(r.ctx, timeout)
 	defer cancel()
 
 	cmd := r.command(ctx, args...)
 	err := cmd.Run()
+	if r.stableDir != nil {
+		if stableErr := r.stableDir.verify(); stableErr != nil {
+			return stableErr
+		}
+	}
 	if ctx.Err() != nil {
 		return fmt.Errorf("git command stopped: %w", ctx.Err())
 	}
@@ -198,6 +294,18 @@ type Cache struct {
 	// worktree admin dirs) don't tolerate parallel mutations on the same
 	// repo. Separate repos are independent and run concurrently.
 	repoLocks sync.Map // barePath -> *repoMutex
+	// checkoutLocks serializes the full classify/materialize/publish transaction
+	// by canonical checkout path. Different repository URLs may share a basename
+	// and therefore a destination even though their bare-cache locks differ. Its
+	// reference-counted entries disappear after the last holder/waiter so task-ID
+	// paths do not accumulate for the daemon lifetime.
+	checkoutLocksMu sync.Mutex
+	checkoutLocks   map[string]*checkoutLockEntry
+}
+
+type checkoutLockEntry struct {
+	lock *repoMutex
+	refs int
 }
 
 // New creates a new repo cache rooted at the given directory.
@@ -214,6 +322,41 @@ func (c *Cache) lockForRepo(barePath string) *repoMutex {
 	newLock := newRepoMutex()
 	actual, _ := c.repoLocks.LoadOrStore(barePath, newLock)
 	return actual.(*repoMutex)
+}
+
+func (c *Cache) acquireCheckoutLock(ctx context.Context, checkoutPath string) (func(), error) {
+	c.checkoutLocksMu.Lock()
+	if c.checkoutLocks == nil {
+		c.checkoutLocks = make(map[string]*checkoutLockEntry)
+	}
+	entry := c.checkoutLocks[checkoutPath]
+	if entry == nil {
+		entry = &checkoutLockEntry{lock: newRepoMutex()}
+		c.checkoutLocks[checkoutPath] = entry
+	}
+	entry.refs++
+	c.checkoutLocksMu.Unlock()
+
+	if err := entry.lock.lock(ctx); err != nil {
+		c.releaseCheckoutLockReference(checkoutPath, entry)
+		return nil, err
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			entry.lock.unlock()
+			c.releaseCheckoutLockReference(checkoutPath, entry)
+		})
+	}, nil
+}
+
+func (c *Cache) releaseCheckoutLockReference(checkoutPath string, entry *checkoutLockEntry) {
+	c.checkoutLocksMu.Lock()
+	defer c.checkoutLocksMu.Unlock()
+	entry.refs--
+	if entry.refs == 0 && c.checkoutLocks[checkoutPath] == entry {
+		delete(c.checkoutLocks, checkoutPath)
+	}
 }
 
 // Sync ensures all repos for a workspace are cloned (or fetched if already cached).
@@ -497,9 +640,9 @@ type WorktreeParams struct {
 	CoAuthoredByEnabled bool   // install prepare-commit-msg hook for Co-authored-by trailer
 	// IsolatedGitMetadata creates a local clone whose .git directory lives
 	// inside WorkDir instead of a linked worktree whose gitdir lives under the
-	// shared cache. Linux Codex tasks need this because workspace-write keeps a
-	// resolved external worktree gitdir read-only even when it is explicitly
-	// listed as a writable root (multica-ai/multica#2925).
+	// shared cache. SRT tasks on macOS/Linux and non-SRT Linux Codex tasks need
+	// this because their workspace-write boundary cannot grant write access to
+	// linked metadata under the daemon-owned cache (multica-ai/multica#2925).
 	IsolatedGitMetadata bool
 }
 
@@ -526,6 +669,15 @@ func (c *Cache) CreateWorktree(ctx context.Context, params WorktreeParams) (_ *W
 	if barePath == "" {
 		return nil, fmt.Errorf("repo not found in cache: %s (workspace: %s)", params.RepoURL, params.WorkspaceID)
 	}
+	worktreePath, err := resolveCheckoutPath(params.WorkDir, params.RepoURL)
+	if err != nil {
+		return nil, err
+	}
+	releaseCheckoutLock, err := c.acquireCheckoutLock(runner.ctx, worktreePath)
+	if err != nil {
+		return nil, checkoutCanceled(err)
+	}
+	defer releaseCheckoutLock()
 
 	// Serialize concurrent CreateWorktree calls on the same bare repo. Git's
 	// own lockfiles (packed-refs.lock, config.lock, worktree admin dirs)
@@ -569,40 +721,40 @@ func (c *Cache) CreateWorktree(ctx context.Context, params WorktreeParams) (_ *W
 
 	// Build branch name: agent/{sanitized-name}/{short-task-id}
 	branchName := fmt.Sprintf("agent/%s/%s", sanitizeName(params.AgentName), shortID(params.TaskID))
-
-	// Derive directory name from repo URL.
-	dirName := repoNameFromURL(params.RepoURL)
-	worktreePath := filepath.Join(params.WorkDir, dirName)
+	checkoutRunner := runner.forTaskOwnedRepo()
 
 	// Once a workdir has moved to isolated metadata, keep using that safer
 	// shape even if a later task comes from an older CLI or a different runtime
 	// that omits the mode hint. This also makes provider transitions on a reused
 	// workdir backward compatible.
-	if params.IsolatedGitMetadata || isIsolatedCheckout(runner, worktreePath) {
+	isolatedCheckout := c.isOwnedIsolatedCheckout(checkoutRunner, barePath, worktreePath, params.RepoURL)
+	if isolatedCheckout {
+		if err := verifyIsolatedCheckoutIdentity(checkoutRunner, barePath, worktreePath, worktreePath, params.RepoURL); err != nil {
+			return nil, err
+		}
+	}
+	linkedCheckout := isGitWorktree(worktreePath)
+	if linkedCheckout {
+		if err := verifyLinkedWorktreeIdentity(runner, barePath, worktreePath); err != nil {
+			return nil, err
+		}
+	}
+	if params.IsolatedGitMetadata || isolatedCheckout {
+		if err := hydratePartialCheckoutCommit(runner, barePath, baseCommit); err != nil {
+			return nil, err
+		}
 		actualBranch, err := c.createOrUpdateIsolatedCheckout(
-			runner,
+			checkoutRunner,
 			barePath,
 			params.RepoURL,
 			worktreePath,
 			branchName,
 			baseRef,
 			baseCommit,
+			params.CoAuthoredByEnabled,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("create isolated checkout: %w", err)
-		}
-
-		for _, pattern := range agentGitExcludePatterns {
-			_ = excludeFromGit(runner, worktreePath, pattern)
-		}
-		if params.CoAuthoredByEnabled {
-			if err := installCoAuthoredByHook(runner, worktreePath); err != nil {
-				c.logger.Warn("repo checkout: install co-authored-by hook failed (non-fatal)", "error", err)
-			}
-		} else {
-			if err := removeCoAuthoredByHook(runner, worktreePath); err != nil {
-				c.logger.Warn("repo checkout: remove co-authored-by hook failed (non-fatal)", "error", err)
-			}
 		}
 
 		c.logger.Info("repo checkout: isolated checkout ready",
@@ -616,7 +768,7 @@ func (c *Cache) CreateWorktree(ctx context.Context, params WorktreeParams) (_ *W
 
 	// If worktree already exists (reused environment from a prior task),
 	// update it to the latest remote code instead of creating a new one.
-	if isGitWorktree(worktreePath) {
+	if linkedCheckout {
 		actualBranch, err := updateExistingWorktree(runner, worktreePath, branchName, baseCommit)
 		if err != nil {
 			return nil, fmt.Errorf("update existing worktree: %w", err)
@@ -699,57 +851,111 @@ const (
 )
 
 // createOrUpdateIsolatedCheckout keeps Git metadata inside the task workdir.
-// The fresh path uses a same-filesystem local clone, so immutable Git objects
-// are hard-linked from the daemon's cache while refs, index, logs, config, and
-// new objects remain private to the task checkout. The temporary cache remote
-// is then replaced with the real repository URL so an agent's normal fetch /
-// push commands still target GitHub rather than the daemon-owned bare cache.
-func (c *Cache) createOrUpdateIsolatedCheckout(runner gitRunner, barePath, repoURL, checkoutPath, branchName, baseRef, baseCommit string) (string, error) {
-	if isIsolatedCheckout(runner, checkoutPath) {
-		if err := setIsolatedCheckoutOrigin(runner, checkoutPath, repoURL); err != nil {
-			return "", err
-		}
-		// Idempotent, and required for a workdir that was first created while
-		// the cache was still a full clone: without it, a checkout backed by a
-		// blobless cache resolves missing blobs to nothing instead of fetching.
-		if isPartialClone(runner, barePath) {
-			if err := configurePromisorRemote(runner, checkoutPath); err != nil {
+// A fresh checkout copies objects without hardlinks. Existing v1 checkouts are
+// upgraded in place before any mutating Git operation so their refs, commits,
+// and worktree survive while every object inode becomes task-private.
+func (c *Cache) createOrUpdateIsolatedCheckout(runner gitRunner, barePath, repoURL, checkoutPath, branchName, baseRef, baseCommit string, coAuthoredByEnabled bool) (string, error) {
+	directory, openErr := openStableDirectory(checkoutPath)
+	if openErr == nil {
+		defer directory.Close()
+		stableRunner := runner.withinStableDirectory(directory)
+		stablePath := directory.canonicalPath
+		if c.isOwnedIsolatedCheckout(stableRunner, barePath, checkoutPath, repoURL) {
+			// This is the authoritative identity check. The outer classification
+			// is only routing; another same-basename checkout may have appeared
+			// before the stable O_NOFOLLOW handle was acquired.
+			if err := verifyIsolatedCheckoutIdentity(stableRunner, barePath, checkoutPath, stablePath, repoURL); err != nil {
 				return "", err
 			}
+			quarantinePath, err := moveCheckoutToQuarantine(directory, checkoutPath)
+			if err != nil {
+				return "", err
+			}
+			actualBranch, operationErr := func() (string, error) {
+				migrated, err := ensurePrivateObjectStore(runner, barePath, checkoutPath, quarantinePath, repoURL)
+				if err != nil {
+					return "", err
+				}
+				if err := writeSafeIsolatedConfig(runner, barePath, quarantinePath, repoURL); err != nil {
+					return "", err
+				}
+				if err := scrubGitRevisionOverrides(runner, quarantinePath); err != nil {
+					return "", err
+				}
+				if migrated {
+					if err := verifyAndMarkPrivateObjectStore(runner, checkoutPath, quarantinePath, repoURL); err != nil {
+						return "", err
+					}
+				}
+				if err := syncIsolatedCheckoutRefs(runner, barePath, quarantinePath, baseRef); err != nil {
+					return "", err
+				}
+				actualBranch, err := updateExistingWorktree(runner, quarantinePath, branchName, baseCommit)
+				if err != nil {
+					return "", err
+				}
+				if err := deleteStaleAgentBranches(runner, quarantinePath, actualBranch); err != nil {
+					c.logger.Warn("repo checkout: prune stale branches failed (non-fatal)", "error", err)
+				}
+				c.configureIsolatedCheckout(runner, quarantinePath, coAuthoredByEnabled)
+				return actualBranch, nil
+			}()
+			restoreErr := restoreQuarantinedCheckout(checkoutPath)
+			if operationErr != nil || restoreErr != nil {
+				return "", errors.Join(operationErr, restoreErr)
+			}
+			return actualBranch, nil
 		}
-		if err := syncIsolatedCheckoutRefs(runner, barePath, checkoutPath, baseRef); err != nil {
-			return "", err
+		if isGitWorktree(stablePath) {
+			if err := removeLinkedWorktree(stableRunner, barePath, checkoutPath, stablePath); err != nil {
+				return "", err
+			}
+		} else {
+			return "", fmt.Errorf("checkout path already exists and is not a Multica isolated checkout: %s", checkoutPath)
 		}
-		actualBranch, err := updateExistingWorktree(runner, checkoutPath, branchName, baseCommit)
-		if err != nil {
-			return "", err
-		}
-		// Drop earlier tasks' agent/* heads so a reused workdir doesn't grow a
-		// new local branch on every checkout. Non-fatal: leftover branches are
-		// harmless clutter and must never fail the checkout.
-		if err := deleteStaleAgentBranches(runner, checkoutPath, actualBranch); err != nil {
-			c.logger.Warn("repo checkout: prune stale branches failed (non-fatal)", "error", err)
-		}
-		return actualBranch, nil
+	} else if !errors.Is(openErr, os.ErrNotExist) {
+		return "", openErr
 	}
-	// A daemon upgrade can resume a pre-fix Linux Codex workdir that still has
-	// a linked worktree. Remove it through Git (so the shared admin record is
-	// cleaned too), then recreate the same checkout path with local metadata.
-	if isGitWorktree(checkoutPath) {
-		if err := removeLinkedWorktree(runner, barePath, checkoutPath); err != nil {
-			return "", err
-		}
-	}
-	if _, err := os.Stat(checkoutPath); err == nil {
-		return "", fmt.Errorf("checkout path already exists and is not a Multica isolated checkout: %s", checkoutPath)
-	} else if !os.IsNotExist(err) {
-		return "", fmt.Errorf("stat checkout path: %w", err)
+	if restored, err := recoverQuarantinedCheckout(checkoutPath); err != nil {
+		return "", err
+	} else if restored {
+		return c.createOrUpdateIsolatedCheckout(runner, barePath, repoURL, checkoutPath, branchName, baseRef, baseCommit, coAuthoredByEnabled)
 	}
 
-	return createIsolatedCheckout(runner, barePath, repoURL, checkoutPath, branchName, baseRef, baseCommit)
+	return c.createIsolatedCheckout(runner, barePath, repoURL, checkoutPath, branchName, baseRef, baseCommit, coAuthoredByEnabled)
 }
 
-func removeLinkedWorktree(runner gitRunner, barePath, checkoutPath string) error {
+func (c *Cache) configureIsolatedCheckout(runner gitRunner, checkoutPath string, coAuthoredByEnabled bool) {
+	for _, pattern := range agentGitExcludePatterns {
+		_ = excludeFromGit(runner, checkoutPath, pattern)
+	}
+	if coAuthoredByEnabled {
+		if err := installCoAuthoredByHook(runner, checkoutPath); err != nil {
+			c.logger.Warn("repo checkout: install co-authored-by hook failed (non-fatal)", "error", err)
+		}
+	} else if err := removeCoAuthoredByHook(runner, checkoutPath); err != nil {
+		c.logger.Warn("repo checkout: remove co-authored-by hook failed (non-fatal)", "error", err)
+	}
+}
+
+func removeLinkedWorktree(runner gitRunner, barePath, checkoutPath, stablePath string) error {
+	if err := verifyLinkedWorktreeIdentity(runner, barePath, stablePath); err != nil {
+		return err
+	}
+	quarantinePath, err := moveCheckoutToQuarantine(runner.stableDir, checkoutPath)
+	if err != nil {
+		return err
+	}
+	if err := os.RemoveAll(quarantinePath); err != nil {
+		return fmt.Errorf("remove retired linked worktree: %w", err)
+	}
+	if out, err := runner.withoutStableDirectory().combinedOutput("-C", barePath, "worktree", "prune", "--expire", "now"); err != nil {
+		return fmt.Errorf("prune retired linked worktree: %s: %w", strings.TrimSpace(string(out)), err)
+	}
+	return nil
+}
+
+func verifyLinkedWorktreeIdentity(runner gitRunner, barePath, checkoutPath string) error {
 	out, err := runner.output("-C", checkoutPath, "rev-parse", "--git-common-dir")
 	if err != nil {
 		return fmt.Errorf("resolve linked worktree common dir: %w", err)
@@ -760,9 +966,6 @@ func removeLinkedWorktree(runner gitRunner, barePath, checkoutPath string) error
 	}
 	if !sameResolvedPath(commonDir, barePath) {
 		return fmt.Errorf("linked worktree common dir %s does not match cache %s", commonDir, barePath)
-	}
-	if out, err := runner.combinedOutput("-C", barePath, "worktree", "remove", "--force", checkoutPath); err != nil {
-		return fmt.Errorf("remove linked worktree: %s: %w", strings.TrimSpace(string(out)), err)
 	}
 	return nil
 }
@@ -786,61 +989,72 @@ func sameResolvedPath(a, b string) bool {
 	return clean(a) == clean(b)
 }
 
-func createIsolatedCheckout(runner gitRunner, barePath, repoURL, checkoutPath, branchName, baseRef, baseCommit string) (_ string, retErr error) {
-	if out, err := runner.combinedOutput(
-		"clone", "--local", "--no-checkout", "--no-tags",
-		"--origin", isolatedCacheRemoteName,
-		barePath, checkoutPath,
-	); err != nil {
-		// Do not remove checkoutPath here. A different repository with the
-		// same basename could have won the path race after our pre-check; Git
-		// then fails safely, and deleting the path would destroy its checkout.
-		return "", fmt.Errorf("git clone --local: %s: %w", strings.TrimSpace(string(out)), err)
-	}
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.RemoveAll(checkoutPath)
-		}
-	}()
-
-	// The origin swap has to happen before the first checkout when the cache
-	// is a partial clone. `git clone --local` hardlinks the objects it can see
-	// and does NOT inherit the promisor configuration, so a blobless cache
-	// yields a checkout whose blobs are unreachable — and git reports that as
-	// success with every file "deleted" rather than as an error. Pointing
-	// origin at the real remote and restoring the promisor config first lets
-	// the checkout below lazily fetch what it needs.
-	if out, err := runner.combinedOutput("-C", checkoutPath, "remote", "remove", isolatedCacheRemoteName); err != nil {
-		return "", fmt.Errorf("remove cache remote: %s: %w", strings.TrimSpace(string(out)), err)
-	}
-	if out, err := runner.combinedOutput("-C", checkoutPath, "remote", "add", "origin", repoURL); err != nil {
-		return "", fmt.Errorf("add origin remote: %s: %w", strings.TrimSpace(string(out)), err)
-	}
-	if isPartialClone(runner, barePath) {
-		if err := configurePromisorRemote(runner, checkoutPath); err != nil {
-			return "", err
-		}
-	}
-
-	if out, err := runner.combinedOutput("-C", checkoutPath, "checkout", "--detach", baseCommit); err != nil {
-		return "", fmt.Errorf("git checkout --detach: %s: %w", strings.TrimSpace(string(out)), err)
-	}
-	if err := deleteAllLocalBranches(runner, checkoutPath); err != nil {
-		return "", err
-	}
-	if err := syncIsolatedCheckoutRefs(runner, barePath, checkoutPath, baseRef); err != nil {
-		return "", err
-	}
-	if out, err := runner.combinedOutput("-C", checkoutPath, "config", isolatedCheckoutConfigKey, isolatedCheckoutConfigValue); err != nil {
-		return "", fmt.Errorf("mark isolated checkout: %s: %w", strings.TrimSpace(string(out)), err)
-	}
-
-	actualBranch, err := checkoutNewBranch(runner, checkoutPath, branchName, baseCommit)
+func (c *Cache) createIsolatedCheckout(runner gitRunner, barePath, repoURL, checkoutPath, branchName, baseRef, baseCommit string, coAuthoredByEnabled bool) (_ string, retErr error) {
+	// Stage in a daemon-controlled sibling of the task workdir. The sibling is
+	// outside the runtime's writable root but necessarily on the checkout's
+	// filesystem, so final publication is one atomic rename even when the bare
+	// cache is on a different volume.
+	controlRoot, err := ensureCheckoutControlRoot(checkoutPath)
 	if err != nil {
 		return "", err
 	}
-	cleanup = false
+	stagingPath, err := os.MkdirTemp(controlRoot, ".multica-isolated-clone-")
+	if err != nil {
+		return "", fmt.Errorf("create isolated checkout staging dir: %w", err)
+	}
+	defer func() {
+		if stagingPath != "" {
+			_ = os.RemoveAll(stagingPath)
+		}
+	}()
+	markerPath := privateObjectMarkerPath(checkoutPath)
+	published := false
+	defer func() {
+		if !published {
+			_ = os.Remove(markerPath)
+		}
+	}()
+
+	if out, err := runner.combinedOutput(
+		"clone", "--local", "--no-hardlinks", "--no-checkout", "--no-tags",
+		"--origin", isolatedCacheRemoteName,
+		barePath, stagingPath,
+	); err != nil {
+		return "", fmt.Errorf("git clone --local --no-hardlinks: %s: %w", strings.TrimSpace(string(out)), err)
+	}
+
+	// Safe local configuration has to be installed before the first checkout.
+	// A local clone does not inherit a partial cache's promisor settings, so the
+	// daemon writes the real origin and promisor contract before missing blobs
+	// can be materialized. The same writer scrubs task-controlled executable
+	// config before every later reuse.
+	if err := writeSafeIsolatedConfig(runner, barePath, stagingPath, repoURL); err != nil {
+		return "", err
+	}
+
+	if out, err := runner.combinedOutput("-C", stagingPath, "checkout", "--detach", baseCommit); err != nil {
+		return "", fmt.Errorf("git checkout --detach: %s: %w", strings.TrimSpace(string(out)), err)
+	}
+	if err := deleteAllLocalBranches(runner, stagingPath); err != nil {
+		return "", err
+	}
+	if err := syncIsolatedCheckoutRefs(runner, barePath, stagingPath, baseRef); err != nil {
+		return "", err
+	}
+
+	actualBranch, err := checkoutNewBranch(runner, stagingPath, branchName, baseCommit)
+	if err != nil {
+		return "", err
+	}
+	c.configureIsolatedCheckout(runner, stagingPath, coAuthoredByEnabled)
+	if err := verifyAndMarkPrivateObjectStore(runner, checkoutPath, stagingPath, repoURL); err != nil {
+		return "", err
+	}
+	if err := os.Rename(stagingPath, checkoutPath); err != nil {
+		return "", fmt.Errorf("publish isolated checkout: %w", err)
+	}
+	published = true
+	stagingPath = ""
 	return actualBranch, nil
 }
 
@@ -857,11 +1071,11 @@ func resolveCommit(runner gitRunner, repoPath, ref string) (string, error) {
 }
 
 func isIsolatedCheckout(runner gitRunner, path string) bool {
-	info, err := os.Stat(filepath.Join(path, ".git"))
+	info, err := os.Lstat(filepath.Join(path, ".git"))
 	if err != nil || !info.IsDir() {
 		return false
 	}
-	out, err := runner.output("-C", path, "config", "--get", isolatedCheckoutConfigKey)
+	out, err := runner.output("config", "--no-includes", "--file", filepath.Join(path, ".git", "config"), "--get", isolatedCheckoutConfigKey)
 	return err == nil && strings.TrimSpace(string(out)) == isolatedCheckoutConfigValue
 }
 
@@ -869,6 +1083,22 @@ func isIsolatedCheckout(runner gitRunner, path string) bool {
 // with, and the value that has to be restored on any repository that inherits
 // such a clone's incomplete object store.
 const partialCloneFilter = "blob:none"
+
+// hydratePartialCheckoutCommit resolves every blob needed for the selected
+// tree while Git still runs against the daemon-owned cache and may use the
+// daemon's credential configuration. Commands that later touch task-owned Git
+// metadata disable lazy fetch and global configuration entirely.
+func hydratePartialCheckoutCommit(runner gitRunner, barePath, commit string) error {
+	if !isPartialClone(runner, barePath) {
+		return nil
+	}
+	if out, err := runner.combinedOutput(
+		"-C", barePath, "archive", "--format=tar", "--output="+os.DevNull, commit,
+	); err != nil {
+		return fmt.Errorf("hydrate isolated checkout tree: %s: %w", strings.TrimSpace(string(out)), err)
+	}
+	return nil
+}
 
 // isPartialClone reports whether a repository was created as a partial clone,
 // i.e. whether git will lazily fetch missing objects from its promisor remote.
@@ -878,32 +1108,6 @@ func isPartialClone(runner gitRunner, repoPath string) bool {
 		return false
 	}
 	return strings.TrimSpace(string(out)) == "true"
-}
-
-// configurePromisorRemote marks origin as the promisor remote for a repository
-// whose object store is incomplete, so git lazily fetches missing blobs from
-// the real remote instead of failing. It mirrors the two config keys
-// `git clone --filter=blob:none` writes; `git clone --local` does not copy
-// them across, which is why they have to be restored by hand.
-func configurePromisorRemote(runner gitRunner, repoPath string) error {
-	settings := [][2]string{
-		{"remote.origin.promisor", "true"},
-		{"remote.origin.partialclonefilter", partialCloneFilter},
-	}
-	for _, kv := range settings {
-		if out, err := runner.combinedOutput("-C", repoPath, "config", kv[0], kv[1]); err != nil {
-			return fmt.Errorf("set %s: %s: %w", kv[0], strings.TrimSpace(string(out)), err)
-		}
-	}
-	return nil
-}
-
-func setIsolatedCheckoutOrigin(runner gitRunner, path, repoURL string) error {
-	out, err := runner.combinedOutput("-C", path, "remote", "set-url", "origin", repoURL)
-	if err != nil {
-		return fmt.Errorf("set origin remote: %s: %w", strings.TrimSpace(string(out)), err)
-	}
-	return nil
 }
 
 // syncIsolatedCheckoutRefs mirrors the cache's real origin/* and tag refs into
@@ -1027,8 +1231,8 @@ func collisionBranchName(base string) string {
 // isGitWorktree checks if a path is an existing git worktree.
 // Worktrees have a .git *file* (not directory) that points to the main repo.
 func isGitWorktree(path string) bool {
-	info, err := os.Stat(filepath.Join(path, ".git"))
-	return err == nil && !info.IsDir()
+	info, err := os.Lstat(filepath.Join(path, ".git"))
+	return err == nil && info.Mode().IsRegular()
 }
 
 // updateExistingWorktree resets the worktree to a clean state and checks out a
@@ -1249,7 +1453,7 @@ func installCoAuthoredByHook(runner gitRunner, worktreePath string) error {
 	}
 
 	hookPath := filepath.Join(hooksDir, "prepare-commit-msg")
-	if err := os.WriteFile(hookPath, []byte(prepareCommitMsgHook), 0o755); err != nil {
+	if err := writeFileAtomically(hookPath, []byte(prepareCommitMsgHook), 0o755); err != nil {
 		return fmt.Errorf("write prepare-commit-msg hook: %w", err)
 	}
 	return nil
@@ -1286,7 +1490,7 @@ func removeCoAuthoredByHook(runner gitRunner, worktreePath string) error {
 	}
 
 	hookPath := filepath.Join(commonDir, "hooks", "prepare-commit-msg")
-	contents, err := os.ReadFile(hookPath)
+	contents, err := readFileLimited(hookPath, maxRepoMetadataReadBytes)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil
@@ -1321,18 +1525,19 @@ func excludeFromGit(runner gitRunner, worktreePath, pattern string) error {
 		return fmt.Errorf("create info dir: %w", err)
 	}
 
-	existing, _ := os.ReadFile(excludePath)
+	existing, err := readFileLimited(excludePath, maxRepoMetadataReadBytes)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("read exclude file: %w", err)
+	}
 	if strings.Contains(string(existing), pattern) {
 		return nil
 	}
-
-	f, err := os.OpenFile(excludePath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-	if err != nil {
-		return fmt.Errorf("open exclude file: %w", err)
+	if len(existing)+len(pattern)+2 > maxRepoMetadataReadBytes {
+		return fmt.Errorf("exclude file exceeds %d bytes", maxRepoMetadataReadBytes)
 	}
-	defer f.Close()
-
-	if _, err := fmt.Fprintf(f, "\n%s\n", pattern); err != nil {
+	updated := append(append(existing, '\n'), pattern...)
+	updated = append(updated, '\n')
+	if err := writeFileAtomically(excludePath, updated, 0o644); err != nil {
 		return fmt.Errorf("write exclude pattern: %w", err)
 	}
 	return nil
@@ -1355,9 +1560,6 @@ func repoNameFromURL(url string) string {
 	}
 
 	name := strings.TrimSpace(url)
-	if name == "" {
-		return "repo"
-	}
 	return name
 }
 

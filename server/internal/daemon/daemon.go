@@ -87,8 +87,13 @@ const (
 // shrink it, same as the other timing knobs in this package.
 var pendingWorkHintMinInterval = time.Second
 
-func repoCheckoutModeFor(provider, goos string) string {
-	if provider == "codex" && goos == "linux" {
+func repoCheckoutModeFor(policy SandboxPolicy, provider, goos string) string {
+	if policy == SandboxAnthropicSRT &&
+		(goos == "darwin" || goos == "linux") &&
+		(provider == "codex" || provider == "claude" || provider == "kimi" || provider == "grok") {
+		return repoCheckoutModeIsolated
+	}
+	if policy != SandboxAnthropicSRT && provider == "codex" && goos == "linux" {
 		return repoCheckoutModeIsolated
 	}
 	return ""
@@ -5021,7 +5026,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		task.ID,
 		env.WorkDir,
 		agentName,
-		repoCheckoutModeFor(provider, runtime.GOOS) == repoCheckoutModeIsolated,
+		repoCheckoutModeFor(sandboxSelection.Policy, provider, runtime.GOOS) == repoCheckoutModeIsolated,
 		task.Repos,
 	)
 	if err != nil {

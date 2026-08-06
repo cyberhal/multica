@@ -132,6 +132,54 @@ func TestCreateIsolatedCheckoutFromPartialCacheHasFileContents(t *testing.T) {
 	}
 }
 
+func TestPartialCheckoutHydratesWithDaemonOnlyURLRewrite(t *testing.T) {
+	// GIT_CONFIG_* is process-wide, so this test must not run in parallel.
+	resolvedSource := createFilterableTestRepo(t)
+	const protectedURL = "daemon-auth://host/repository.git"
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "url."+resolvedSource+".insteadOf")
+	t.Setenv("GIT_CONFIG_VALUE_0", protectedURL)
+
+	cache := New(t.TempDir(), testLogger())
+	seedBloblessCache(t, cache, "ws-auth", protectedURL)
+	result, err := cache.CreateWorktree(context.Background(), WorktreeParams{
+		WorkspaceID:         "ws-auth",
+		RepoURL:             protectedURL,
+		WorkDir:             t.TempDir(),
+		AgentName:           "SRT Private Partial",
+		TaskID:              "task-private-partial",
+		IsolatedGitMetadata: true,
+	})
+	if err != nil {
+		t.Fatalf("partial checkout requiring daemon URL rewrite: %v", err)
+	}
+	assertCheckoutIsComplete(t, result.Path)
+
+	taskEnv := taskOwnedGitEnv()
+	for _, entry := range taskEnv {
+		if strings.HasPrefix(entry, "GIT_CONFIG_KEY_") && strings.Contains(entry, "insteadOf") {
+			t.Fatalf("daemon URL rewrite leaked into task-owned Git environment: %s", entry)
+		}
+	}
+	if got := environmentValue(taskEnv, "GIT_NO_LAZY_FETCH"); got != "" {
+		t.Fatalf("taskOwnedGitEnv unexpectedly owns lazy-fetch flag directly: %q", got)
+	}
+	runnerEnv := newGitRunner(context.Background()).forTaskOwnedRepo().command(context.Background(), "version").Env
+	if got := environmentValue(runnerEnv, "GIT_NO_LAZY_FETCH"); got != "1" {
+		t.Fatalf("task-owned Git runner GIT_NO_LAZY_FETCH = %q, want 1", got)
+	}
+}
+
+func environmentValue(entries []string, name string) string {
+	prefix := name + "="
+	for _, entry := range entries {
+		if strings.HasPrefix(entry, prefix) {
+			return strings.TrimPrefix(entry, prefix)
+		}
+	}
+	return ""
+}
+
 // A workdir created while the cache was still complete, then reused after the
 // cache became partial, must be repaired on reuse rather than left
 // half-populated.
